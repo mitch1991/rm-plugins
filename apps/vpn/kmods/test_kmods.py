@@ -2,7 +2,11 @@
 
 import contextlib
 import io
+import json
 import os
+import shutil
+import sys
+import tempfile
 import unittest
 
 import kmods
@@ -93,6 +97,123 @@ class Modules(unittest.TestCase):
                          [("libchacha", "stock"), ("tun", "shipped")])
         with self.assertRaisesRegex(kmods.KmodsError, "neither"):
             kmods.classify(["x"], symbols, stock, {"CONFIG_TUN"})
+
+
+def symvers(*lines):
+    return "".join("\t".join(line) + "\n" for line in lines)
+
+
+def versions(**crcs):
+    return b"".join(kmods.VERSION_ENTRY.pack(crc, name.encode()) for name, crc in crcs.items())
+
+
+VMLINUX = [("0x00000001", "rtnl_unlock", "vmlinux", "EXPORT_SYMBOL", ""),
+           ("0x00000002", "ce_aes_mac_update", "vmlinux", "EXPORT_SYMBOL", "CRYPTO_INTERNAL")]
+CURVE = ("0x00000003", "curve25519_generic", "lib/crypto/libcurve25519-generic", "EXPORT_SYMBOL", "")
+UDP = ("0x00000004", "udp_sock_create4", "net/ipv4/udp_tunnel", "EXPORT_SYMBOL", "")
+# Stands in for objcopy -O binary --only-section=S <ko> <out>: the fake .ko files hold their sections as hex in JSON.
+STUB_OBJCOPY = f"""#!{sys.executable}
+import json, sys
+with open(sys.argv[4]) as f:
+    data = json.load(f).get(sys.argv[3].split("=", 1)[1], "")
+with open(sys.argv[5], "wb") as f:
+    f.write(bytes.fromhex(data))
+"""
+
+
+class Symvers(unittest.TestCase):
+    def test_parsers(self):
+        self.assertEqual(kmods.parse_versions(versions(rtnl_unlock=0xdeadbeef)), {"rtnl_unlock": 0xdeadbeef})
+        with self.assertRaisesRegex(kmods.KmodsError, "multiple of 64"):
+            kmods.parse_versions(b"\0" * 65)
+        self.assertEqual(kmods.parse_symvers(symvers(*VMLINUX)), set(VMLINUX))
+        with self.assertRaisesRegex(kmods.KmodsError, "line 2"):
+            kmods.parse_symvers(symvers(VMLINUX[0]) + "0x1\trtnl_lock\tvmlinux\tEXPORT_SYMBOL\t\n")
+
+
+class Deps(unittest.TestCase):
+    """cmd_deps through main() on a fake kernel tree, with a stub objcopy."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.objcopy = self.write("objcopy", STUB_OBJCOPY)
+        os.chmod(self.objcopy, 0o755)
+        self.write("src/drivers/net/Makefile", "obj-$(CONFIG_TUN) += tun.o\n")
+        self.write("src/drivers/net/wireguard/Makefile", "obj-$(CONFIG_WIREGUARD) := wireguard.o\n")
+        self.write("src/net/ipv4/Makefile", "obj-$(CONFIG_NET_UDP_TUNNEL) += \\\n\tudp_tunnel.o\n")
+        self.write("src/lib/crypto/Kbuild", "obj-$(CONFIG_CRYPTO_LIB_CURVE25519_GENERIC) += libcurve25519-generic.o\n")
+        self.write("stock/.config", STOCK + "CONFIG_CRYPTO_LIB_CURVE25519_GENERIC=m\n")
+        self.write("stock/Module.symvers", symvers(*VMLINUX, CURVE))
+        self.write("build/Module.symvers", symvers(*VMLINUX, CURVE, UDP))
+        self.ko("drivers/net/tun", "", versions(rtnl_unlock=1))
+        # depends= may spell a module name with "_" where the file name has "-".
+        self.ko("drivers/net/wireguard/wireguard", "libcurve25519_generic,udp_tunnel",
+                versions(rtnl_unlock=1, curve25519_generic=3, udp_sock_create4=4))
+        self.ko("net/ipv4/udp_tunnel", "", versions(rtnl_unlock=1))
+        self.ko("lib/crypto/libcurve25519-generic")
+
+    def write(self, rel, text):
+        path = os.path.join(self.tmp, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def ko(self, rel, depends="", version_data=b"", vermagic="V"):
+        modinfo = f"name={os.path.basename(rel)}\0depends={depends}\0vermagic={vermagic}\0".encode()
+        self.write(f"build/{rel}.ko", json.dumps({".modinfo": modinfo.hex(), "__versions": version_data.hex()}))
+
+    def run_deps(self):
+        out_list = os.path.join(self.tmp, "deps.txt")
+        args = ["deps", *(os.path.join(self.tmp, d) for d in ("build", "src", "stock")),
+                "CONFIG_NET_UDP_TUNNEL,CONFIG_TUN,CONFIG_WIREGUARD", self.objcopy, "V", "tun,wireguard", out_list]
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = kmods.main(args)
+        return code, out.getvalue(), err.getvalue(), out_list
+
+    def test_load_order_and_shipped_list(self):
+        code, out, err, out_list = self.run_deps()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out, "drivers/net/tun.ko\nnet/ipv4/udp_tunnel.ko\ndrivers/net/wireguard/wireguard.ko\n")
+        with open(out_list) as f:
+            self.assertEqual(f.read().splitlines()[1:], ["shipped tun", "stock libcurve25519-generic",
+                                                         "shipped udp_tunnel", "shipped wireguard"])
+
+    def test_rejected_trees(self):
+        changed_vmlinux = ("0x00000009",) + VMLINUX[0][1:]
+        cases = {
+            "wireguard: rtnl_unlock CRC 0x00000002, stock 0x00000001":
+                lambda: self.ko("drivers/net/wireguard/wireguard", "udp_tunnel", versions(rtnl_unlock=2)),
+            "udp_tunnel: needs rtnl_lock, which the stock kernel does not export":
+                lambda: self.ko("net/ipv4/udp_tunnel", "", versions(rtnl_lock=1)),
+            "vmlinux: only build: 0x00000009 rtnl_unlock":
+                lambda: self.write("build/Module.symvers", symvers(changed_vmlinux, VMLINUX[1], CURVE, UDP)),
+            "libcurve25519-generic: only stock: 0x00000003":
+                lambda: self.write("build/Module.symvers", symvers(*VMLINUX, UDP)),
+            "udp_tunnel: no __versions section": lambda: self.ko("net/ipv4/udp_tunnel"),
+            "two built modules share a name": lambda: self.ko("lib/crypto/udp-tunnel"),
+            "vermagic differs": lambda: self.ko("drivers/net/tun", vermagic="W"),
+        }
+        for message, change in cases.items():
+            with self.subTest(message):
+                self.setUp()
+                change()
+                code, out, err, out_list = self.run_deps()
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(message, err)
+                self.assertFalse(os.path.exists(out_list))
+
+    def test_unrelated_module_may_differ(self):
+        other = ("0x00000005", "x", "drivers/x", "EXPORT_SYMBOL", "")
+        self.write("build/Module.symvers", symvers(*VMLINUX, CURVE, UDP, other))
+        self.assertEqual(self.run_deps()[0], 0)
+
+    def test_usage(self):
+        for argv in ([], ["nope"], ["deps", "a"], ["fw", "a", "b", "c", "d"]):
+            with self.subTest(argv), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(kmods.main(argv), 2)
+                self.assertIn("Subcommands", err.getvalue())
 
 
 if __name__ == "__main__":

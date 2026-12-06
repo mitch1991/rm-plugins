@@ -62,6 +62,10 @@ and a vermagic that does not belong to `kernel_release`. Split from T2 because o
   explicit allowlist of new `=m` symbols (`TUN`, `WIREGUARD` and what they select). Any other difference fails the
   build, including int/string values and `n`↔`m`, because it can change struct layouts or symbol CRCs.
 - The vermagic of every `.ko` equals the value in `firmware.toml`.
+- **Symbol CRC cross-check (T3b):** a plain `ferrari_defconfig` tree is built too. Every symbol in a shipped
+  module's `__versions` must come from another shipped module or from the stock `Module.symvers` with the same CRC,
+  and the `Module.symvers` lines of `vmlinux` and of every stock dependency must be identical in both builds. This
+  catches `IS_ENABLED()`/`IS_REACHABLE()` effects of the new `=m` symbols on code already on the device.
 - A list of the modules required at load time (`modinfo -F depends`), split into "we ship" and "stock on the
   device".
 

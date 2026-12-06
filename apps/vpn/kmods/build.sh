@@ -2,7 +2,8 @@
 # Builds tun.ko and wireguard.ko for one reMarkable software version listed in firmware.toml.
 # Usage: apps/vpn/kmods/build.sh <version> [device]   (in the ./Dockerfile image, or a host with the same tools)
 # Output: out/kmods/<uname -r>/*.ko plus deps.txt (load order, "shipped" or "stock" per module). Fails when the
-# .config differs from stock ferrari_defconfig beyond config-allowlist.txt, or any vermagic differs from firmware.toml.
+# .config differs from stock ferrari_defconfig beyond config-allowlist.txt, any vermagic differs from firmware.toml,
+# or the exported symbols differ from a plain ferrari_defconfig build (also built here, see check_symvers in kmods.py).
 # KMODS_CACHE (downloads, SDK; kept), KMODS_WORK (kernel tree; replaced each run) and KMODS_OUT default to out/.
 set -euo pipefail
 
@@ -86,20 +87,24 @@ echo "new =m symbols: $new_symbols"
 
 # The whole suffix after the kernel version goes into LOCALVERSION. CONFIG_LOCALVERSION was emptied above
 # because the published defconfig value is not the one the device kernel was built with (see kmods.py).
+# The stock tree gets the same, so the two builds differ only in the allowlisted symbols.
+"$src/scripts/config" --file "$stock/.config" --set-str LOCALVERSION ""
+kmake "$stock" -s syncconfig
 kmake "$build" -s syncconfig
 base_release=$(kmake "$build" -s LOCALVERSION= kernelrelease)
 [[ "$fw_uname_r" == "$base_release"* ]] || die "kernel release $base_release is not a prefix of $fw_uname_r"
 localversion=${fw_uname_r#"$base_release"}
-release=$(kmake "$build" -s LOCALVERSION="$localversion" kernelrelease)
-[ "$release" = "$fw_uname_r" ] || die "kernel release $release, expected $fw_uname_r"
-
-kmake "$build" LOCALVERSION="$localversion" -j"$(nproc)" modules
+for tree in "$stock" "$build"; do
+  release=$(kmake "$tree" -s LOCALVERSION="$localversion" kernelrelease)
+  [ "$release" = "$fw_uname_r" ] || die "kernel release $release in $tree, expected $fw_uname_r"
+  kmake "$tree" LOCALVERSION="$localversion" -j"$(nproc)" modules
+done
 
 # Assembled next to the final directory and moved into place only when complete.
 out="$out_root/$release.tmp"
 rm -rf "$out"
 mkdir -p "$out"
-shipped=$("${helper[@]}" deps "$build" "$src" "$stock/.config" "$new_symbols" "${CROSS_COMPILE}objcopy" \
+shipped=$("${helper[@]}" deps "$build" "$src" "$stock" "$new_symbols" "${CROSS_COMPILE}objcopy" \
   "$fw_vermagic" tun,wireguard "$out/deps.txt") || die "module checks failed"
 while IFS= read -r ko; do
   install -m 0644 "$build/$ko" "$out/"
