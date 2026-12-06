@@ -23,7 +23,8 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 | # | Task | Phase | Needs |
 |---|---|---|---|
 | T1 | Task plan, doc fixes, merge rule (this PR) | – | – |
-| T2 | Repo scaffold: Cargo workspace, `rm-common` skeleton, `firmware.toml`, CI lint/test | 3 | T1 |
+| T2 | Repo scaffold: Cargo workspace, `rm-common` skeleton, CI (fmt, clippy, test, musl check) | 3 | T1 |
+| T2b | `firmware.toml` (3.29.1.0) and its validating reader in `rm-common` (split from T2 for the PR size limit) | 3 | T2 |
 | T3 | Kernel module build script (`apps/vpn/kmods/build.sh`) with offline checks | 0 | T2 |
 | T4 | CI: kmods build in Docker, per `firmware.toml` entry, artifacts + cleanup | 3 | T3 |
 | T5 | Device spike kit: install/insmod checklist and a read-only info collector | 0 | T3 |
@@ -46,9 +47,13 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 
 ## Task details
 
-**T2 Scaffold.** Root `Cargo.toml` workspace, `crates/rm-common` (empty lib + test), `firmware.toml` with the
-3.29.1.0 entry (kernel branch, tarball, vermagic, SDK installer URL and SHA-256). `.github/workflows/ci.yml`: fmt,
-clippy, test, a musl aarch64 cross build check, cleanup job. Done when CI is green on the PR.
+**T2 Scaffold.** Root `Cargo.toml` workspace, `crates/rm-common` (small lib + test) and
+`.github/workflows/ci.yml`: fmt, clippy, test and an aarch64 musl `cargo check`, on a pinned Rust image, with
+per-job cleanup (`tools/ci-cleanup.sh`) and a final cleanup job. Done when CI is green on the PR.
+
+**T2b firmware.toml.** `firmware.toml` with the 3.29.1.0 entry (kernel branch, tarball, vermagic, SDK installer URL
+and SHA-256) and a reader in `rm-common` that rejects unknown keys, duplicates, non-lowercase digests, non-https URLs
+and a vermagic that does not belong to `kernel_release`. Split from T2 because of the PR size limit.
 
 **T3 Kernel module build.** `build.sh <version>` reads `firmware.toml` and downloads the SDK and the kernel tarball
 (checksums verified). It runs `ferrari_defconfig` and sets `TUN=m`, `WIREGUARD=m` and `LOCALVERSION`. Then it runs

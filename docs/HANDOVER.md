@@ -44,19 +44,28 @@ and the next steps, so any person or agent can pick the work up.
 A public repo on self-hosted runners lets anyone who opens a PR run code on the runner host, and access to the
 Docker socket is effectively root on that host. So:
 
-- Workflows on `[self-hosted, local-hosted]` trigger only on `push` to this repository's branches, on tags, and on
-  `pull_request` **from branches of this repository**. Every job has the guard
-  `if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'`.
+- **The real controls** are repository and runner settings, not the workflow file, because a fork PR runs its
+  own edited copy of `ci.yml`:
+  - "Require approval for all outside collaborators" for fork PR workflows;
+  - the self-hosted runners sit in a runner group limited to this repository (and, where available, to workflows
+    from `refs/heads/main`), and are ephemeral or VM-isolated.
+  Until the approval setting is on, treat the self-hosted runners as exposed.
+- `ci.yml` adds routing and a guard step: a first `runner` job sends fork PRs to `ubuntu-latest`, and every job
+  starts with a step that fails on a self-hosted runner for a fork PR. This only stops honest PRs. It is defence in
+  depth, not a security boundary. Job names stay the same on both runner types, so required status checks work.
 - Never use `pull_request_target` or `workflow_run` together with a checkout of PR code.
 - Repository setting: "Require approval for all outside collaborators" for fork PR workflows.
 - PRs from forks get lint/test only, on GitHub-hosted runners, with no secrets.
 - Prefer ephemeral runners (one job per runner, recreated afterwards) or runners in an isolated VM.
 - `permissions:` is set to the minimum in every workflow (default `contents: read`).
-- **Cleanup:** every job that creates resources ends with an `if: always()` step that removes its build trees and
-  only the containers, images and volumes labelled `ci.run=${{ github.run_id }}-${{ github.run_attempt }}`. Never run
+- Build containers use a pinned image (version and digest) and run as the runner user, so a cancelled job cannot
+  leave root-owned files in the workspace.
+- **Cleanup:** every job that creates resources ends with an `if: always()` step that runs
+  `tools/ci-cleanup.sh <job label>`. It removes the build tree and only the containers labelled
+  `ci.job=<run_id>-<attempt>-<job>`. Containers also carry the run-wide label `ci.run=<run_id>-<attempt>`. Never run
   a global `docker system prune`, because parallel jobs may still need their resources. Each workflow also ends
-  with an `if: always()` cleanup job that removes anything left with that run's label (for example, from a
-  cancelled job).
+  with an `if: always()` cleanup job that removes leftover containers of the run. Docker state is per host, so
+  that job only helps on the same host. Ephemeral runners cover the rest. New workflows follow the same pattern.
 
 ### 1.4 Design before code
 
@@ -75,7 +84,7 @@ maintainer before implementation.
 
 | Item | State |
 |---|---|
-| Repository | Created. Docs only (`README.md`, this file, `docs/vpn/DESIGN.md`, `docs/vpn/TASKS.md`). |
+| Repository | Docs (`README.md`, this file, `docs/vpn/`), a Cargo workspace (`crates/rm-common`) and CI (`.github/workflows/ci.yml`, `tools/ci-cleanup.sh`). No plugin code yet. |
 | VPN design | Written: [docs/vpn/DESIGN.md](vpn/DESIGN.md). Direction approved. |
 | Task plan | [docs/vpn/TASKS.md](vpn/TASKS.md): one PR per task, device tasks marked **DEVICE** |
 | CI | Self-hosted runners `[self-hosted, local-hosted]` with Docker. Cleanup and runner security rules are in §1.3. |
