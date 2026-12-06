@@ -1,5 +1,5 @@
 # One entry per supported reMarkable software version. Read by crates/rm-common (validation) and
-# apps/vpn/kmods/build.sh (kernel module build). The CI matrix that builds every entry comes with T4.
+# apps/vpn/kmods/build.sh (kernel module build). The CI matrix (.github/workflows/kmods.yml) builds every entry.
 # Public data only. The kernel tarball and SDK checksums were computed from the files at the URLs
 # below. reMarkable publishes no checksum for the SDK installer, so `sdk_sha256` is trust-on-first-use.
 
