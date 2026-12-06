@@ -33,17 +33,21 @@ fetch() {
 }
 
 mkdir -p "$cache"
+# Parallel builds (T4 matrix) share the cache: serialise downloads and the SDK install.
+exec 9>"$cache/.lock"
+flock 9
 fetch "$fw_sdk_url" "$fw_sdk_sha256" "$cache/$fw_sdk_installer"
 fetch "$fw_kernel_tarball_url" "$fw_kernel_tarball_sha256" "$cache/$fw_kernel_tarball"
 
-# The SDK is installed once per installer checksum. The marker is written last, so an interrupted install
-# is redone.
-sdk="$cache/sdk-$fw_sdk_sha256"
-if [ ! -f "$sdk/.installed" ]; then
+# Installed once per installer checksum. The installer writes absolute paths into the SDK, so the marker holds
+# the install path and a moved cache (host run, then Docker) reinstalls. It is written last.
+sdk="$(cd "$cache" && pwd -P)/sdk-$fw_sdk_sha256"
+if [ "$(cat "$sdk/.installed" 2>/dev/null)" != "$sdk" ]; then
   rm -rf "$sdk"
   sh "$cache/$fw_sdk_installer" -y -d "$sdk"
-  touch "$sdk/.installed"
+  echo "$sdk" >"$sdk/.installed"
 fi
+exec 9>&-
 env_setup=("$sdk"/environment-setup-*)
 [ ${#env_setup[@]} -eq 1 ] && [ -f "${env_setup[0]}" ] || die "expected one environment-setup-* in $sdk"
 # The Yocto setup script reads unset variables.
@@ -52,28 +56,21 @@ set +u
 . "${env_setup[0]}"
 set -u
 [ "${ARCH:-}" = arm64 ] && [ -n "${CROSS_COMPILE:-}" ] || die "SDK did not set ARCH=arm64 and CROSS_COMPILE"
-# Userspace flags from the SDK must not leak into the kernel build.
-unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS
+# Userspace flags from the SDK must not leak into the kernel build (KCFLAGS is read by kbuild).
+unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS KCFLAGS KAFLAGS KCPPFLAGS CC LD AS
 command -v "${CROSS_COMPILE}gcc" >/dev/null || die "${CROSS_COMPILE}gcc not found"
 
 work="$work_root/$fw_version-$fw_device"
 rm -rf "$work"
 mkdir -p "$work/src"
 tar -xzf "$cache/$fw_kernel_tarball" --no-same-owner -C "$work/src"
-src="$work/src"
-if [ ! -f "$src/Makefile" ]; then
-  tops=("$src"/*/)
-  [ ${#tops[@]} -eq 1 ] && [ -f "${tops[0]}Makefile" ] || die "cannot find the kernel tree in the tarball"
-  src=${tops[0]%/}
-fi
+tops=("$work/src"/*/)
+[ ${#tops[@]} -eq 1 ] && [ -f "${tops[0]}Makefile" ] || die "expected one kernel tree directory in the tarball"
+src=${tops[0]%/}
 defconfig=ferrari_defconfig
 [ -f "$src/arch/arm64/configs/$defconfig" ] || die "$defconfig not found"
 
-kmake() {
-  local dir=$1
-  shift
-  make -C "$src" O="$dir" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" "$@"
-}
+kmake() { make -C "$src" O="$1" ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" "${@:2}"; }
 
 stock="$work/stock"
 build="$work/build"
@@ -84,9 +81,7 @@ kmake "$build" -s olddefconfig
 
 new_symbols=$("${helper[@]}" config-diff "$stock/.config" "$build/.config" "$here/config-allowlist.txt") \
   || die "config diff guard failed"
-for sym in CONFIG_TUN CONFIG_WIREGUARD; do
-  [[ ",$new_symbols," == *",$sym,"* ]] || die "$sym did not become =m"
-done
+[[ ",$new_symbols," == *,CONFIG_TUN,* && ",$new_symbols," == *,CONFIG_WIREGUARD,* ]] || die "TUN and WIREGUARD did not both become =m"
 echo "new =m symbols: $new_symbols"
 
 # The whole suffix after the kernel version goes into LOCALVERSION. CONFIG_LOCALVERSION was emptied above
@@ -100,7 +95,8 @@ release=$(kmake "$build" -s LOCALVERSION="$localversion" kernelrelease)
 
 kmake "$build" LOCALVERSION="$localversion" -j"$(nproc)" modules
 
-out="$out_root/$release"
+# Assembled next to the final directory and moved into place only when complete.
+out="$out_root/$release.tmp"
 rm -rf "$out"
 mkdir -p "$out"
 shipped=$("${helper[@]}" deps "$build" "$src" "$stock/.config" "$new_symbols" "${CROSS_COMPILE}objcopy" \
@@ -110,6 +106,7 @@ while IFS= read -r ko; do
   # Same as INSTALL_MOD_STRIP=1: keeps .modinfo and the symbol CRCs, drops debug info.
   "${CROSS_COMPILE}strip" --strip-debug "$out/$(basename "$ko")"
 done <<<"$shipped"
+rm -rf "${out%.tmp}" && mv "$out" "${out%.tmp}" && out=${out%.tmp}
 
 echo "modules for $release in $out:"
 cat "$out/deps.txt"

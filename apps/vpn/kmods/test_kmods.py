@@ -26,6 +26,8 @@ class FirmwareEntry(unittest.TestCase):
         self.assertEqual(entry["uname_r"], "6.12.49+git-imx8mm-ferrari-geadc2c7b4701")
         with self.assertRaisesRegex(kmods.KmodsError, "no firmware.toml entry"):
             kmods.firmware_entry(FIRMWARE, "3.29.1.0", "other")
+        with self.assertRaisesRegex(kmods.KmodsError, "duplicate entries"):
+            kmods.firmware_entry(FIRMWARE + FIRMWARE, "3.29.1.0", "ferrari")
 
 
 class ConfigDiff(unittest.TestCase):

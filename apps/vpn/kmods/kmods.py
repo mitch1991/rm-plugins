@@ -40,7 +40,8 @@ def firmware_entry(text, version, device=None):
     if not entries:
         raise KmodsError(f"no firmware.toml entry for version {version!r} device {device!r}")
     if len(entries) > 1:
-        raise KmodsError(f"several entries for version {version!r}, pass the device as well")
+        raise KmodsError(f"duplicate entries for {version!r} {device!r}" if device else
+                         f"several entries for version {version!r}, pass the device as well")
     entry = entries[0]
     missing = [k for k in FW_KEYS if not isinstance(entry.get(k), str)]
     if missing:
@@ -165,6 +166,8 @@ def cmd_deps(build_dir, src_dir, stock_config, new_symbols, objcopy, vermagic, r
     # "-" and "_" as equal, and depends= may use either.
     path_of, deps = {os.path.basename(ko)[:-3]: ko for ko in infos}, {}
     by_norm = {name.replace("-", "_"): name for name in path_of}
+    if not len(infos) == len(path_of) == len(by_norm):
+        raise KmodsError("two built modules share a name (the kernel treats - and _ as equal)")
     for name, ko in path_of.items():
         listed = [d for d in ",".join(infos[ko].get("depends", [])).split(",") if d]
         deps[name] = [by_norm.get(d.replace("-", "_"), d) for d in listed]
@@ -184,9 +187,10 @@ def cmd_deps(build_dir, src_dir, stock_config, new_symbols, objcopy, vermagic, r
             raise KmodsError(f"cannot tell which CONFIG symbol builds {rel}: {sorted(syms)}")
         symbol_of[name] = syms.pop()
 
+    classified = classify(order, symbol_of, stock, new_symbols)
     with open(out_list, "w") as f:
         f.write("# Load order, dependencies first. shipped = in this directory, stock = on the device.\n")
-        for name, where in classify(order, symbol_of, stock, new_symbols):
+        for name, where in classified:
             f.write(f"{where} {name}\n")
             if where == "shipped":
                 print(os.path.relpath(path_of[name], build_dir))
