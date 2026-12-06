@@ -123,9 +123,11 @@ with open(sys.argv[5], "wb") as f:
 
 class Symvers(unittest.TestCase):
     def test_parsers(self):
-        self.assertEqual(kmods.parse_versions(versions(rtnl_unlock=0xdeadbeef)), {"rtnl_unlock": 0xdeadbeef})
-        with self.assertRaisesRegex(kmods.KmodsError, "multiple of 64"):
-            kmods.parse_versions(b"\0" * 65)
+        self.assertEqual(kmods.parse_versions(versions(rtnl_unlock=0xdeadbeef), "a.ko"), {"rtnl_unlock": 0xdeadbeef})
+        with self.assertRaisesRegex(kmods.KmodsError, "a.ko: __versions is 65 bytes"):
+            kmods.parse_versions(b"\0" * 65, "a.ko")
+        with self.assertRaisesRegex(kmods.KmodsError, "a.ko: .*not ASCII"):
+            kmods.parse_versions(kmods.VERSION_ENTRY.pack(1, b"\xff"), "a.ko")
         self.assertEqual(kmods.parse_symvers(symvers(*VMLINUX)), set(VMLINUX))
         with self.assertRaisesRegex(kmods.KmodsError, "line 2"):
             kmods.parse_symvers(symvers(VMLINUX[0]) + "0x1\trtnl_lock\tvmlinux\tEXPORT_SYMBOL\t\n")
@@ -185,6 +187,9 @@ class Deps(unittest.TestCase):
         cases = {
             "wireguard: rtnl_unlock CRC 0x00000002, stock 0x00000001":
                 lambda: self.ko("drivers/net/wireguard/wireguard", "udp_tunnel", versions(rtnl_unlock=2)),
+            "wireguard: udp_sock_create4 CRC 0x00000005, build 0x00000004":
+                lambda: self.ko("drivers/net/wireguard/wireguard", "udp_tunnel", versions(udp_sock_create4=5)),
+            "Module.symvers is not ASCII": lambda: self.write("build/Module.symvers", "\xe9\n"),
             "udp_tunnel: needs rtnl_lock, which the stock kernel does not export":
                 lambda: self.ko("net/ipv4/udp_tunnel", "", versions(rtnl_lock=1)),
             "vmlinux: only build: 0x00000009 rtnl_unlock":
@@ -203,6 +208,14 @@ class Deps(unittest.TestCase):
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn(message, err)
                 self.assertFalse(os.path.exists(out_list))
+
+    def test_shipped_export_takes_precedence(self):
+        # A stock module (not loaded) exporting the same name with another CRC must not be what wireguard is
+        # checked against: on the device the symbol comes from the shipped udp_tunnel.
+        other = ("0x00000007", "udp_sock_create4", "drivers/x", "EXPORT_SYMBOL", "")
+        self.write("stock/Module.symvers", symvers(*VMLINUX, CURVE, other))
+        code, _, err, _ = self.run_deps()
+        self.assertEqual((code, err), (0, ""))
 
     def test_unrelated_module_may_differ(self):
         other = ("0x00000005", "x", "drivers/x", "EXPORT_SYMBOL", "")

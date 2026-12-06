@@ -113,11 +113,14 @@ def read_section(objcopy, ko, section):
             return f.read()
 
 
-def parse_versions(data):
-    """Parse a __versions section into symbol -> CRC (the CRCs a module was linked against)."""
+def parse_versions(data, ko):
+    """Parse the __versions section of ko into symbol -> CRC (the CRCs the module was linked against)."""
     if len(data) % VERSION_ENTRY.size:
-        raise KmodsError(f"__versions is {len(data)} bytes, not a multiple of {VERSION_ENTRY.size}")
-    return {name.split(b"\0", 1)[0].decode(): crc for crc, name in VERSION_ENTRY.iter_unpack(data)}
+        raise KmodsError(f"{ko}: __versions is {len(data)} bytes, not a multiple of {VERSION_ENTRY.size}")
+    try:
+        return {name.split(b"\0", 1)[0].decode("ascii"): crc for crc, name in VERSION_ENTRY.iter_unpack(data)}
+    except UnicodeDecodeError as e:
+        raise KmodsError(f"{ko}: __versions has a symbol name that is not ASCII: {e}") from e
 
 
 def parse_symvers(text):
@@ -135,7 +138,8 @@ def check_symvers(stock, build, versions, shipped, stock_modules):
     """Compare the stock and build kernels through their exported symbols.
 
     An allowlisted n -> m symbol can still change built-in code or stock modules through IS_ENABLED() or
-    IS_REACHABLE(): exports appear or vanish, or a CRC moves. stock and build are parse_symvers() sets;
+    IS_REACHABLE(): exports appear or vanish, or a CRC moves. Only exports and their type signatures are compared,
+    not generated code (a branch inside a function body changes no export). stock and build are parse_symvers() sets;
     versions maps each shipped module path (relative, no .ko, as in Module.symvers) to its parse_versions().
     1. Every symbol a shipped module links against is exported by another shipped module, or by the stock
        build (vmlinux or a stock module) with the same CRC, so it resolves on the device.
@@ -148,11 +152,11 @@ def check_symvers(stock, build, versions, shipped, stock_modules):
         if not symbols:
             problems.append(f"{module}: no __versions section, so its CRCs cannot be checked (CONFIG_MODVERSIONS?)")
         for sym, crc in sorted(symbols.items()):
-            expected = own_crc.get(sym, stock_crc.get(sym))
+            source, expected = ("build", own_crc[sym]) if sym in own_crc else ("stock", stock_crc.get(sym))
             if expected is None:
                 problems.append(f"{module}: needs {sym}, which the stock kernel does not export")
             elif crc != expected:
-                problems.append(f"{module}: {sym} CRC {crc:#010x}, stock {expected:#010x}")
+                problems.append(f"{module}: {sym} CRC {crc:#010x}, {source} {expected:#010x}")
     changed = stock ^ build
     for module in ["vmlinux", *sorted(stock_modules)]:
         for line in sorted(line for line in changed if line[2] == module):
@@ -242,12 +246,16 @@ def cmd_deps(build_dir, src_dir, stock_dir, new_symbols, objcopy, vermagic, root
 
     classified = classify(order, symbol_of, stock, new_symbols)
     module_path = {name: os.path.relpath(path_of[name], build_dir)[:-3] for name in order}
-    versions = {module_path[name]: parse_versions(read_section(objcopy, path_of[name], "__versions"))
+    versions = {module_path[name]: parse_versions(read_section(objcopy, path_of[name], "__versions"), path_of[name])
                 for name, where in classified if where == "shipped"}
     symvers = []
     for d in (stock_dir, build_dir):
-        with open(os.path.join(d, "Module.symvers")) as f:
-            symvers.append(parse_symvers(f.read()))
+        path = os.path.join(d, "Module.symvers")
+        try:
+            with open(path, encoding="ascii") as f:
+                symvers.append(parse_symvers(f.read()))
+        except UnicodeDecodeError as e:
+            raise KmodsError(f"{path} is not ASCII: {e}") from e
     check_symvers(*symvers, versions, set(versions),
                   {module_path[name] for name, where in classified if where == "stock"})
 
