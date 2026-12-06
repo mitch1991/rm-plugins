@@ -1,0 +1,146 @@
+# VPN plugin: task plan
+
+Implementation plan for [DESIGN.md](DESIGN.md). Each task is **one pull request** (under 20 files and 500 changed
+lines). Tasks run in order. A task marked **DEVICE** needs the maintainer and the tablet. The agent prepares
+scripts and a checklist, then the task waits until the maintainer reports the results. Device tasks come at the end,
+except where later work depends on what they find (T6, T14).
+
+Target: Paper Pro, software **3.29.1.0** only. Other versions are added later through `firmware.toml`.
+
+## Ground rules for every task
+
+- Nothing private in the repo (see [HANDOVER.md](../HANDOVER.md) §1.1). Test keys are generated at test time.
+- Rust code: `cargo fmt`, `cargo clippy -D warnings`, `cargo test` pass. Device binaries are static
+  `aarch64-unknown-linux-musl`.
+- CI runs on self-hosted runners labelled `[self-hosted, local-hosted]` (Docker available), following the security
+  and cleanup rules in [HANDOVER.md](../HANDOVER.md) §1.3. In short: no fork PRs on these runners. **Every job that
+  creates resources ends with an `if: always()` cleanup step**, which removes its build trees and only the Docker
+  resources labelled with the run ID. Every workflow also ends with an `if: always()` cleanup job for anything a
+  cancelled job left behind.
+
+## Tasks
+
+| # | Task | Phase | Needs |
+|---|---|---|---|
+| T1 | Task plan, doc fixes, merge rule (this PR) | – | – |
+| T2 | Repo scaffold: Cargo workspace, `rm-common` skeleton, `firmware.toml`, CI lint/test | 3 | T1 |
+| T3 | Kernel module build script (`apps/vpn/kmods/build.sh`) with offline checks | 0 | T2 |
+| T4 | CI: kmods build in Docker, per `firmware.toml` entry, artifacts + cleanup | 3 | T3 |
+| T5 | Device spike kit: install/insmod checklist and a read-only info collector | 0 | T3 |
+| T6 | **DEVICE**: insmod + `dmesg` + `ip link add wg0` (about 5 min), record in `SPIKE.md` | 0 | T4, T5 |
+| T7 | `rm-common`: IPC protocol, paths, state journal, systemd unit helper | 1 | T2 |
+| T8 | Daemon: key generation, protected profile store, profile validation, `.conf` import | 1 | T7 |
+| T9 | Daemon: kernel module loader | 1 | T7, T6 |
+| T10 | Daemon: WireGuard over generic netlink, `wg0` link and addresses | 1 | T8, T9 |
+| T11 | Daemon: full-tunnel routes, DNS through systemd-resolved, teardown from journal | 1 | T10 |
+| T12 | Daemon: roaming and sleep/resume, home-network detection, leak protection | 1 | T11 |
+| T13 | CLI `rm-vpn` and systemd unit, `repair` | 1 | T12 |
+| T14 | **DEVICE**: install xovi on 3.29.1.0 and dump xochitl's QML for patching | 2 | – |
+| T15 | xovi extension `rm-vpn.so` (QML type `RmVpn`) | 2 | T13 |
+| T16 | `.qmd` patch: quick settings VPN tile | 2 | T14, T15 |
+| T17 | `.qmd` patch: Settings → VPN tab | 2 | T16 |
+| T18 | Release packaging, `tools/deploy.sh`, release workflow | 3 | T13, T17 |
+| T19 | Hardening: diagnostics bundle, update recovery flow, uninstall | 4 | T18 |
+| T20 | Docs: generic server guide (OPNsense, placeholders), xovi install guide, user guide | – | T18 |
+| T21 | **DEVICE**: end-to-end validation from a release | all | T20 |
+
+## Task details
+
+**T2 Scaffold.** Root `Cargo.toml` workspace, `crates/rm-common` (empty lib + test), `firmware.toml` with the
+3.29.1.0 entry (kernel branch, tarball, vermagic, SDK installer URL and SHA-256). `.github/workflows/ci.yml`: fmt,
+clippy, test, a musl aarch64 cross build check, cleanup job. Done when CI is green on the PR.
+
+**T3 Kernel module build.** `build.sh <version>` reads `firmware.toml` and downloads the SDK and the kernel tarball
+(checksums verified). It runs `ferrari_defconfig` and sets `TUN=m`, `WIREGUARD=m` and `LOCALVERSION`. Then it runs
+`make modules` and writes `out/kmods/<uname -r>/`. Checks that fail the build:
+- **Config diff guard:** the final `.config` must equal the stock `ferrari_defconfig` result, except for an
+  explicit allowlist of new `=m` symbols (`TUN`, `WIREGUARD` and what they select). Any other difference fails the
+  build, including int/string values and `n`↔`m`, because it can change struct layouts or symbol CRCs.
+- The vermagic of every `.ko` equals the value in `firmware.toml`.
+- A list of the modules required at load time (`modinfo -F depends`), split into "we ship" and "stock on the
+  device".
+
+Runs inside a Docker image (`apps/vpn/kmods/Dockerfile`) so local builds and CI builds match.
+
+**T4 CI kmods.** A workflow job matrix comes from `firmware.toml` and runs T3 in Docker. It caches the SDK and the
+tarball and uploads `kmods-<version>` artifacts. It triggers on changes under `apps/vpn/kmods/` and
+`firmware.toml`. Cleanup follows HANDOVER §1.3: an `always()` step in the build job removes the kernel tree and
+the run-labelled containers, images and volumes, and a final `always()` job removes anything left over.
+
+**T5 Spike kit.** `docs/vpn/SPIKE.md` with copy-paste steps. It also adds `tools/spike/collect-info.sh`, a
+read-only collector that runs over SSH and prints `uname -r`, `lsmod`, the stock module list and `modinfo` for the
+WireGuard dependencies. No network identifiers are collected.
+
+**T6 DEVICE: insmod.** The maintainer copies the T4 artifact (or a local T3 build) and loads the modules
+in dependency order with `insmod`. They then run `ip link add wg0 type wireguard` and `ip link del wg0`, and paste
+`dmesg` and the collector output. Go: the modules load without version or CRC errors. No-go:
+switch to the fallback in DESIGN §11, then re-plan T9 to T13. The handshake test waits for T21 (maintainer's
+choice). A module that loads but fails at runtime is therefore found only there.
+
+**T7 rm-common.** Versioned JSON request/response protocol over `/run/rm-vpn.sock`, with a maximum message size,
+`SO_PEERCRED` check (root only) and no secrets in any response type. Path constants (DESIGN §9). Append-only state
+journal to undo network changes. Helper that writes the systemd unit file.
+
+**T8 Keys and profile.** X25519 key generation. Store files are created `0600` inside a `0700` directory under
+`/home/root/.local/share/rm-plugins/vpn/`. The profile model is validated: base64 key length and alphabet,
+endpoint, CIDR, DNS, MTU range. Import of a standard `.conf` deletes the file after it is moved into the store.
+Tests check that no `Debug`/log output contains the private key.
+
+**T9 Module loader.** Loads only from `kmods/<uname -r>/`, in dependency order, with `finit_module`. Stock
+dependencies come from `/lib/modules` (`.ko.zst` is decompressed in user space if the kernel can't). An unknown
+version returns a clear "not supported" error and never forces a load.
+
+**T10 WireGuard netlink.** Creates `wg0` through rtnetlink. Sets the private key, peer, PSK, keepalive and endpoint
+through the WireGuard generic netlink family. Assigns addresses and the MTU. Reads handshake time and traffic
+counters for status.
+
+**T11 Routing and DNS.** Host route to the endpoint through the current gateway, `0.0.0.0/1` + `128.0.0.0/1`, IPv6
+`::/1` + `8000::/1` or IPv6 blocked. DNS on `wg0` with `~.` through the systemd-resolved D-Bus API. Each change is
+written to the journal first, so teardown, including after a crash, restores the exact previous state.
+
+**T12 Events.** rtnetlink watcher: on a gateway or link change, re-point the endpoint route, and look up a hostname
+endpoint again through the uplink (DESIGN §8). Kill switch `blackhole` routes. logind sleep/resume: re-apply
+routes and DNS. Home detection compares the default gateway IPv4 + MAC with the stored pairs, for information only. Error state when the handshake is stale. The state never
+toggles by itself (DESIGN §7a).
+
+**T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
+`repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.
+
+**T14 DEVICE: xovi and QML dump.** The maintainer installs xovi + qt-resource-rebuilder by following xovi's own
+instructions, and notes each step for the T20 guide. They then export xochitl's QML for the quick settings panel and the Settings page. This is required input
+for T16 and T17. It stays private if the QML is not redistributable, in which case only file and object paths are
+noted.
+
+**T15 rm-vpn.so.** C++/Qt xovi extension, built with the SDK. It registers `RmVpn 1.0` with properties (state,
+stats, profile summary, home) and invokable methods. Socket client only, with no network logic. A CI build job is
+added.
+
+**T16 / T17 UI patches.** Per-version `apps/vpn/qmd/3.29.1.0/`. Tile: Off / Connecting / On / Error, a long press
+opens Settings, disabled without a profile, home hint. Settings tab: status, setup (on-device keygen, public key as
+text + QR), server and tunnel fields with live validation, test connection, home networks, advanced (kill switch,
+keepalive, diagnostics, repair, uninstall). An unknown version loads no patches.
+
+**T18 Releases.** The tag workflow builds the binaries, kmods and `rm-vpn.so`, then zips them per software version
+with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with the cleanup job.
+
+**T19 Hardening.** Diagnostics bundle with redaction tests (no keys, endpoint, SSIDs or MACs). Post-update flow:
+unit missing → `rm-vpn repair`. Unknown version → clear message, keys kept. Uninstall removes everything except the
+user data, unless `--purge` is given.
+
+**T20 Docs.** Generic WireGuard server guide with an OPNsense walkthrough (placeholders only). xovi install guide for
+3.29.1.0. User guide covering setup, toggle and recovery.
+
+**T21 DEVICE: end to end.** Fresh install from a release. Setup without SSH. Full tunnel from outside the home
+network. Wi-Fi change and sleep/resume. Home hint. Kill switch on and off. Reboot (VPN off). A software update
+followed by repair. Results go in `SPIKE.md` / release notes.
+
+## Decisions taken while planning
+
+| Topic | Decision | Why |
+|---|---|---|
+| Merging | PRs auto-merge after the review window, once required checks are green and no feedback is open (HANDOVER §1.2) | Maintainer's choice, 2026-12-06 |
+| Device work | At the end, except T6 (go/no-go load test) and T14 (QML needed for UI) | Agents can't reach the tablet. Only work that would be wasted without them comes early. |
+| Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. nftables over netlink can be evaluated in T19 for the remaining gaps. |
+| Recovery path | The kill switch never blocks `usb0`, and `rm-vpn` over USB SSH is always the recovery path | After an update both xovi and the unit are gone, so the UI can't repair itself |
+| `rm-vpn.so` language | C++/Qt (everything else Rust) | Registering a QML type needs Qt's C++ API |
+| CI | `[self-hosted, local-hosted]`, Docker builds, no fork PRs, run-labelled `always()` cleanup per job + final job | Maintainer's runners in a public repo (HANDOVER §1.3) |

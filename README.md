@@ -25,7 +25,7 @@ More plugins will be added as separate folders under `apps/`, sharing code from 
 | reMarkable 1 / 2 | armv7 | Not planned |
 
 Supported software versions are listed per plugin. Kernel modules are built per software version
-(see [`firmware.toml`](docs/vpn/DESIGN.md#8-repository-layout-and-build) once it exists).
+(see [`firmware.toml`](docs/vpn/DESIGN.md#10-repository-layout-and-build) once it exists).
 
 ## Planned repository layout
 
@@ -40,7 +40,8 @@ rm-plugins/
 ├─ tools/                     # deploy over USB/SSH, dev helpers
 ├─ docs/
 │  ├─ HANDOVER.md             # start here: context, decisions, rules, next steps
-│  └─ vpn/DESIGN.md           # VPN plugin design
+│  ├─ vpn/DESIGN.md           # VPN plugin design
+│  └─ vpn/TASKS.md            # VPN plugin task plan (one PR per task)
 └─ .github/workflows/         # CI: build, per-firmware kernel modules, releases
 ```
 
@@ -51,7 +52,7 @@ rm-plugins/
   `vpn.example.com` and `203.0.113.10`. Credentials and network identification are entered **on the tablet**
   during setup and stored only on the tablet.
 - One request, one branch, preferably one git worktree. Never commit to the default branch directly.
-- Open a PR. Merging is done by the maintainer only.
+- Open a PR. PRs merge automatically after the review window; never merge yourself.
 
 ## License
 
