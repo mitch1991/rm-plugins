@@ -32,3 +32,6 @@ profiles/
 .idea/
 .vscode/
 *.swp
+
+# Python
+__pycache__/

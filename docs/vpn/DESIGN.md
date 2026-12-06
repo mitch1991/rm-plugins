@@ -29,7 +29,7 @@ Collected on a Paper Pro running 3.29.1.0. Public information only.
 | Module compression | `CONFIG_MODULE_COMPRESS_ZSTD=y` (on-device modules are `.ko.zst`) |
 | Missing | `CONFIG_TUN`, `CONFIG_WIREGUARD` (no `/dev/net/tun`, no modules) |
 | Present as modules | `CRYPTO_CURVE25519`, `CRYPTO_CHACHA20POLY1305`, `CRYPTO_BLAKE2B`, `IP_NF_IPTABLES`, `IP6_NF_IPTABLES`, `ip_tunnel`, `tunnel4` |
-| Still to verify (Phase 0) | WireGuard `select`s the library variants (`CRYPTO_LIB_CURVE25519`, `CRYPTO_LIB_CHACHA20POLY1305`, BLAKE2s), `NET_UDP_TUNNEL`, `DST_CACHE` and NEON helpers. Any of these that is bool/built-in and not already `=y` would change the kernel image, so the build must fail on such a config change. |
+| WireGuard selects (verified by T3 build) | Only `n`→`m` changes: `NET_UDP_TUNNEL`, `CRYPTO_LIB_CHACHA`, `CRYPTO_LIB_CHACHA20POLY1305`, `CRYPTO_LIB_CURVE25519`, `CRYPTO_LIB_POLY1305`. `DST_CACHE`, BLAKE2s and the generic/NEON crypto modules are already `y`/`m` in stock, so the kernel image is unchanged. The published defconfig has `CONFIG_LOCALVERSION="+git+eadc2c7b4701"`, which is not what the device kernel reports; the build empties it and passes the suffix as `LOCALVERSION`. |
 | DNS | `systemd-resolved` active; `/etc/resolv.conf → /etc/resolv-conf.systemd` |
 | Filesystems | root read-only (`ro` on cmdline); `/home` is an encrypted dm-crypt volume with ample space |
 | Boot | `panic=2` on the kernel cmdline (auto-reboot after a panic) |

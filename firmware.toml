@@ -1,6 +1,5 @@
-# One entry per supported reMarkable software version. Today only the unit test in
-# crates/rm-common reads this file. The kernel module build (T3) and its CI matrix (T4) will use it,
-# so adding an entry here does not build anything yet.
+# One entry per supported reMarkable software version. Read by crates/rm-common (validation) and
+# apps/vpn/kmods/build.sh (kernel module build). The CI matrix that builds every entry comes with T4.
 # Public data only. The kernel tarball and SDK checksums were computed from the files at the URLs
 # below. reMarkable publishes no checksum for the SDK installer, so `sdk_sha256` is trust-on-first-use.
 
