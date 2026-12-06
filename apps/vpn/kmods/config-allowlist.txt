@@ -1,0 +1,11 @@
+# Symbols that may change from n (stock ferrari_defconfig) to m. Any other .config difference fails the build.
+# The list is explicit on purpose: a new entry needs review, because the module it enables is then shipped.
+TUN
+WIREGUARD
+# Selected by WIREGUARD on 6.12 (verified with the 3.29.1.0 tree). The other selections (DST_CACHE, the
+# generic/NEON crypto modules, BLAKE2S) are already y or m in the stock config.
+NET_UDP_TUNNEL
+CRYPTO_LIB_CHACHA
+CRYPTO_LIB_CHACHA20POLY1305
+CRYPTO_LIB_CURVE25519
+CRYPTO_LIB_POLY1305
