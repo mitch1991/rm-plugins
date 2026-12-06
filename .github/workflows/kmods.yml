@@ -1,0 +1,126 @@
+name: kmods
+
+# Builds the WireGuard and TUN kernel modules (apps/vpn/kmods/build.sh) for every firmware.toml entry.
+# Same security model as ci.yml, see docs/HANDOVER.md section 1.3: no pull_request_target, fork PRs are routed to
+# GitHub-hosted runners (that routing is not a security boundary, the repository and runner settings are).
+on:
+  push:
+    branches: [main]
+    paths: ['apps/vpn/kmods/**', 'firmware.toml', 'tools/ci-cleanup.sh', '.github/workflows/kmods.yml']
+  pull_request:
+    paths: ['apps/vpn/kmods/**', 'firmware.toml', 'tools/ci-cleanup.sh', '.github/workflows/kmods.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kmods-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_IMAGE: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+  RUN_LABEL: ci.run=${{ github.run_id }}-${{ github.run_attempt }}
+  IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.pick.outputs.labels }}
+    steps:
+      - id: pick
+        run: |
+          if [ "$IS_FORK" = "true" ]; then
+            echo 'labels=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'labels=["self-hosted","local-hosted"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  # One matrix leg per [[firmware]] entry, so a new version in firmware.toml is built without editing this file.
+  matrix:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 5
+    env:
+      JOB_LABEL: ci.job=${{ github.run_id }}-${{ github.run_attempt }}-matrix
+    outputs:
+      versions: ${{ steps.list.outputs.versions }}
+    steps:
+      - name: refuse fork PRs on self-hosted runners
+        if: runner.environment == 'self-hosted' && env.IS_FORK == 'true'
+        run: echo "fork PRs must not run on self-hosted runners" && exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          versions=$(docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
+            --user "$(id -u):$(id -g)" -v "$PWD:/work:ro" -w /work "$PYTHON_IMAGE" python3 -I -c '
+          import json, re, tomllib
+          with open("firmware.toml", "rb") as f:
+              entries = tomllib.load(f)["firmware"]
+          versions = [e["version"] for e in entries]
+          # The version ends up in a label, an image tag and an artifact name.
+          assert versions and all(re.fullmatch(r"[0-9][0-9.]*", v) for v in versions), versions
+          print(json.dumps(versions))')
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+      - name: cleanup
+        if: always()
+        run: sh tools/ci-cleanup.sh "$JOB_LABEL"
+
+  build:
+    needs: [runner, matrix]
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.matrix.outputs.versions) }}
+    env:
+      # Per leg, so one leg's cleanup never removes what a parallel leg on the same host still uses.
+      JOB_LABEL: ci.job=${{ github.run_id }}-${{ github.run_attempt }}-kmods-${{ matrix.version }}
+      IMAGE: rm-kmods:ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.version }}
+    steps:
+      - name: refuse fork PRs on self-hosted runners
+        if: runner.environment == 'self-hosted' && env.IS_FORK == 'true'
+        run: echo "fork PRs must not run on self-hosted runners" && exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Only the downloads are cached (the installed SDK is several GB and is rebuilt from the installer). build.sh
+      # verifies the checksums of cached files again.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            out/cache/*.sh
+            out/cache/*.tar.gz
+          key: kmods-downloads-${{ matrix.version }}-${{ hashFiles('firmware.toml') }}
+          restore-keys: kmods-downloads-${{ matrix.version }}-
+      - name: build image
+        run: docker build --label "$RUN_LABEL" --label "$JOB_LABEL" -t "$IMAGE" apps/vpn/kmods
+      - name: build modules
+        run: |
+          mkdir -p out
+          docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
+            --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work "$IMAGE" "${{ matrix.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmods-${{ matrix.version }}
+          path: out/kmods/
+          if-no-files-found: error
+      - name: cleanup
+        if: always()
+        run: sh tools/ci-cleanup.sh "$JOB_LABEL"
+
+  # Catches resources a cancelled job left behind. Docker state is per host, so this only helps on the same host
+  # as that job. Ephemeral runners remove the rest. Skipped when the `runner` job failed (no labels to run on).
+  cleanup:
+    needs: [runner, matrix, build]
+    if: always() && needs.runner.result == 'success'
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    steps:
+      - name: remove leftover containers, images and volumes of this run
+        run: |
+          docker ps -aq --filter "label=$RUN_LABEL" | xargs -r docker rm -f
+          docker image ls -aq --filter "label=$RUN_LABEL" | sort -u | xargs -r docker image rm -f
+          docker volume ls -q --filter "label=$RUN_LABEL" | xargs -r docker volume rm -f
