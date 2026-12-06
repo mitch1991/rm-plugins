@@ -26,8 +26,9 @@ and the next steps, so any person or agent can pick the work up.
 - One request → one branch → preferably one git worktree. Others may be working in parallel: never reset, clean,
   stash, delete or modify unrelated work.
 - Never commit to the default branch directly. Push the task branch and open a PR.
-- **Never merge, squash, rebase into, cherry-pick into or fast-forward the default branch.** Only the maintainer
-  merges, and only with explicit per-task approval. A PR, passing CI or "done" is not approval.
+- **Never merge, squash, rebase into, cherry-pick into or fast-forward the default branch yourself.** PRs are
+  merged automatically once the review window passes without comments (or on approval). This was the maintainer's
+  choice on 2026-12-06.
 - After opening a PR: watch CI and fix failures. Wait for the first review and address each comment one by one,
   resolving each after it is fixed.
 
@@ -49,7 +50,9 @@ maintainer before implementation.
 | Item | State |
 |---|---|
 | Repository | Created. Docs only (`README.md`, this file, `docs/vpn/DESIGN.md`). |
-| VPN design | Written: [docs/vpn/DESIGN.md](vpn/DESIGN.md). Direction approved, details open (see 5). |
+| VPN design | Written: [docs/vpn/DESIGN.md](vpn/DESIGN.md). Direction approved. |
+| Task plan | [docs/vpn/TASKS.md](vpn/TASKS.md): one PR per task, device tasks marked **DEVICE** |
+| CI | Self-hosted runners `[self-hosted, local-hosted]` with Docker. Every workflow ends with an `always()` cleanup job. |
 | Phase 0 spike | Not started |
 | xovi / AppLoad on the tablet | Not installed |
 | Server side (WireGuard on the home firewall) | Not configured yet |
@@ -87,7 +90,9 @@ maintainer before implementation.
 
 ## 6. Next steps
 
-1. **Phase 0 spike** (branch `feat/vpn-spike`), the go/no-go:
+The ordered, PR-sized plan is [docs/vpn/TASKS.md](vpn/TASKS.md). The Phase 0 outline it is based on:
+
+1. **Phase 0 spike**, the go/no-go:
    1. Install the 3.29.1.0 SDK toolchain in a build container.
    2. Fetch the kernel tarball for `rmpp_6.12.49_v3.29.x`, then `make ferrari_defconfig`, enable `TUN=m`,
       `WIREGUARD=m`, set `LOCALVERSION` to match the vermagic, and build `modules`.

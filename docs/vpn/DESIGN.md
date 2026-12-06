@@ -1,6 +1,6 @@
-# VPN plugin: design (v2)
+# VPN plugin: design (v2.1)
 
-Status: **approved direction, pending Phase 0 (go/no-go spike).** Design v2.1.
+Status: **approved direction, pending Phase 0 (go/no-go spike).** Implementation plan: [TASKS.md](TASKS.md).
 Target: reMarkable Paper Pro (`ferrari`, aarch64), software **3.29.1.0** first.
 
 ## 1. Goal
@@ -29,6 +29,7 @@ Collected on a Paper Pro running 3.29.1.0. Public information only.
 | Module compression | `CONFIG_MODULE_COMPRESS_ZSTD=y` (on-device modules are `.ko.zst`) |
 | Missing | `CONFIG_TUN`, `CONFIG_WIREGUARD` (no `/dev/net/tun`, no modules) |
 | Present as modules | `CRYPTO_CURVE25519`, `CRYPTO_CHACHA20POLY1305`, `CRYPTO_BLAKE2B`, `IP_NF_IPTABLES`, `IP6_NF_IPTABLES`, `ip_tunnel`, `tunnel4` |
+| Still to verify (Phase 0) | WireGuard `select`s the library variants (`CRYPTO_LIB_CURVE25519`, `CRYPTO_LIB_CHACHA20POLY1305`, BLAKE2s), `NET_UDP_TUNNEL`, `DST_CACHE` and NEON helpers. Any of these that is bool/built-in and not already `=y` would change the kernel image, so the build must fail on such a config change. |
 | DNS | `systemd-resolved` active; `/etc/resolv.conf → /etc/resolv-conf.systemd` |
 | Filesystems | root read-only (`ro` on cmdline); `/home` is an encrypted dm-crypt volume with ample space |
 | Boot | `panic=2` on the kernel cmdline (auto-reboot after a panic) |
@@ -108,7 +109,7 @@ A new tab in Settings with these sections:
 
 ### 5.3 Glue between QML and the daemon
 
-`rm-vpn.so` is a small xovi extension that registers a QML type (for example `RmVpn 1.0`) exposing properties
+`rm-vpn.so` is a small C++/Qt xovi extension that registers a QML type (for example `RmVpn 1.0`) exposing properties
 (state, stats, profile summary without secrets) and invokable methods (up, down, setProfile, markHome, …), backed by
 the daemon socket. Alternative if a shared component is preferable: the community `xovi-message-broker`. Decide in
 Phase 2.
@@ -162,7 +163,9 @@ The VPN changes state **only** when the user taps the quick settings toggle, use
   - IPv6: `::/1` + `8000::/1` via `wg0` when the profile has IPv6, else IPv6 is blocked while up (no leak).
 - Roaming: on any gateway or link change, re-point the endpoint host route. WireGuard re-handshakes by itself.
 - DNS: profile DNS set on `wg0` through systemd-resolved with routing domain `~.`, so all lookups use the tunnel.
-- Kill switch (optional): iptables drops traffic not leaving via `wg0`, except the endpoint and DHCP.
+- Kill switch (optional): route-based, no iptables. While the VPN is on, the full-tunnel routes and the IPv6 block
+  stay in place even in Error, so traffic fails closed instead of leaking. `usb0` (USB SSH) is never affected.
+- A hostname endpoint is resolved before the tunnel comes up and again on every gateway or link change.
 - Teardown restores the previous routes and DNS exactly, including after a daemon crash (state journal).
 
 ## 9. Persistence and software updates
@@ -171,6 +174,7 @@ The VPN changes state **only** when the user taps the quick settings toggle, use
   User data lives under `/home/root/.local/share/rm-plugins/vpn/`.
 - The systemd unit lives in `/etc` and is wiped by software updates. **Repair** (UI) or `rm-vpn repair` (CLI)
   re-installs it. xovi itself also has to be restarted or reinstalled after updates, per xovi's own instructions.
+  Until xovi is back the UI is gone, so the dependable recovery path is `rm-vpn repair` over USB SSH.
 - After an update to an unsupported version: no modules load, no UI patches load. Settings and keys are kept.
 
 ## 10. Repository layout and build
@@ -231,5 +235,5 @@ An OPNsense walkthrough will be added with placeholders only.
 | Configuration | Own tab in Settings |
 | Credentials | Entered or generated on the tablet. Never in the repo. |
 | Home network | Identified on the tablet (gateway IP + MAC). Never in the repo. |
-| Kill switch | Off by default (user can enable it in Settings → VPN → Advanced) |
+| Kill switch | Off by default (user can enable it in Settings → VPN → Advanced). Route-based, never blocks `usb0`. |
 | Automatic toggling | **None.** Manual only: no auto-connect, no auto-off at home. VPN is off after reboot. |
