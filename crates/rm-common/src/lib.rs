@@ -1,5 +1,6 @@
 //! Code shared by the rm-plugins daemons, CLIs and tools.
 
+#[cfg(feature = "firmware")]
 pub mod firmware;
 
 /// Name of the directory below `/home/root/rm-plugins/` that holds the VPN plugin (DESIGN §9).
