@@ -1,0 +1,23 @@
+# One entry per supported reMarkable software version. Today only the unit test in
+# crates/rm-common reads this file. The kernel module build (T3) and its CI matrix (T4) will use it,
+# so adding an entry here does not build anything yet.
+# Public data only. The kernel tarball and SDK checksums were computed from the files at the URLs
+# below. reMarkable publishes no checksum for the SDK installer, so `sdk_sha256` is trust-on-first-use.
+
+[[firmware]]
+version = "3.29.1.0"
+device = "ferrari"
+arch = "aarch64"
+kernel_release = "6.12.49"
+vermagic = "6.12.49+git-imx8mm-ferrari-geadc2c7b4701 SMP preempt mod_unload modversions aarch64"
+kernel_repo = "reMarkable/linux-imx-rm"
+kernel_branch = "rmpp_6.12.49_v3.29.x"
+# Commit that added the tarball. The URL is pinned to it because branches move.
+kernel_commit = "4e2d3d6ff9ca2db8f7fecfbcab94d82912d3f3d5"
+kernel_tarball = "linux-imx-rel-6.0-y-3.29.1.0-eadc2c7b4701.tar.gz"
+# git LFS object, served by media.githubusercontent.com
+kernel_tarball_url = "https://media.githubusercontent.com/media/reMarkable/linux-imx-rm/4e2d3d6ff9ca2db8f7fecfbcab94d82912d3f3d5/linux-imx-rel-6.0-y-3.29.1.0-eadc2c7b4701.tar.gz"
+kernel_tarball_sha256 = "0195788788e506fa2b2e7cf32112f6eee14930a8ad4d58be2b9960582c7d62bc"
+sdk_installer = "remarkable-production-image-6.0.112-ferrari-public-x86_64-toolchain.sh"
+sdk_url = "https://storage.googleapis.com/remarkable-codex-toolchain/3.29.1.0/remarkable-production-image-6.0.112-ferrari-public-x86_64-toolchain.sh"
+sdk_sha256 = "e517362f102f77e0b140c0ed53a74bea8a3e6fe4048199ea44df7d9af2683ebb"
