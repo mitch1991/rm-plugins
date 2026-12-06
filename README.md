@@ -1,0 +1,58 @@
+# rm-plugins
+
+Plugins and system extensions for the **reMarkable Paper Pro**, built and maintained as one monorepo.
+
+> **Status:** planning. Nothing here is installable yet. Read the [handover document](docs/HANDOVER.md) first.
+
+> **Unofficial.** This project is not affiliated with or endorsed by reMarkable AS. Modifying your tablet
+> (developer mode, kernel modules, UI extensions) is at your own risk and may need redoing after every
+> software update.
+
+## Plugins
+
+| Plugin | What it does | Status |
+|---|---|---|
+| [`vpn`](docs/vpn/DESIGN.md) | WireGuard client. Routes all tablet traffic through a WireGuard server. Toggle in the swipe-down quick settings, configuration in its own Settings tab. | Design, Phase 0 next |
+
+More plugins will be added as separate folders under `apps/`, sharing code from `crates/`.
+
+## Supported devices
+
+| Device | Architecture | Status |
+|---|---|---|
+| reMarkable Paper Pro (`ferrari`) | aarch64 | Target |
+| reMarkable Paper Pro Move (`chiappa`) | aarch64 | Not planned yet |
+| reMarkable 1 / 2 | armv7 | Not planned |
+
+Supported software versions are listed per plugin. Kernel modules are built per software version
+(see [`firmware.toml`](docs/vpn/DESIGN.md#8-repository-layout-and-build) once it exists).
+
+## Planned repository layout
+
+```
+rm-plugins/
+├─ Cargo.toml                 # Rust workspace
+├─ firmware.toml              # software version → kernel source branch → vermagic → SDK
+├─ crates/
+│  └─ rm-common/              # shared: daemon IPC, systemd/persistence helpers, xovi glue
+├─ apps/
+│  └─ vpn/                    # daemon, CLI, UI extensions, kernel module build
+├─ tools/                     # deploy over USB/SSH, dev helpers
+├─ docs/
+│  ├─ HANDOVER.md             # start here: context, decisions, rules, next steps
+│  └─ vpn/DESIGN.md           # VPN plugin design
+└─ .github/workflows/         # CI: build, per-firmware kernel modules, releases
+```
+
+## Rules for contributors (humans and agents)
+
+- **This is a public repository. Never commit anything private:** no keys, passwords, WireGuard configs,
+  IP addresses, hostnames or network identifiers of a real network. Use placeholders such as
+  `vpn.example.com` and `203.0.113.10`. Credentials and network identification are entered **on the tablet**
+  during setup and stored only on the tablet.
+- One request, one branch, preferably one git worktree. Never commit to the default branch directly.
+- Open a PR. Merging is done by the maintainer only.
+
+## License
+
+To be decided (GPL-compatible licensing is likely, since kernel modules are built from GPL-2.0 sources).

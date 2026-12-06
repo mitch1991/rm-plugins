@@ -1,0 +1,34 @@
+# Build output
+/target/
+**/target/
+*.ko
+*.ko.zst
+*.o
+*.mod
+*.mod.c
+modules.order
+Module.symvers
+/dist/
+/out/
+
+# Secrets: never commit (public repository, see docs/HANDOVER.md)
+*.conf
+!**/systemd/**/*.conf
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.psk
+*privatekey*
+*private_key*
+.env
+.env.*
+secrets/
+profiles/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
