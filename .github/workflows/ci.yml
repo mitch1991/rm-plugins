@@ -1,0 +1,121 @@
+name: ci
+
+# Rules for these runners are in docs/HANDOVER.md section 1.3 (public repository).
+# Never switch this to pull_request_target and never check out PR code from a fork on the self-hosted runners.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Every container, image and volume this run creates carries this label, so cleanup removes
+  # only its own resources and never touches parallel jobs.
+  RUN_LABEL: ci.run=${{ github.run_id }}-${{ github.run_attempt }}
+  RUST_IMAGE: rust:1
+
+jobs:
+  # Fork PRs run on GitHub-hosted runners (no secrets, nothing persistent). Everything else uses
+  # the maintainer's self-hosted runners. The job names stay the same either way, so the required
+  # status checks are satisfied in both cases.
+  runner:
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.pick.outputs.labels }}
+    steps:
+      - id: pick
+        env:
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "$IS_FORK" = "true" ]; then
+            echo 'labels=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'labels=["self-hosted","local-hosted"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  lint:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: fmt and clippy
+        run: |
+          docker run --rm --label "$RUN_LABEL" -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
+            rustup component add rustfmt clippy &&
+            cargo fmt --all -- --check &&
+            cargo clippy --workspace --all-targets --locked -- -D warnings;
+            rc=$?; chown -R '"$(id -u):$(id -g)"' /work; exit $rc'
+      - name: cleanup
+        if: always()
+        run: |
+          rm -rf target
+          docker ps -aq --filter "label=$RUN_LABEL" | xargs -r docker rm -f
+          docker image ls -q --filter "label=$RUN_LABEL" | xargs -r docker rmi -f
+          docker volume ls -q --filter "label=$RUN_LABEL" | xargs -r docker volume rm -f
+
+  test:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: test
+        run: |
+          docker run --rm --label "$RUN_LABEL" -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
+            cargo test --workspace --locked;
+            rc=$?; chown -R '"$(id -u):$(id -g)"' /work; exit $rc'
+      - name: cleanup
+        if: always()
+        run: |
+          rm -rf target
+          docker ps -aq --filter "label=$RUN_LABEL" | xargs -r docker rm -f
+          docker image ls -q --filter "label=$RUN_LABEL" | xargs -r docker rmi -f
+          docker volume ls -q --filter "label=$RUN_LABEL" | xargs -r docker volume rm -f
+
+  # Device binaries are static aarch64 musl. `cargo check` needs no cross linker, so this catches
+  # target-specific compile errors early. The linked build is added with the first binary crate (T13).
+  musl-check:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: check aarch64-unknown-linux-musl
+        run: |
+          docker run --rm --label "$RUN_LABEL" -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
+            rustup target add aarch64-unknown-linux-musl &&
+            cargo check --workspace --locked --target aarch64-unknown-linux-musl;
+            rc=$?; chown -R '"$(id -u):$(id -g)"' /work; exit $rc'
+      - name: cleanup
+        if: always()
+        run: |
+          rm -rf target
+          docker ps -aq --filter "label=$RUN_LABEL" | xargs -r docker rm -f
+          docker image ls -q --filter "label=$RUN_LABEL" | xargs -r docker rmi -f
+          docker volume ls -q --filter "label=$RUN_LABEL" | xargs -r docker volume rm -f
+
+  # The job-level steps above clean up after themselves. This job catches what a cancelled or
+  # crashed job left behind, using the same run label (never a global prune).
+  cleanup:
+    needs: [runner, lint, test, musl-check]
+    if: always()
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    steps:
+      - name: remove leftovers of this run
+        run: |
+          docker ps -aq --filter "label=$RUN_LABEL" | xargs -r docker rm -f
+          docker image ls -q --filter "label=$RUN_LABEL" | xargs -r docker rmi -f
+          docker volume ls -q --filter "label=$RUN_LABEL" | xargs -r docker volume rm -f

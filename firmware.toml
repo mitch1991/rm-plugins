@@ -1,0 +1,19 @@
+# One entry per supported reMarkable software version. The kernel module build (apps/vpn/kmods)
+# and CI read this file, so adding a version here adds it to the build matrix.
+# Public data only. Checksums were computed from the files at the URLs below.
+
+[[firmware]]
+version = "3.29.1.0"
+device = "ferrari"
+arch = "aarch64"
+kernel_release = "6.12.49"
+vermagic = "6.12.49+git-imx8mm-ferrari-geadc2c7b4701 SMP preempt mod_unload modversions aarch64"
+kernel_repo = "reMarkable/linux-imx-rm"
+kernel_branch = "rmpp_6.12.49_v3.29.x"
+kernel_tarball = "linux-imx-rel-6.0-y-3.29.1.0-eadc2c7b4701.tar.gz"
+# git LFS object, served by media.githubusercontent.com
+kernel_tarball_url = "https://media.githubusercontent.com/media/reMarkable/linux-imx-rm/rmpp_6.12.49_v3.29.x/linux-imx-rel-6.0-y-3.29.1.0-eadc2c7b4701.tar.gz"
+kernel_tarball_sha256 = "0195788788e506fa2b2e7cf32112f6eee14930a8ad4d58be2b9960582c7d62bc"
+sdk_installer = "remarkable-production-image-6.0.112-ferrari-public-x86_64-toolchain.sh"
+sdk_url = "https://storage.googleapis.com/remarkable-codex-toolchain/3.29.1.0/remarkable-production-image-6.0.112-ferrari-public-x86_64-toolchain.sh"
+sdk_sha256 = "e517362f102f77e0b140c0ed53a74bea8a3e6fe4048199ea44df7d9af2683ebb"

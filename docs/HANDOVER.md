@@ -44,9 +44,9 @@ and the next steps, so any person or agent can pick the work up.
 A public repo on self-hosted runners lets anyone who opens a PR run code on the runner host, and access to the
 Docker socket is effectively root on that host. So:
 
-- Workflows on `[self-hosted, local-hosted]` trigger only on `push` to this repository's branches, on tags, and on
-  `pull_request` **from branches of this repository**. Every job has the guard
-  `if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'`.
+- Jobs run on `[self-hosted, local-hosted]` only for `push` and for `pull_request` **from branches of this
+  repository**. A first `runner` job picks the labels: a fork PR gets `ubuntu-latest` instead (see `ci.yml`). Job
+  names stay the same, so required status checks work for both.
 - Never use `pull_request_target` or `workflow_run` together with a checkout of PR code.
 - Repository setting: "Require approval for all outside collaborators" for fork PR workflows.
 - PRs from forks get lint/test only, on GitHub-hosted runners, with no secrets.
