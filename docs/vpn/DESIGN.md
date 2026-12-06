@@ -163,9 +163,18 @@ The VPN changes state **only** when the user taps the quick settings toggle, use
   - IPv6: `::/1` + `8000::/1` via `wg0` when the profile has IPv6, else IPv6 is blocked while up (no leak).
 - Roaming: on any gateway or link change, re-point the endpoint host route. WireGuard re-handshakes by itself.
 - DNS: profile DNS set on `wg0` through systemd-resolved with routing domain `~.`, so all lookups use the tunnel.
-- Kill switch (optional): route-based, no iptables. While the VPN is on, the full-tunnel routes and the IPv6 block
-  stay in place even in Error, so traffic fails closed instead of leaking. `usb0` (USB SSH) is never affected.
-- A hostname endpoint is resolved before the tunnel comes up and again on every gateway or link change.
+- Without the kill switch, the `/1` routes belong to `wg0`. If `wg0` disappears (daemon crash, link error), the
+  kernel removes them and traffic falls back to Wi-Fi.
+- Kill switch (optional): route-based, no iptables. When on, the daemon also adds `blackhole` routes for
+  `0.0.0.0/1`, `128.0.0.0/1`, `::/1` and `8000::/1` with a higher metric than the `wg0` routes. These routes do not
+  depend on `wg0`, so they stay even when `wg0` is gone. They are journalled and removed only when the user turns
+  the VPN off (or by `rm-vpn down` after a crash). The exceptions follow from the routing table: the endpoint host
+  route, the connected Wi-Fi subnet (needed for DHCP and the gateway) and `usb0` (USB SSH). Known gaps: sockets bound
+  to `wlan0` and traffic to the local subnet. If these must be closed, T19 evaluates nftables over netlink.
+- A hostname endpoint is resolved before the tunnel comes up and again on every gateway or link change. The lookup
+  goes **through the physical uplink**, not the tunnel: systemd-resolved `ResolveHostname` with the uplink's
+  ifindex. Until a new lookup succeeds, the last known IP stays in use. A new IP replaces the old host route
+  through the journal.
 - Teardown restores the previous routes and DNS exactly, including after a daemon crash (state journal).
 
 ## 9. Persistence and software updates
@@ -199,13 +208,14 @@ Releases: one zip per plugin and software version, plus checksums.
 
 | Phase | Delivers | Exit criterion |
 |---|---|---|
-| **0. Spike** | Build `tun.ko` + `wireguard.ko` for 3.29.1.0, `insmod` them, bring a tunnel up by hand | Tablet reaches the server over `wg0` from outside the home network |
+| **0. Spike** | Build `tun.ko` + `wireguard.ko` for 3.29.1.0, `insmod` them, create `wg0` by hand | Modules load without version/CRC errors and `ip link add wg0 type wireguard` succeeds. The handshake over `wg0` is tested later, with the release (TASKS T21), by the maintainer's choice. |
 | 1. Daemon + CLI | `rm-vpnd`, `rm-vpn` (keygen, setup, up/down/status, mark-home, repair), routing, DNS, roaming | Full tunnel survives Wi-Fi changes and sleep/resume |
 | 2. UI | xovi setup guide, `rm-vpn.so`, quick settings tile, Settings → VPN tab | Set up end to end on the tablet without SSH |
 | 3. CI + releases | firmware matrix, kmods build, release zips, deploy script | Clean install from a release on a fresh tablet |
 | 4. Hardening | kill switch, update recovery, diagnostics | Survives a software update with a clear recovery path |
 
-Phase 0 is go/no-go. Fallback if our modules do not load: a userspace WireGuard client exposing a local proxy, used by
+Phase 0 is go/no-go for loading. A module that loads but fails at runtime is found only at T21. The maintainer accepted
+that risk to keep device work at the end. Fallback if our modules do not load or do not work: a userspace WireGuard client exposing a local proxy, used by
 the cloud-sync proxy only (no full tunnel).
 
 ## 12. Server side (documented generically)

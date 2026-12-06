@@ -12,9 +12,11 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 - Nothing private in the repo (see [HANDOVER.md](../HANDOVER.md) §1.1). Test keys are generated at test time.
 - Rust code: `cargo fmt`, `cargo clippy -D warnings`, `cargo test` pass. Device binaries are static
   `aarch64-unknown-linux-musl`.
-- CI runs on self-hosted runners labelled `[self-hosted, local-hosted]` (Docker available). **Every workflow ends
-  with a cleanup job that has `if: always()`**. It removes the workspace, build trees, containers, images and volumes
-  that the run created, so the runner gets its disk space back.
+- CI runs on self-hosted runners labelled `[self-hosted, local-hosted]` (Docker available), following the security
+  and cleanup rules in [HANDOVER.md](../HANDOVER.md) §1.3. In short: no fork PRs on these runners. **Every job that
+  creates resources ends with an `if: always()` cleanup step**, which removes its build trees and only the Docker
+  resources labelled with the run ID. Every workflow also ends with an `if: always()` cleanup job for anything a
+  cancelled job left behind.
 
 ## Tasks
 
@@ -25,7 +27,7 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 | T3 | Kernel module build script (`apps/vpn/kmods/build.sh`) with offline checks | 0 | T2 |
 | T4 | CI: kmods build in Docker, per `firmware.toml` entry, artifacts + cleanup | 3 | T3 |
 | T5 | Device spike kit: install/insmod checklist and a read-only info collector | 0 | T3 |
-| T6 | **DEVICE**: insmod + `dmesg` check (about 5 min), record in `SPIKE.md` | 0 | T5 |
+| T6 | **DEVICE**: insmod + `dmesg` + `ip link add wg0` (about 5 min), record in `SPIKE.md` | 0 | T4, T5 |
 | T7 | `rm-common`: IPC protocol, paths, state journal, systemd unit helper | 1 | T2 |
 | T8 | Daemon: key generation, protected profile store, profile validation, `.conf` import | 1 | T7 |
 | T9 | Daemon: kernel module loader | 1 | T7, T6 |
@@ -51,8 +53,9 @@ clippy, test, a musl aarch64 cross build check, cleanup job. Done when CI is gre
 **T3 Kernel module build.** `build.sh <version>` reads `firmware.toml` and downloads the SDK and the kernel tarball
 (checksums verified). It runs `ferrari_defconfig` and sets `TUN=m`, `WIREGUARD=m` and `LOCALVERSION`. Then it runs
 `make modules` and writes `out/kmods/<uname -r>/`. Checks that fail the build:
-- **Config diff guard:** after `olddefconfig`, no symbol may change to or from `=y`. A changed built-in option means
-  our kernel no longer matches the one on the tablet.
+- **Config diff guard:** the final `.config` must equal the stock `ferrari_defconfig` result, except for an
+  explicit allowlist of new `=m` symbols (`TUN`, `WIREGUARD` and what they select). Any other difference fails the
+  build, including int/string values and `n`↔`m`, because it can change struct layouts or symbol CRCs.
 - The vermagic of every `.ko` equals the value in `firmware.toml`.
 - A list of the modules required at load time (`modinfo -F depends`), split into "we ship" and "stock on the
   device".
@@ -61,15 +64,18 @@ Runs inside a Docker image (`apps/vpn/kmods/Dockerfile`) so local builds and CI 
 
 **T4 CI kmods.** A workflow job matrix comes from `firmware.toml` and runs T3 in Docker. It caches the SDK and the
 tarball and uploads `kmods-<version>` artifacts. It triggers on changes under `apps/vpn/kmods/` and
-`firmware.toml`. Ends with the `always()` cleanup job.
+`firmware.toml`. Cleanup follows HANDOVER §1.3: an `always()` step in the build job removes the kernel tree and
+the run-labelled containers, images and volumes, and a final `always()` job removes anything left over.
 
 **T5 Spike kit.** `docs/vpn/SPIKE.md` with copy-paste steps. It also adds `tools/spike/collect-info.sh`, a
 read-only collector that runs over SSH and prints `uname -r`, `lsmod`, the stock module list and `modinfo` for the
 WireGuard dependencies. No network identifiers are collected.
 
-**T6 DEVICE: insmod.** The maintainer copies the T4 artifact and loads the modules in dependency order with
-`insmod`, then pastes `dmesg` and the collector output. Go: the modules load without version or CRC errors. No-go:
-switch to the fallback in DESIGN §11, then re-plan T9 to T13. The full tunnel test waits for T21.
+**T6 DEVICE: insmod.** The maintainer copies the T4 artifact (or a local T3 build) and loads the modules
+in dependency order with `insmod`. They then run `ip link add wg0 type wireguard` and `ip link del wg0`, and paste
+`dmesg` and the collector output. Go: the modules load without version or CRC errors. No-go:
+switch to the fallback in DESIGN §11, then re-plan T9 to T13. The handshake test waits for T21 (maintainer's
+choice). A module that loads but fails at runtime is therefore found only there.
 
 **T7 rm-common.** Versioned JSON request/response protocol over `/run/rm-vpn.sock`, with a maximum message size,
 `SO_PEERCRED` check (root only) and no secrets in any response type. Path constants (DESIGN §9). Append-only state
@@ -93,8 +99,8 @@ counters for status.
 written to the journal first, so teardown, including after a crash, restores the exact previous state.
 
 **T12 Events.** rtnetlink watcher: on a gateway or link change, re-point the endpoint route, and look up a hostname
-endpoint again. logind sleep/resume: re-apply routes and DNS. Home detection compares the default gateway
-IPv4 + MAC with the stored pairs, for information only. Error state when the handshake is stale. The state never
+endpoint again through the uplink (DESIGN §8). Kill switch `blackhole` routes. logind sleep/resume: re-apply
+routes and DNS. Home detection compares the default gateway IPv4 + MAC with the stored pairs, for information only. Error state when the handshake is stale. The state never
 toggles by itself (DESIGN §7a).
 
 **T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
@@ -132,9 +138,9 @@ followed by repair. Results go in `SPIKE.md` / release notes.
 
 | Topic | Decision | Why |
 |---|---|---|
-| Merging | PRs auto-merge after the review window | Maintainer's choice, 2026-12-06 |
+| Merging | PRs auto-merge after the review window, once required checks are green and no feedback is open (HANDOVER §1.2) | Maintainer's choice, 2026-12-06 |
 | Device work | At the end, except T6 (go/no-go load test) and T14 (QML needed for UI) | Agents can't reach the tablet. Only work that would be wasted without them comes early. |
-| Kill switch | Route-based: while the VPN is on, the full-tunnel routes and IPv6 block stay in place even in Error, so traffic fails closed. No iptables. | Avoids depending on the tablet's `iptables` binary or re-implementing its socket API. Can be revisited in T19. |
+| Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. nftables over netlink can be evaluated in T19 for the remaining gaps. |
 | Recovery path | The kill switch never blocks `usb0`, and `rm-vpn` over USB SSH is always the recovery path | After an update both xovi and the unit are gone, so the UI can't repair itself |
 | `rm-vpn.so` language | C++/Qt (everything else Rust) | Registering a QML type needs Qt's C++ API |
-| CI | `[self-hosted, local-hosted]`, Docker builds, `always()` cleanup job | Maintainer's runners |
+| CI | `[self-hosted, local-hosted]`, Docker builds, no fork PRs, run-labelled `always()` cleanup per job + final job | Maintainer's runners in a public repo (HANDOVER §1.3) |

@@ -26,13 +26,39 @@ and the next steps, so any person or agent can pick the work up.
 - One request → one branch → preferably one git worktree. Others may be working in parallel: never reset, clean,
   stash, delete or modify unrelated work.
 - Never commit to the default branch directly. Push the task branch and open a PR.
-- **Never merge, squash, rebase into, cherry-pick into or fast-forward the default branch yourself.** PRs are
-  merged automatically once the review window passes without comments (or on approval). This was the maintainer's
-  choice on 2026-12-06.
-- After opening a PR: watch CI and fix failures. Wait for the first review and address each comment one by one,
-  resolving each after it is fixed.
+- **Never merge, squash, rebase into, cherry-pick into or fast-forward the default branch yourself.** The
+  maintainer has enabled auto-merge for agent PRs. A PR merges only when **all** of these hold:
+  - required status checks are green. Once CI exists (T2 in [TASKS.md](vpn/TASKS.md)), they are enforced by branch
+    protection on the default branch;
+  - no review feedback is open. Every comment pauses the merge until it is answered;
+  - 10 minutes have passed since the last push or comment with no new feedback, or the maintainer approved.
+  The maintainer can stop any merge by leaving a comment or turning auto-merge off for the project.
+- **Rule changes are recorded where they can be checked.** A change to this section must land in its own PR whose
+  description states the decision and its date, and the maintainer must be able to block it during the review
+  window. This rule came from the maintainer's instruction to the agent on 2026-12-06 and was introduced in PR #1.
+- After opening a PR: watch CI and fix failures. Address each review comment one by one, and resolve each one
+  after it is fixed.
 
-### 1.3 Design before code
+### 1.3 CI on self-hosted runners (public repository)
+
+A public repo on self-hosted runners lets anyone who opens a PR run code on the runner host, and access to the
+Docker socket is effectively root on that host. So:
+
+- Workflows on `[self-hosted, local-hosted]` trigger only on `push` to this repository's branches, on tags, and on
+  `pull_request` **from branches of this repository**. Every job has the guard
+  `if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'`.
+- Never use `pull_request_target` or `workflow_run` together with a checkout of PR code.
+- Repository setting: "Require approval for all outside collaborators" for fork PR workflows.
+- PRs from forks get lint/test only, on GitHub-hosted runners, with no secrets.
+- Prefer ephemeral runners (one job per runner, recreated afterwards) or runners in an isolated VM.
+- `permissions:` is set to the minimum in every workflow (default `contents: read`).
+- **Cleanup:** every job that creates resources ends with an `if: always()` step that removes its build trees and
+  only the containers, images and volumes labelled `ci.run=${{ github.run_id }}-${{ github.run_attempt }}`. Never run
+  a global `docker system prune`, because parallel jobs may still need their resources. Each workflow also ends
+  with an `if: always()` cleanup job that removes anything left with that run's label (for example, from a
+  cancelled job).
+
+### 1.4 Design before code
 
 New plugins and major changes start with a design document under `docs/<plugin>/DESIGN.md`, reviewed by the
 maintainer before implementation.
@@ -49,10 +75,10 @@ maintainer before implementation.
 
 | Item | State |
 |---|---|
-| Repository | Created. Docs only (`README.md`, this file, `docs/vpn/DESIGN.md`). |
+| Repository | Created. Docs only (`README.md`, this file, `docs/vpn/DESIGN.md`, `docs/vpn/TASKS.md`). |
 | VPN design | Written: [docs/vpn/DESIGN.md](vpn/DESIGN.md). Direction approved. |
 | Task plan | [docs/vpn/TASKS.md](vpn/TASKS.md): one PR per task, device tasks marked **DEVICE** |
-| CI | Self-hosted runners `[self-hosted, local-hosted]` with Docker. Every workflow ends with an `always()` cleanup job. |
+| CI | Self-hosted runners `[self-hosted, local-hosted]` with Docker. Cleanup and runner security rules are in §1.3. |
 | Phase 0 spike | Not started |
 | xovi / AppLoad on the tablet | Not installed |
 | Server side (WireGuard on the home firewall) | Not configured yet |
@@ -84,8 +110,8 @@ maintainer before implementation.
 | Credentials | Generated/entered **on the tablet**. Key pair generated on device; the public key is shown for the server admin. |
 | Home network | Identified **on the tablet** ("Mark current network as home": gateway IP + MAC). Shown in the UI only, never acted on. |
 | UI technology | xovi + qt-resource-rebuilder `.qmd` patches + a small xovi extension bridging QML to the daemon. AppLoad not needed. |
-| Languages | Rust (daemon, CLI, shared crates, xovi extension where practical), QML for UI patches |
-| Kill switch | Off by default, user can enable it |
+| Languages | Rust (daemon, CLI, shared crates). C++/Qt for the xovi extension `rm-vpn.so` (registering a QML type needs Qt's C++ API). QML for UI patches. |
+| Kill switch | Off by default, user can enable it. Route-based: `blackhole` routes that do not depend on `wg0` (DESIGN §8). Never blocks `usb0`. |
 | Automatic toggling | **None.** The VPN is strictly manual: no auto-connect, no auto-off at home, off after reboot. Home-network detection is informational only. |
 
 ## 6. Next steps
@@ -98,8 +124,8 @@ The ordered, PR-sized plan is [docs/vpn/TASKS.md](vpn/TASKS.md). The Phase 0 out
       `WIREGUARD=m`, set `LOCALVERSION` to match the vermagic, and build `modules`.
    3. Confirm the vermagic of the built `.ko` files equals the device's, and that `modprobe --dump-modversions`
       CRCs line up.
-   4. Copy to the tablet, `insmod` in dependency order, check `dmesg`. Bring up `wg0` manually with throwaway test
-      keys against a test server, from outside the home network.
+   4. Copy to the tablet, `insmod` in dependency order, check `dmesg`, and create and delete `wg0` with `ip link`.
+      The handshake test with a server is deferred to the end-to-end validation (TASKS T21).
    5. Record results in `docs/vpn/SPIKE.md` (no private data).
 2. Write the generic server-side guide (placeholders only).
 3. Phase 1: daemon + CLI, as designed.
