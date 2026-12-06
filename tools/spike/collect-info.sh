@@ -2,7 +2,8 @@
 # Read-only device info collector for the WireGuard module spike (docs/vpn/SPIKE.md).
 # Usage: ssh root@<device> 'sh -s' < tools/spike/collect-info.sh > spike-info.txt
 # It only reads: it loads nothing, writes nothing and changes no settings. It prints the kernel release, the loaded
-# modules, the stock module files and modinfo for the modules WireGuard depends on. It deliberately never reads
+# modules, kernel state (taint, signature enforcement, module config), the stock module files and modinfo for the
+# modules WireGuard depends on. It deliberately never reads
 # addresses, MACs, hostnames, serial numbers, Wi-Fi or routing data, so the output is safe to paste into an issue.
 set -u
 
@@ -14,6 +15,16 @@ section() { printf '\n=== %s ===\n' "$1"; }
 
 section "uname -r"
 uname -r
+
+section "kernel state"
+echo "tainted: $(cat /proc/sys/kernel/tainted 2>&1)"
+echo "modules_disabled: $(cat /proc/sys/kernel/modules_disabled 2>&1)"
+echo "sig_enforce: $(cat /sys/module/module/parameters/sig_enforce 2>&1)"
+if [ -r /proc/config.gz ]; then
+  zcat /proc/config.gz | grep -E 'CONFIG_(MODVERSIONS|MODULE_SIG|MODULE_FORCE_LOAD|WIREGUARD|TUN)[= ]'
+else
+  echo "no /proc/config.gz"
+fi
 
 section "lsmod"
 lsmod
@@ -27,7 +38,21 @@ else
 fi
 
 for m in $deps; do
-  section "modinfo $m"
-  # A module that is built in or absent is a finding, not an error: report it and keep going.
-  modinfo "$m" 2>&1 || echo "modinfo failed for $m (built in or not installed)"
+  section "module $m"
+  # /sys/module/<name> exists for loaded and built-in modules; built-in ones have no initstate.
+  if [ ! -d "/sys/module/$m" ]; then
+    echo "state: not loaded"
+  elif [ -r "/sys/module/$m/initstate" ]; then
+    echo "state: $(cat "/sys/module/$m/initstate")"
+  else
+    echo "state: built in"
+  fi
+  [ -r "/sys/module/$m/srcversion" ] && echo "srcversion: $(cat "/sys/module/$m/srcversion")"
+  echo "-- modinfo (stock, from /lib/modules)"
+  modinfo "$m" 2>&1 || echo "no stock module file for $m"
+  # The spike copies modules to /tmp/spike; show what was actually loaded from there too.
+  if [ -f "/tmp/spike/$m.ko" ]; then
+    echo "-- modinfo (/tmp/spike/$m.ko)"
+    modinfo "/tmp/spike/$m.ko" 2>&1
+  fi
 done

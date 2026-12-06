@@ -9,16 +9,17 @@ Everything here is by hand over USB SSH. Nothing is installed permanently, and a
 
 - Device on the firmware listed in `firmware.toml` (3.29.1.0), connected by USB.
 - Developer mode on, so root SSH works. The USB address is `10.11.99.1`.
-- A build for exactly that firmware: the `kmods` artifact from CI, or a local `apps/vpn/kmods/build.sh 3.29.1.0`.
-  Both give a directory `kmods/<uname -r>/` with the `.ko` files and `deps.txt`.
+- A build for exactly that firmware: the `kmods` artifact from CI (unpack it so the files end up in
+  `out/kmods/<uname -r>/`), or a local `apps/vpn/kmods/build.sh 3.29.1.0`, which writes there directly.
+  The directory holds the `.ko` files and `deps.txt`.
 
 ```sh
 DEV=root@10.11.99.1
 REL=$(ssh $DEV uname -r)   # must equal the directory name of the build
-echo "$REL"; ls out/kmods/"$REL"/
+[ -n "$REL" ] && [ -d out/kmods/"$REL" ] && ls out/kmods/"$REL"/ || echo "STOP: no build for '$REL'"
 ```
 
-If the directory for `$REL` does not exist, stop. Modules built for another release must never be loaded
+If it prints STOP, do not continue. Modules built for another release must never be loaded
 (never use `insmod -f` or `modprobe -f`).
 
 ## 1. Collect device info (read-only)
@@ -32,12 +33,14 @@ WireGuard dependencies, and no network identifiers (no IPs, MACs, hostname or se
 
 ## 2. Copy the modules
 
-```sh
-scp out/kmods/"$REL"/*.ko $DEV:/tmp/
-ssh $DEV 'ls -l /tmp/*.ko'
-```
+The legacy protocol (`-O`) works on images without an SFTP server. A dedicated directory keeps the cleanup in
+step 5 away from unrelated files; `/tmp` is RAM, so nothing persists.
 
-`/tmp` is RAM, so nothing persists.
+```sh
+ssh $DEV 'mkdir -p /tmp/spike'
+scp -O out/kmods/"$REL"/*.ko $DEV:/tmp/spike/
+ssh $DEV 'ls -l /tmp/spike'
+```
 
 ## 3. Load in dependency order
 
@@ -46,24 +49,27 @@ ssh $DEV 'ls -l /tmp/*.ko'
 
 ```sh
 cat out/kmods/"$REL"/deps.txt
+ssh $DEV 'dmesg -c > /dev/null'        # empty the kernel log so step 6 only contains this spike
 ```
 
-For every `stock` line, make sure the module is loaded, then `insmod` each `shipped` line in the same order. In the
-following, replace `<stock>` and `<shipped>` with the names from `deps.txt`:
+For every `stock` line, make sure the module is loaded, then `insmod` each `shipped` line in the same order. Replace
+`<stock>` and `<shipped>` with the names from `deps.txt`; the file name uses the same name (`-` may be `_`):
 
 ```sh
-ssh $DEV 'modprobe <stock>'            # once per stock line; it is a no-op when loaded or built in
-ssh $DEV 'insmod /tmp/<shipped>.ko'    # once per shipped line, in file order
-ssh $DEV 'dmesg | tail -n 30'
+ssh $DEV 'modprobe <stock>; echo "modprobe rc=$?"'              # once per stock line; no-op when loaded or built in
+ssh $DEV 'insmod /tmp/spike/<shipped>.ko; echo "insmod rc=$?"'  # once per shipped line, in file order
+ssh $DEV 'dmesg'
 ```
 
-Stop at the first failure and go to step 6 with the `dmesg` output.
+Stop at the first non-zero rc and go to step 6.
 
 ## 4. Create and remove the interface
 
 ```sh
-ssh $DEV 'ip link add wg0 type wireguard && ip -d link show wg0 | head -n 3; ip link del wg0'
-ssh $DEV 'dmesg | tail -n 30'
+ssh $DEV 'ip link add wg0 type wireguard; echo "add rc=$?"'
+ssh $DEV 'ip -d link show wg0'
+ssh $DEV 'ip link del wg0; echo "del rc=$?"'
+ssh $DEV 'dmesg'
 ```
 
 Only `wg0` is created, with no address, key or route, so this does not touch the USB or Wi-Fi connection.
@@ -72,8 +78,18 @@ Only `wg0` is created, with no address, key or route, so this does not touch the
 
 ```sh
 ssh $DEV 'sh -s' < tools/spike/collect-info.sh > spike-after.txt
-ssh $DEV 'rmmod wireguard; rmmod tun; dmesg | tail -n 10'   # reverse load order; skip names you did not load
-ssh $DEV 'rm -f /tmp/*.ko'
+```
+
+Unload only the `shipped` modules, in reverse order of `deps.txt`, one command each. Stock modules stay loaded.
+List them with:
+
+```sh
+grep '^shipped ' out/kmods/"$REL"/deps.txt | awk '{print $2}' | tac
+```
+
+```sh
+ssh $DEV 'rmmod <shipped>; echo "rmmod rc=$?"'    # once per name from the list above
+ssh $DEV 'rm -rf /tmp/spike'
 ```
 
 Rebooting the device also clears everything.
@@ -83,16 +99,17 @@ Rebooting the device also clears everything.
 Paste the following into the T6 task or a PR, then fill in the table below:
 
 - `spike-before.txt` and `spike-after.txt`
-- the `dmesg` output of steps 3 and 4
-- exit status and error text of every `insmod` and of `ip link add`
+- the `dmesg` output of steps 3 and 4, **after redacting** MAC addresses, IPs, BSSIDs and SSIDs: the USB gadget
+  and Wi-Fi drivers log them. Check with `grep -Ei '([0-9a-f]{2}:){5}[0-9a-f]{2}|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'`
+- the `rc=` lines and error text of every `insmod`, `ip link add`, `ip link del` and `rmmod`
 
 | Check | Result |
 |---|---|
 | `uname -r` equals the build directory name | |
 | Every `shipped` module loads with `insmod` (no "Invalid module format", "disagrees about version of symbol", "Unknown symbol") | |
 | `ip link add wg0 type wireguard` succeeds | |
-| `dmesg` shows no oops, warning or taint from the modules | |
-| `ip link del wg0` and `rmmod` succeed | |
+| `dmesg` shows no oops or warning from the modules, and `tainted` is unchanged between the two files | |
+| `ip link del wg0` and every `rmmod` return rc=0 | |
 
 Go: all rows pass. No-go: use the fallback in `DESIGN.md` §11 and re-plan T9 to T13. A module that loads but fails
 at runtime only shows up in the handshake test in T21.
