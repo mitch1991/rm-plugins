@@ -97,8 +97,8 @@ jobs:
         if: always()
         run: sh tools/ci-cleanup.sh "$JOB_LABEL"
 
-  # Unit tests of the kernel module build checks (config diff guard, vermagic, load order). The build itself
-  # needs the SDK and runs in its own workflow (T4).
+  # Unit tests of the kernel module build checks (config diff guard, vermagic, load order, symbol CRCs). The build
+  # itself needs the SDK and runs in its own workflow (T4).
   kmods-test:
     needs: runner
     runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
