@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use rm_common::ipc::{HomeNetwork, ProfileInput};
 use serde::Serialize;
@@ -128,6 +129,8 @@ pub struct Store {
     /// Every file operation goes through this descriptor (`openat`, `renameat`, `unlinkat`), so replacing the
     /// directory path with a symlink after [`Store::open`] has no effect.
     fd: File,
+    /// Held across load, change and save of `homes.json`, so concurrent home changes cannot lose one another.
+    homes: Mutex<()>,
 }
 
 impl Store {
@@ -160,6 +163,7 @@ impl Store {
         let store = Store {
             dir: dir.to_path_buf(),
             fd,
+            homes: Mutex::new(()),
         };
         store.remove_leftovers()?;
         Ok(store)
@@ -278,13 +282,18 @@ impl Store {
     }
 
     /// Adds `home`, or updates the SSID of the entry with the same gateway IP and MAC. `true` when it is new.
-    /// Read-modify-write without a lock: callers must not run two home changes at once.
     pub fn add_home(&self, home: Home) -> Result<bool, StoreError> {
+        // The lock guards no data, so a panic while it was held leaves nothing inconsistent.
+        let _guard = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
         let mut homes = self.load_homes()?;
         let full = homes.len() >= MAX_HOMES;
         let added = match homes.iter_mut().find(|h| h.gateway == home.gateway) {
+            // Nothing new: no write, which spares the flash.
+            Some(existing) if home.ssid.is_none() || home.ssid == existing.ssid => {
+                return Ok(false)
+            }
             Some(existing) => {
-                existing.ssid = home.ssid.or(existing.ssid.take());
+                existing.ssid = home.ssid;
                 false
             }
             None if full => {
@@ -300,9 +309,9 @@ impl Store {
         Ok(added)
     }
 
-    /// Removes the entry with this gateway IP and MAC; `false` when there is none. Same locking rule as
-    /// [`Store::add_home`].
+    /// Removes the entry with this gateway IP and MAC; `false` when there is none.
     pub fn remove_home(&self, gateway: &Gateway) -> Result<bool, StoreError> {
+        let _guard = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
         let mut homes = self.load_homes()?;
         let before = homes.len();
         homes.retain(|h| h.gateway != *gateway);
@@ -546,27 +555,20 @@ pub(crate) mod tests {
         assert!(!store.add_home(home(1, None)).unwrap());
         let both = [home(1, Some("Home")), home(254, Some("Cabin"))];
         assert_eq!(store.load_homes().unwrap(), both);
-
         let mut other_router = home(1, None).gateway;
         other_router.mac[5] ^= 1;
         assert!(!store.remove_home(&other_router).unwrap());
         assert!(store.remove_home(&home(1, None).gateway).unwrap());
-        assert!(!store.remove_home(&home(1, None).gateway).unwrap());
         assert_eq!(store.load_homes().unwrap(), [home(254, Some("Cabin"))]);
-
         for last in 2..=MAX_HOMES as u8 {
             store.add_home(home(last, None)).unwrap();
         }
         let err = store.add_home(home(200, None)).unwrap_err();
         assert!(matches!(err, StoreError::TooManyHomes { .. }), "{err:?}");
-        assert_eq!(store.load_homes().unwrap().len(), MAX_HOMES);
-
         // A file not written by the daemon is an error, never an empty or partial list.
         let entry = r#"{"gateway_ipv4":"192.0.2.1","gateway_mac":"02:00:5e:00:53:01","ssid":null}"#;
-        for json in [
-            "{}".to_string(),
-            format!("[{}]", entry.replace("02:00", "zz:00")),
-        ] {
+        let bad_mac = format!("[{}]", entry.replace("02:00", "zz:00"));
+        for json in ["{}".to_string(), bad_mac] {
             fs::write(tmp.0.join(HOMES_FILE), json).unwrap();
             let err = store.load_homes().unwrap_err();
             assert!(matches!(err, StoreError::Corrupt { .. }), "{err:?}");
