@@ -1,13 +1,13 @@
 //! The WireGuard interface (DESIGN §3): `wg0`, its addresses and its MTU through rtnetlink. No `wg` or `wg-quick`
 //! binary is used.
 
+use std::ffi::CStr;
 use std::net::IpAddr;
 
 use crate::netlink::{attrs, malformed, Message, NetlinkError, Socket};
-use crate::profile::Cidr;
+use crate::profile::{Cidr, MTU_RANGE};
 
-pub const IFNAME: &str = "wg0";
-const IFNAME_NUL: &[u8] = b"wg0\0";
+pub const IFNAME: &CStr = c"wg0";
 
 // rtnetlink, <linux/if_link.h> and <linux/if_addr.h>. `libc` lacks some of these on musl.
 const IFLA_IFNAME: u16 = 3;
@@ -42,26 +42,27 @@ fn ifinfomsg(index: u32, flags: u32, change: u32) -> [u8; 16] {
 fn parse_link(op: &'static str, reply: &[u8]) -> Result<Link, NetlinkError> {
     let bad = || malformed(op, "short link message");
     let index = u32::from_ne_bytes(reply.get(4..8).ok_or_else(bad)?.try_into().unwrap());
-    let mut link = Link {
-        index,
-        mtu: 0,
-        wireguard: false,
-    };
+    let (mut mtu, mut wireguard) = (None, false);
     for (ty, v) in attrs(op, reply.get(16..).ok_or_else(bad)?)? {
         match ty {
-            IFLA_MTU => link.mtu = u32::from_ne_bytes(v.try_into().map_err(|_| bad())?),
+            IFLA_MTU => mtu = Some(u32::from_ne_bytes(v.try_into().map_err(|_| bad())?)),
             IFLA_LINKINFO => {
                 let kind = attrs(op, v)?
                     .into_iter()
                     .find(|(t, _)| *t == IFLA_INFO_KIND);
                 // The kernel may or may not NUL-terminate the kind string.
-                link.wireguard =
-                    kind.is_some_and(|(_, k)| k.strip_suffix(b"\0").unwrap_or(k) == KIND);
+                wireguard = kind.is_some_and(|(_, k)| k.strip_suffix(b"\0").unwrap_or(k) == KIND);
             }
             _ => {}
         }
     }
-    Ok(link)
+    // A missing MTU must not read as 0, or a caller would "fix" a value the kernel never reported.
+    let mtu = mtu.ok_or_else(|| malformed(op, "no IFLA_MTU in the link message"))?;
+    Ok(Link {
+        index,
+        mtu,
+        wireguard,
+    })
 }
 
 impl WireGuard {
@@ -74,7 +75,7 @@ impl WireGuard {
     pub fn link(&mut self) -> Result<Option<Link>, NetlinkError> {
         const OP: &str = "read wg0";
         let mut msg = Message::new(libc::RTM_GETLINK, 0, &ifinfomsg(0, 0, 0));
-        msg.attr(IFLA_IFNAME, IFNAME_NUL);
+        msg.attr(IFLA_IFNAME, IFNAME.to_bytes_with_nul());
         match self.route.request(OP, &mut msg) {
             Ok(replies) => match replies.first() {
                 Some(reply) => parse_link(OP, reply).map(Some),
@@ -89,11 +90,21 @@ impl WireGuard {
 
     /// Creates `wg0` (down) with the given MTU. Fails if it already exists. The index comes from `RTM_GETLINK` on
     /// the same socket: `NLM_F_ECHO` is only honoured for new links since Linux 6.3.
+    ///
+    /// If that follow-up read fails, `wg0` may exist although an error is returned: run [`WireGuard::delete`]
+    /// (journaled teardown does) before retrying, or the retry fails with `EEXIST`.
     pub fn create(&mut self, mtu: u16) -> Result<Link, NetlinkError> {
         const OP: &str = "create wg0";
+        // Below 1280 the kernel disables IPv6 on the link and a later IPv6 address fails with an unclear error.
+        if !MTU_RANGE.contains(&mtu) {
+            return Err(NetlinkError::Unexpected {
+                op: OP,
+                reason: "MTU outside the supported range",
+            });
+        }
         let flags = (libc::NLM_F_CREATE | libc::NLM_F_EXCL) as u16;
         let mut msg = Message::new(libc::RTM_NEWLINK, flags, &ifinfomsg(0, 0, 0));
-        msg.attr(IFLA_IFNAME, IFNAME_NUL)
+        msg.attr(IFLA_IFNAME, IFNAME.to_bytes_with_nul())
             .attr(IFLA_MTU, &u32::from(mtu).to_ne_bytes());
         msg.begin(IFLA_LINKINFO).attr(IFLA_INFO_KIND, KIND).end();
         self.route.request(OP, &mut msg)?;
@@ -107,7 +118,9 @@ impl WireGuard {
     }
 
     /// Deletes `wg0` by its index. `false` if it did not exist, so teardown can run more than once. A `wg0` that
-    /// is not a WireGuard link belongs to someone else and is left alone.
+    /// is not a WireGuard link belongs to someone else and is left alone. A WireGuard `wg0` made by another tool
+    /// (`wg-quick`, `ip link`) cannot be told apart and is deleted: call this only for a `wg0` the state journal
+    /// records as created by the daemon.
     pub fn delete(&mut self) -> Result<bool, NetlinkError> {
         let Some(link) = self.link()? else {
             return Ok(false);
@@ -169,6 +182,12 @@ mod tests {
         assert_eq!((link.index, link.mtu, link.wireguard), (7, 1380, true));
         assert!(!parse_link("t", &link_reply(b"dummy")).unwrap().wireguard);
         assert!(parse_link("t", &[0; 8]).is_err());
+        let mut msg = Message::new(0, 0, &ifinfomsg(7, 0, 0));
+        let no_mtu = msg.finish(1)[16..].to_vec();
+        assert!(matches!(
+            parse_link("t", &no_mtu),
+            Err(NetlinkError::Malformed { .. })
+        ));
     }
 
     /// Printed when the network namespace test cannot run, so a skip is visible in the output.
@@ -182,6 +201,11 @@ mod tests {
     #[test]
     fn wireguard_in_network_namespace() {
         let mode = std::env::var("RM_VPN_NETNS_TEST").unwrap_or_default();
+        // Only the documented values switch on the in-place run, so a typo like `0` never touches a real network.
+        assert!(
+            ["", "1", "require"].contains(&mode.as_str()),
+            "RM_VPN_NETNS_TEST must be unset, 1 or require"
+        );
         if mode.is_empty() {
             // Skip only when namespaces are not permitted at all; any failure of the real run is a failure.
             match Command::new("unshare").args(["-rn", "true"]).status() {
@@ -189,8 +213,9 @@ mod tests {
                 Ok(_) => return skip("unshare -rn not permitted here"),
                 Err(e) => return skip(&format!("unshare not available: {e}")),
             }
-            let out = Command::new("unshare")
-                .args(["-rn", "--"])
+            // A stalled child must not hang the test run.
+            let out = Command::new("timeout")
+                .args(["120", "unshare", "-rn", "--"])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
                 .env("RM_VPN_NETNS_TEST", "1")
@@ -207,7 +232,12 @@ mod tests {
             return;
         }
         let mut wg = WireGuard::open().unwrap();
-        assert!(!wg.delete().unwrap());
+        // Never delete an existing wg0: one here means this is not an isolated namespace.
+        assert_eq!(
+            wg.link().unwrap(),
+            None,
+            "wg0 already exists; not running in an isolated netns?"
+        );
         let link = match wg.create(1380) {
             Ok(link) => link,
             // "Unknown device type": the wireguard module is not loaded.
@@ -220,7 +250,7 @@ mod tests {
         };
         assert_eq!((link.mtu, link.wireguard), (1380, true));
         assert!(
-            wg.create(1380).is_err(),
+            matches!(wg.create(1380), Err(NetlinkError::Io { source, .. }) if source.raw_os_error() == Some(libc::EEXIST)),
             "create must not reuse an existing wg0"
         );
         for (addr, prefix) in [("10.8.0.2", 24), ("fd00:8::2", 64)] {
@@ -236,13 +266,15 @@ mod tests {
             libc::NLM_F_CREATE as u16,
             &ifinfomsg(0, 0, 0),
         );
-        msg.attr(IFLA_IFNAME, IFNAME_NUL);
+        msg.attr(IFLA_IFNAME, IFNAME.to_bytes_with_nul());
         msg.begin(IFLA_LINKINFO)
             .attr(IFLA_INFO_KIND, b"dummy")
             .end();
         if wg.route.request("create dummy wg0", &mut msg).is_ok() {
             assert!(matches!(wg.delete(), Err(NetlinkError::Unexpected { .. })));
             assert!(!wg.link().unwrap().unwrap().wireguard);
+        } else if mode == "require" {
+            panic!("dummy links not available; the foreign wg0 check must run in CI");
         } else {
             skip("dummy links not available; foreign wg0 check not run");
         }
