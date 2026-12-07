@@ -7,6 +7,7 @@ pub mod keys;
 pub mod kmod;
 pub mod netlink;
 pub mod profile;
+pub mod roam;
 pub mod route;
 pub mod store;
 pub mod teardown;
