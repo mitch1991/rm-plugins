@@ -1,15 +1,12 @@
 //! Journaled network changes (DESIGN §8). Every change is written to [`rm_common::journal`] before it is applied,
 //! and [`teardown`] undoes the journal newest first, also after a crash, so the tablet gets back exactly the
-//! routes, links and DNS it had. The daemon only adds things (`wg0`, routes, DNS on `wg0`), so undoing means deleting them.
+//! routes and links it had. The daemon only adds things (`wg0`, routes), so undoing means deleting them.
 
 use std::fmt;
-use std::net::IpAddr;
 
 use rm_common::journal::{self, Journal};
 use serde::{Deserialize, Serialize};
 
-use crate::dbus::DbusError;
-use crate::dns::Resolved;
 use crate::netlink::NetlinkError;
 use crate::route::{Route, Routes};
 use crate::wg::{Link, WireGuard};
@@ -23,10 +20,6 @@ pub enum Change {
     /// entry is void, and teardown leaves this `wg0` alone.
     LinkExisted,
     Route(Route),
-    /// DNS set on the link with this index through systemd-resolved.
-    Dns {
-        ifindex: u32,
-    },
 }
 
 impl Change {
@@ -35,7 +28,6 @@ impl Change {
         match self {
             Change::Link | Change::LinkExisted => "wg0",
             Change::Route(_) => "route",
-            Change::Dns { .. } => "DNS",
         }
     }
 }
@@ -44,12 +36,11 @@ impl Change {
 pub enum Error {
     Journal(journal::Error),
     Netlink(NetlinkError),
-    Dbus(DbusError),
     /// `wg0` exists and was not created by the daemon; it is left alone and nothing was recorded for it.
     LinkExists,
     /// These changes (newest first, never empty) could not be undone. The journal is kept, so a later teardown
     /// tries them again.
-    Undo(Vec<(Change, Error)>),
+    Undo(Vec<(Change, NetlinkError)>),
 }
 
 impl From<journal::Error> for Error {
@@ -64,18 +55,11 @@ impl From<NetlinkError> for Error {
     }
 }
 
-impl From<DbusError> for Error {
-    fn from(e: DbusError) -> Self {
-        Error::Dbus(e)
-    }
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Journal(e) => write!(f, "{e}"),
             Error::Netlink(e) => write!(f, "{e}"),
-            Error::Dbus(e) => write!(f, "{e}"),
             Error::LinkExists => write!(f, "wg0 already exists and was not created by the VPN"),
             Error::Undo(failed) => {
                 write!(f, "teardown: {} change(s) not undone", failed.len())?;
@@ -92,7 +76,6 @@ impl std::error::Error for Error {
         match self {
             Error::Journal(e) => Some(e),
             Error::Netlink(e) => Some(e),
-            Error::Dbus(e) => Some(e),
             Error::LinkExists => None,
             Error::Undo(failed) => failed.first().map(|(_, e)| e as _),
         }
@@ -101,23 +84,21 @@ impl std::error::Error for Error {
 
 /// Reverts one journaled change. Must treat "already gone" as success: teardown may run more than once.
 pub trait Undo {
-    fn undo(&mut self, change: &Change) -> Result<(), Error>;
+    fn undo(&mut self, change: &Change) -> Result<(), NetlinkError>;
 }
 
 /// The real system. `wg` is `None` when the `wireguard` module is not loaded; then no WireGuard `wg0` can exist.
 pub struct System<'a> {
     pub wg: Option<&'a mut WireGuard>,
     pub routes: &'a mut Routes,
-    pub resolved: &'a mut Resolved,
 }
 
 impl Undo for System<'_> {
-    fn undo(&mut self, change: &Change) -> Result<(), Error> {
+    fn undo(&mut self, change: &Change) -> Result<(), NetlinkError> {
         match (change, self.wg.as_deref_mut()) {
-            (Change::Link, Some(wg)) => Ok(wg.delete().map(drop)?),
+            (Change::Link, Some(wg)) => wg.delete().map(drop),
             (Change::Link | Change::LinkExisted, _) => Ok(()),
-            (Change::Route(route), _) => Ok(self.routes.delete(route).map(drop)?),
-            (Change::Dns { ifindex }, _) => Ok(self.resolved.revert(*ifindex)?),
+            (Change::Route(route), _) => self.routes.delete(route).map(drop),
         }
     }
 }
@@ -158,18 +139,6 @@ pub fn add_routes(journal: &mut Journal, routes: &mut Routes, plan: &[Route]) ->
     Ok(())
 }
 
-/// Points all DNS lookups at the profile's `servers` through `wg0` (`ifindex`), after journaling it. On an error
-/// the caller runs [`teardown`], which reverts the link whether or not resolved took part of it.
-pub fn set_dns(
-    journal: &mut Journal,
-    resolved: &mut Resolved,
-    ifindex: u32,
-    servers: &[IpAddr],
-) -> Result<(), Error> {
-    journal.record(&Change::Dns { ifindex })?;
-    Ok(resolved.set_link(ifindex, servers)?)
-}
-
 /// Undoes every journaled change, newest first. It keeps going after a failure, so as much as possible is
 /// restored, and clears the journal only when everything was undone.
 pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error> {
@@ -183,7 +152,7 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
             }
             // Newest first, so the void marker comes right before the `Link` entry it cancels.
             Change::Link => std::mem::take(&mut void_link),
-            Change::Route(_) | Change::Dns { .. } => false,
+            Change::Route(_) => false,
         };
         if skip {
             continue;
@@ -215,10 +184,10 @@ mod tests {
     }
 
     impl Undo for Fake {
-        fn undo(&mut self, change: &Change) -> Result<(), Error> {
+        fn undo(&mut self, change: &Change) -> Result<(), NetlinkError> {
             if self.fail.contains(change) {
                 let source = io::Error::from_raw_os_error(libc::EBUSY);
-                return Err(NetlinkError::Io { op: "t", source }.into());
+                return Err(NetlinkError::Io { op: "t", source });
             }
             self.undone.push(*change);
             Ok(())
@@ -241,7 +210,6 @@ mod tests {
         for route in plan() {
             journal.record(&Change::Route(route)).unwrap();
         }
-        journal.record(&Change::Dns { ifindex: 9 }).unwrap();
         // A restarted daemon reads what the crashed one wrote.
         drop(journal);
         let mut journal = Journal::open(&path).unwrap();
@@ -257,15 +225,14 @@ mod tests {
         assert!(shown.ends_with(&format!("2 change(s) not undone; route: {e}; wg0: {e}")));
         let Error::Undo(failed) = err else { panic!() };
         assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), fail);
-        let routes = [plan()[4], plan()[3], plan()[2], plan()[1]].map(Change::Route);
-        let want = [&[Change::Dns { ifindex: 9 }][..], &routes].concat();
+        let want = [plan()[4], plan()[3], plan()[2], plan()[1]].map(Change::Route);
         assert_eq!(fake.undone, want, "kept going after a failure");
-        assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 7);
+        assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 6);
 
         fake.fail.clear();
         fake.undone.clear();
         teardown(&mut journal, &mut fake).unwrap();
-        assert_eq!(fake.undone.len(), 7);
+        assert_eq!(fake.undone.len(), 6);
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
     }
 
@@ -288,13 +255,7 @@ mod tests {
         let json = serde_json::to_string(&route).unwrap();
         assert_eq!(serde_json::from_str::<Change>(&json).unwrap(), route);
         assert_eq!(serde_json::to_string(&Change::Link).unwrap(), r#""Link""#);
-        let dns = Change::Dns { ifindex: 9 };
-        assert_eq!(
-            serde_json::to_string(&dns).unwrap(),
-            r#"{"Dns":{"ifindex":9}}"#
-        );
         assert!(serde_json::from_str::<Change>(r#""Dns""#).is_err());
-        assert!(serde_json::from_str::<Change>(r#"{"Dns":{"ifindex":9,"x":1}}"#).is_err());
     }
 
     /// Creates a real `wg0` and the full-tunnel routes through the journal, "crashes", and tears everything down
@@ -331,12 +292,9 @@ mod tests {
 
         drop(journal);
         let mut journal = Journal::open(&path).unwrap();
-        // No DNS entries here, so the bus is never contacted.
-        let mut resolved = Resolved::default();
         let mut system = System {
             wg: Some(&mut wg),
             routes: &mut routes,
-            resolved: &mut resolved,
         };
         teardown(&mut journal, &mut system).unwrap();
         assert_eq!(wg.link().unwrap(), None);
@@ -356,7 +314,6 @@ mod tests {
         let mut system = System {
             wg: None,
             routes: &mut routes,
-            resolved: &mut resolved,
         };
         teardown(&mut journal, &mut system).unwrap();
         assert_eq!(fib_match(&mut sock, ENDPOINT.octets()), foreign);

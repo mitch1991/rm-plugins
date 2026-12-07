@@ -6,10 +6,10 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SYSTEM_BUS: &str = "/run/dbus/system_bus_socket";
-/// A hung bus or service must not hang the daemon's control path.
+/// A hung bus or service must not hang the daemon's control path: the deadline for a whole call (or the auth).
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Far above any reply the daemon asks for; a larger message is an error, not a large allocation.
 const MAX_MESSAGE: usize = 1 << 20;
@@ -40,6 +40,8 @@ pub enum DbusError {
     /// The bus did not accept `AUTH EXTERNAL`.
     Auth,
     Malformed(&'static str),
+    /// A value the caller passed cannot be sent (nothing was sent, the connection is still good).
+    InvalidArgument(&'static str),
     /// The called service answered with an error: its D-Bus error name and message.
     Remote {
         name: String,
@@ -53,6 +55,7 @@ impl fmt::Display for DbusError {
             DbusError::Io { op, source } => write!(f, "D-Bus: {op}: {source}"),
             DbusError::Auth => write!(f, "D-Bus: the bus rejected authentication"),
             DbusError::Malformed(reason) => write!(f, "D-Bus: malformed message: {reason}"),
+            DbusError::InvalidArgument(what) => write!(f, "D-Bus: invalid argument: {what}"),
             DbusError::Remote { name, message } => write!(f, "D-Bus: {name}: {message}"),
         }
     }
@@ -88,7 +91,7 @@ impl Writer {
 
     pub fn finish(self) -> Result<Vec<u8>, DbusError> {
         match self.nul {
-            true => Err(DbusError::Malformed("string with a NUL byte")),
+            true => Err(DbusError::InvalidArgument("string with a NUL byte")),
             false => Ok(self.buf),
         }
     }
@@ -396,11 +399,11 @@ impl Bus {
     /// Authenticates as this process's uid and says `Hello`, as every bus client must before its first call.
     pub fn open(mut stream: UnixStream) -> Result<Bus, DbusError> {
         stream
-            .set_read_timeout(Some(REPLY_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(REPLY_TIMEOUT)))
+            .set_write_timeout(Some(REPLY_TIMEOUT))
             .map_err(io_err("set timeout"))?;
         stream.write_all(&auth_line()).map_err(io_err("auth"))?;
-        if !read_line(&mut stream)?.starts_with(b"OK ") {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        if !read_line(&mut stream, deadline)?.starts_with(b"OK ") {
             return Err(DbusError::Auth);
         }
         stream.write_all(b"BEGIN\r\n").map_err(io_err("auth"))?;
@@ -432,8 +435,10 @@ impl Bus {
         body(&mut w);
         let msg = method_call(serial, call, signature, &w.finish()?)?;
         self.stream.write_all(&msg).map_err(io_err("send"))?;
+        // One deadline for the whole call, so neither unrelated messages nor a trickle of bytes can extend it.
+        let deadline = Instant::now() + REPLY_TIMEOUT;
         loop {
-            let msg = self.receive()?;
+            let msg = self.receive(deadline)?;
             let (header, body) = parse(&msg)?;
             if header.reply_serial != Some(serial.get()) {
                 continue;
@@ -446,8 +451,9 @@ impl Bus {
                 }
                 ERROR => {
                     let name = header.error_name.expect("parse() requires an error name");
+                    // The name is what callers match on; an undecodable message must not hide it.
                     let message = match signature.starts_with('s') {
-                        true => Reader::new(body).str()?.to_owned(),
+                        true => Reader::new(body).str().unwrap_or_default().to_owned(),
                         false => String::new(),
                     };
                     return Err(DbusError::Remote { name, message });
@@ -458,16 +464,12 @@ impl Bus {
     }
 
     /// One whole message, at most [`MAX_MESSAGE`] bytes.
-    fn receive(&mut self) -> Result<Vec<u8>, DbusError> {
+    fn receive(&mut self, deadline: Instant) -> Result<Vec<u8>, DbusError> {
         let mut fixed = [0; 16];
-        self.stream
-            .read_exact(&mut fixed)
-            .map_err(io_err("receive"))?;
+        read_until(&mut self.stream, &mut fixed, deadline).map_err(io_err("receive"))?;
         let mut msg = vec![0; message_len(&fixed)?];
         msg[..16].copy_from_slice(&fixed);
-        self.stream
-            .read_exact(&mut msg[16..])
-            .map_err(io_err("receive"))?;
+        read_until(&mut self.stream, &mut msg[16..], deadline).map_err(io_err("receive"))?;
         Ok(msg)
     }
 }
@@ -482,17 +484,35 @@ fn auth_line() -> Vec<u8> {
 }
 
 /// One `\r\n`-terminated auth line, read byte by byte so nothing after it is consumed.
-fn read_line(stream: &mut UnixStream) -> Result<Vec<u8>, DbusError> {
+fn read_line(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, DbusError> {
     let mut line = Vec::new();
     while !line.ends_with(b"\r\n") {
         if line.len() == MAX_AUTH_LINE {
             return Err(DbusError::Malformed("auth line too long"));
         }
         let mut byte = [0];
-        stream.read_exact(&mut byte).map_err(io_err("auth"))?;
+        read_until(stream, &mut byte, deadline).map_err(io_err("auth"))?;
         line.push(byte[0]);
     }
     Ok(line)
+}
+
+/// `read_exact` that gives up at `deadline`; the socket timeout alone restarts with every partial read.
+fn read_until(stream: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -554,7 +574,7 @@ pub(crate) mod tests {
                 serial: NonZeroU32::MIN,
             };
             let mut members = Vec::new();
-            while let Ok(msg) = bus.receive() {
+            while let Ok(msg) = bus.receive(Instant::now() + REPLY_TIMEOUT) {
                 let (header, body) = parse(&msg).unwrap();
                 let member = header.member.unwrap();
                 let serial = u32::from_le_bytes(msg[8..12].try_into().unwrap());
@@ -613,7 +633,7 @@ pub(crate) mod tests {
 
     fn reason<T: fmt::Debug>(result: Result<T, DbusError>) -> &'static str {
         match result {
-            Err(DbusError::Malformed(reason)) => reason,
+            Err(DbusError::Malformed(reason) | DbusError::InvalidArgument(reason)) => reason,
             other => panic!("{other:?}"),
         }
     }
@@ -693,6 +713,8 @@ pub(crate) mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let bus = fake_bus(server, |member, serial, _| match member {
             "Fail" => error_reply(serial, "org.example.Nope", "not today"),
+            // An `s` body without its NUL: the error name still comes through.
+            "Garbled" => reply(serial, Some("org.example.Nope"), "s", &[1, 0, 0, 0, b'x']),
             _ => [
                 ok_reply(serial + 9),
                 reply(serial, None, "u", &42u32.to_le_bytes()),
@@ -715,8 +737,18 @@ pub(crate) mod tests {
             .call(&call("Nul"), "s", |w| w.str("a\0b"))
             .unwrap_err();
         assert_eq!(reason(Err::<(), _>(err)), "string with a NUL byte");
+        let err = client.call(&call("Garbled"), "", |_| {}).unwrap_err();
+        let remote = matches!(&err, DbusError::Remote { name, message } if name.ends_with("Nope") && message.is_empty());
+        assert!(remote, "{err:?}");
         drop(client);
-        assert_eq!(bus.join().unwrap(), ["Hello", "Get", "Fail"]);
+        assert_eq!(bus.join().unwrap(), ["Hello", "Get", "Fail", "Garbled"]);
+    }
+
+    #[test]
+    fn reads_stop_at_the_deadline() {
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        let err = read_until(&mut client, &mut [0], Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
