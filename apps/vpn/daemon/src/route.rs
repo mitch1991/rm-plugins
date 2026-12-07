@@ -269,7 +269,7 @@ fn check_not_usb(op: &'static str, oif: u32) -> Result<(), NetlinkError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ENDPOINT: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
@@ -382,7 +382,7 @@ mod tests {
     }
 
     /// A dummy link that is up and has one IPv4 address, made through raw rtnetlink so no `ip` binary is needed.
-    fn dummy(sock: &mut Socket, name: &CStr, ip: [u8; 4], prefix: u8) -> u32 {
+    pub(crate) fn dummy(sock: &mut Socket, name: &CStr, ip: [u8; 4], prefix: u8) -> u32 {
         let up = (libc::IFF_UP as u32).to_ne_bytes();
         let mut info = [0u8; 16]; // struct ifinfomsg: flags and change mask = IFF_UP
         info[8..12].copy_from_slice(&up);
@@ -402,25 +402,46 @@ mod tests {
         index
     }
 
-    /// Adds and removes the full-tunnel routes in the kernel, in a network namespace of its own: the test thread
-    /// unshares it, so the host's routes are never touched and the dummy links vanish with the thread, also when an
-    /// assertion fails. Needs `CAP_SYS_ADMIN`; without it the test is skipped, unless `RM_VPN_NETNS_TEST=require`
-    /// (CI's netlink-test job).
-    #[test]
-    fn routes_in_network_namespace() {
-        let require = std::env::var("RM_VPN_NETNS_TEST").is_ok_and(|m| m == "require");
+    /// Adds an IPv4 route of someone else, as DHCP would: another protocol (RTPROT_BOOT) than ours, but the same
+    /// metric, so an add of the daemon's route for the same destination clashes with it.
+    pub(crate) fn add_foreign(sock: &mut Socket, dst: [u8; 4], prefix: u8, oif: u32, gw: [u8; 4]) {
+        let boot = rtmsg(2, prefix, 3, RT_SCOPE_UNIVERSE, RTN_UNICAST);
+        let mut msg = Message::new(libc::RTM_NEWROUTE, libc::NLM_F_CREATE as u16, &boot);
+        msg.attr(RTA_DST, &dst)
+            .attr(RTA_PRIORITY, &METRIC.to_ne_bytes())
+            .attr(RTA_OIF, &oif.to_ne_bytes())
+            .attr(RTA_GATEWAY, &gw);
+        sock.request("add foreign route", &mut msg).unwrap();
+    }
+
+    /// `RM_VPN_NETNS_TEST=require` (CI's netlink-test job): a namespace test must run, never skip.
+    pub(crate) fn netns_required() -> bool {
+        std::env::var("RM_VPN_NETNS_TEST").is_ok_and(|m| m == "require")
+    }
+
+    /// Runs `body` in a network namespace of its own: the thread unshares it, so the host's routes are never
+    /// touched and the test's links vanish with the thread, also when an assertion fails. Needs `CAP_SYS_ADMIN`;
+    /// without it the test is skipped, unless [`netns_required`].
+    pub(crate) fn in_network_namespace(name: &'static str, body: fn()) {
+        let require = netns_required();
         let run = std::thread::spawn(move || {
             // SAFETY: plain syscall; CLONE_NEWNET moves only this thread into a new, empty namespace.
             if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
                 let e = std::io::Error::last_os_error();
                 assert!(!require, "cannot create a network namespace: {e}");
-                return eprintln!("SKIPPED route netlink test: no network namespace ({e})");
+                return eprintln!("SKIPPED {name} netlink test: no network namespace ({e})");
             }
-            routes_in_this_namespace();
+            body();
         });
         if let Err(panic) = run.join() {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    /// Adds and removes the full-tunnel routes in the kernel.
+    #[test]
+    fn routes_in_network_namespace() {
+        in_network_namespace("route", routes_in_this_namespace);
     }
 
     fn routes_in_this_namespace() {
@@ -429,13 +450,7 @@ mod tests {
         let tun = dummy(&mut routes.sock, c"tun0", [10, 9, 0, 2], 24);
         let usb = dummy(&mut routes.sock, USB_IFNAME, [10, 11, 99, 1], 27);
         let gateway = Some(Ipv4Addr::new(192, 0, 2, 1).into());
-        // The DHCP default route belongs to someone else, so it gets another protocol (RTPROT_BOOT) than ours.
-        let boot = rtmsg(2, 0, 3, RT_SCOPE_UNIVERSE, RTN_UNICAST);
-        let mut default = Message::new(libc::RTM_NEWROUTE, libc::NLM_F_CREATE as u16, &boot);
-        default
-            .attr(RTA_OIF, &up.to_ne_bytes())
-            .attr(RTA_GATEWAY, &[192, 0, 2, 1]);
-        routes.sock.request("add default", &mut default).unwrap();
+        add_foreign(&mut routes.sock, [0, 0, 0, 0], 0, up, [192, 0, 2, 1]);
         let wifi = Uplink { oif: up, gateway };
         assert_eq!(routes.lookup(ENDPOINT.into(), None).unwrap(), wifi);
         let elsewhere = IpAddr::from(Ipv4Addr::new(203, 0, 113, 9));

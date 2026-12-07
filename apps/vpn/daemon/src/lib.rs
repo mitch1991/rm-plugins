@@ -7,4 +7,5 @@ pub mod netlink;
 pub mod profile;
 pub mod route;
 pub mod store;
+pub mod teardown;
 pub mod wg;
