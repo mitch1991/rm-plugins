@@ -15,8 +15,7 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 - CI runs on GitHub-hosted runners (`ubuntu-latest`, Docker available), following the security
   and cleanup rules in [HANDOVER.md](../HANDOVER.md) §1.3. In short: no secrets for fork PRs. **Every job that
   creates resources ends with an `if: always()` cleanup step**, which removes its build trees and only the Docker
-  resources labelled with the run ID. Every workflow also ends with an `if: always()` cleanup job for anything a
-  cancelled job left behind.
+  resources labelled with the run ID. A final cleanup job is not needed on GitHub-hosted runners (a fresh VM per job).
 
 ## Tasks
 
@@ -49,7 +48,7 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 
 **T2 Scaffold.** Root `Cargo.toml` workspace, `crates/rm-common` (small lib + test) and
 `.github/workflows/ci.yml`: fmt, clippy, test and an aarch64 musl `cargo check`, on a pinned Rust image, with
-per-job cleanup (`tools/ci-cleanup.sh`) and a final cleanup job. Done when CI is green on the PR.
+per-job cleanup (`tools/ci-cleanup.sh`). Done when CI is green on the PR.
 
 **T2b firmware.toml.** `firmware.toml` with the 3.29.1.0 entry (kernel branch, tarball, vermagic, SDK installer URL
 and SHA-256) and a reader in `rm-common` that rejects unknown keys, duplicates, non-lowercase digests, non-https URLs
@@ -132,7 +131,7 @@ text + QR), server and tunnel fields with live validation, test connection, home
 keepalive, diagnostics, repair, uninstall). An unknown version loads no patches.
 
 **T18 Releases.** The tag workflow builds the binaries, kmods and `rm-vpn.so`, then zips them per software version
-with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with the cleanup job.
+with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with `if: always()` cleanup steps.
 
 **T19 Hardening.** Diagnostics bundle with redaction tests (no keys, endpoint, SSIDs or MACs). Post-update flow:
 unit missing → `rm-vpn repair`. Unknown version → clear message, keys kept. Uninstall removes everything except the
@@ -154,4 +153,4 @@ followed by repair. Results go in `SPIKE.md` / release notes.
 | Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. nftables over netlink can be evaluated in T19 for the remaining gaps. |
 | Recovery path | The kill switch never blocks `usb0`, and `rm-vpn` over USB SSH is always the recovery path | After an update both xovi and the unit are gone, so the UI can't repair itself |
 | `rm-vpn.so` language | C++/Qt (everything else Rust) | Registering a QML type needs Qt's C++ API |
-| CI | `ubuntu-latest`, Docker builds, run-labelled `always()` cleanup per job + final job | Switched from self-hosted runners (HANDOVER §1.3) |
+| CI | `ubuntu-latest`, Docker builds, run-labelled `always()` cleanup per job | Switched from self-hosted runners (HANDOVER §1.3) |

@@ -41,6 +41,8 @@ jobs:
           versions = [e["version"] for e in entries]
           # The version ends up in a label, an image tag and an artifact name, so it must be unique and plain.
           assert versions and len(set(versions)) == len(versions), versions
+          # firmware.toml is PR-controlled: bound the matrix so one PR cannot occupy all hosted job slots.
+          assert len(versions) <= 4, f"too many [[firmware]] entries: {len(versions)}"
           assert all(re.fullmatch(r"[0-9][0-9.]*", v) for v in versions), versions
           # The download cache is keyed on the entry's own checksums, so editing one entry leaves the others cached.
           print(json.dumps([{"version": e["version"], "cachekey": e["sdk_sha256"][:16] + e["kernel_tarball_sha256"][:16]}
@@ -55,6 +57,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include: ${{ fromJSON(needs.matrix.outputs.include) }}
     env:
@@ -66,10 +69,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # A hosted runner has ~14 GB free, too little for the SDK and the kernel build. Remove preinstalled toolchains this
-      # job never uses (the VM is discarded afterwards).
+      # A hosted runner has ~14 GB free, too little for the SDK and two kernel trees (patched and stock). Remove
+      # preinstalled toolchains and preloaded Docker images this job never uses (the VM is discarded afterwards; nothing
+      # of ours exists yet, so the prune is safe). The df lines show the headroom in the log, and the check fails early
+      # with a clear message instead of a full disk deep inside make. The 25 GB floor is a conservative estimate, adjust
+      # it once the first run shows the real peak usage.
       - name: free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af
+          df -h /
+          avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          [ "$avail_gb" -ge 25 ] || { echo "only ${avail_gb} GB free, the kmods build needs 25 GB" >&2; exit 1; }
       # Only the downloads are cached (the installed SDK is several GB and is rebuilt from the installer), keyed on
       # the entry's checksums so stale installers are never carried forward. build.sh verifies them again.
       - uses: actions/cache@v4
@@ -96,16 +108,3 @@ jobs:
       - name: cleanup
         if: always()
         run: sh tools/ci-cleanup.sh "$JOB_LABEL"
-
-  # Safety net for labelled resources a cancelled job left behind; the hosted VM itself is discarded after the job.
-  cleanup:
-    needs: [matrix, build]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: remove leftovers of this run
-        run: sh tools/ci-cleanup.sh "$RUN_LABEL"

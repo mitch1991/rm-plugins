@@ -54,9 +54,9 @@ compromise. Fork PRs still run their own edited copy of the workflow, so:
 - **Cleanup:** every job that creates resources ends with an `if: always()` step that runs
   `tools/ci-cleanup.sh <job label>`. It removes the build tree and only the containers labelled
   `ci.job=<run_id>-<attempt>-<job>`. Containers also carry the run-wide label `ci.run=<run_id>-<attempt>`. Never run
-  a global `docker system prune`, because parallel jobs may still need their resources. Each workflow also ends
-  with an `if: always()` cleanup job that removes leftover containers of the run. Docker state is per host, so
-  that job only helps on the same host. Ephemeral runners cover the rest. New workflows follow the same pattern.
+  a global `docker system prune`, because parallel jobs may still need their resources. Every job
+  that creates resources ends with an `if: always()` cleanup step. A separate final cleanup job is only useful on
+  self-hosted or persistent runners (Docker state is per host), so hosted-runner workflows do not have one.
 
 ### 1.4 Design before code
 
