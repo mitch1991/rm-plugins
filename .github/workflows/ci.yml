@@ -18,6 +18,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # The repository uses SHA-256 object IDs. actions/checkout runs `git init` with git's default (SHA-1) and then
+  # cannot fetch a 64-hex commit ("couldn't find remote ref"), so make SHA-256 the default for every git call.
+  GIT_DEFAULT_HASH: sha256
   # Pinned by version and digest so every run uses the same toolchain, and a
   # new stable release cannot break `clippy -D warnings` without a code change. Update both
   # `rust-version` in Cargo.toml and this tag together.
@@ -47,7 +50,8 @@ jobs:
               cargo test --workspace --locked'
       - name: cleanup
         if: always()
-        run: sh tools/ci-cleanup.sh "$JOB_LABEL"
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
 
   # Device binaries are static aarch64 musl. `cargo check` needs no cross linker, so this catches
   # target-specific compile errors early. The linked build is added with the first binary crate (T13).
@@ -67,7 +71,8 @@ jobs:
               cargo check --workspace --locked --target aarch64-unknown-linux-musl'
       - name: cleanup
         if: always()
-        run: sh tools/ci-cleanup.sh "$JOB_LABEL"
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
 
   # Unit tests of the kernel module build checks (config diff guard, vermagic, load order, symbol CRCs). The build
   # itself needs the SDK and runs in its own workflow (T4).
@@ -86,4 +91,5 @@ jobs:
             python3 -m unittest discover -s apps/vpn/kmods -v
       - name: cleanup
         if: always()
-        run: sh tools/ci-cleanup.sh "$JOB_LABEL"
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi

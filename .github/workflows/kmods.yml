@@ -18,6 +18,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # The repository uses SHA-256 object IDs. actions/checkout runs `git init` with git's default (SHA-1) and then
+  # cannot fetch a 64-hex commit ("couldn't find remote ref"), so make SHA-256 the default for every git call.
+  GIT_DEFAULT_HASH: sha256
   PYTHON_IMAGE: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
   RUN_LABEL: ci.run=${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -107,4 +110,5 @@ jobs:
           if-no-files-found: error
       - name: cleanup
         if: always()
-        run: sh tools/ci-cleanup.sh "$JOB_LABEL"
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
