@@ -314,6 +314,7 @@ struct Header {
     path: Option<String>,
     interface: Option<String>,
     member: Option<String>,
+    destination: Option<String>,
     signature: String,
 }
 
@@ -385,6 +386,7 @@ fn parse(msg: &[u8]) -> Result<(Header, &[u8]), DbusError> {
             PATH => header.path = Some(fields.str()?.to_owned()),
             INTERFACE => header.interface = Some(fields.str()?.to_owned()),
             MEMBER => header.member = Some(fields.str()?.to_owned()),
+            DESTINATION => header.destination = Some(fields.str()?.to_owned()),
             SIGNATURE => header.signature = fields.sig()?.to_owned(),
             _ => skip_basic(&mut fields, sig)?,
         }
@@ -395,11 +397,6 @@ fn parse(msg: &[u8]) -> Result<(Header, &[u8]), DbusError> {
     }
     if kind == ERROR && header.error_name.is_none() {
         return Err(DbusError::Malformed("error without a name"));
-    }
-    if kind == SIGNAL && [&header.path, &header.interface, &header.member].contains(&&None) {
-        return Err(DbusError::Malformed(
-            "signal without a path, interface or member",
-        ));
     }
     r.align(8)?;
     Ok((header, &msg[r.pos..]))
@@ -424,6 +421,9 @@ pub struct Signal {
     pub path: String,
     pub interface: String,
     pub member: String,
+    /// Set when the signal was sent to this connection alone. The bus checks match rules (such as a `sender`)
+    /// only for broadcast signals, so any client may send a unicast one with any path, interface and member.
+    pub destination: Option<String>,
     pub signature: String,
     pub body: Vec<u8>,
 }
@@ -519,21 +519,32 @@ impl Bus {
         self.call(&ADD_MATCH, "s", |w| w.str(rule)).map(drop)
     }
 
-    /// Reads one message and returns it if it is a signal. Waits as long as it takes for a message to start (call it
-    /// when [`AsFd`] polls readable), then gives the rest the usual deadline, so a stalled bus cannot hold the
-    /// caller mid-message. After an `Io` or `Malformed` error the stream position is unknown: connect again.
+    /// Reads one message if one has started, and returns it if it is a signal. Never waits for a message to start
+    /// (`Ok(None)` then, so a spurious wakeup cannot stall the caller's poll loop on [`AsFd`]); the rest of a
+    /// started one gets the usual deadline. After an `Io` or `Malformed` error the stream position is unknown:
+    /// connect again.
     pub fn receive_signal(&mut self) -> Result<Option<Signal>, DbusError> {
-        let first = wait_byte(&mut self.stream).map_err(io_err("receive"))?;
+        let Some(first) = first_byte(&mut self.stream).map_err(io_err("receive"))? else {
+            return Ok(None);
+        };
         let msg = self.receive_rest(first, Instant::now() + REPLY_TIMEOUT)?;
         let (header, body) = parse(&msg)?;
         if header.kind != SIGNAL {
             return Ok(None);
         }
-        let required = "parse() requires them in a signal";
+        // Checked here, not in parse(): Bus::call skips any message that is not its reply.
+        let (Some(path), Some(interface), Some(member)) =
+            (header.path, header.interface, header.member)
+        else {
+            return Err(DbusError::Malformed(
+                "signal without a path, interface or member",
+            ));
+        };
         Ok(Some(Signal {
-            path: header.path.expect(required),
-            interface: header.interface.expect(required),
-            member: header.member.expect(required),
+            path,
+            interface,
+            member,
+            destination: header.destination,
             signature: header.signature,
             body: body.to_vec(),
         }))
@@ -586,18 +597,21 @@ fn read_line(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, Dbus
     Ok(line)
 }
 
-/// One byte, however long it takes to come.
-fn wait_byte(stream: &mut UnixStream) -> io::Result<u8> {
-    stream.set_read_timeout(None)?;
+/// One byte if there is one, without waiting. The stream is blocking again afterwards, as [`read_until`] needs.
+fn first_byte(stream: &mut UnixStream) -> io::Result<Option<u8>> {
+    stream.set_nonblocking(true)?;
     let mut byte = [0];
-    loop {
+    let read = loop {
         match stream.read(&mut byte) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(_) => return Ok(byte[0]),
+            Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => break Ok(Some(byte[0])),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(None),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            Err(e) => break Err(e),
         }
-    }
+    };
+    stream.set_nonblocking(false)?;
+    read
 }
 
 /// `read_exact` that gives up at `deadline`; the socket timeout alone restarts with every partial read.
@@ -678,6 +692,20 @@ pub(crate) mod tests {
             field(w, SIGNATURE, "g", |w| w.sig(sig));
         };
         message(SIGNAL, fields, body)
+    }
+
+    /// `PrepareForSleep(false)` sent to this connection alone, as any local client may.
+    pub(crate) fn unicast_resume() -> Vec<u8> {
+        let fields = |w: &mut Writer| {
+            field(w, PATH, "o", |w| w.str("/org/freedesktop/login1"));
+            field(w, INTERFACE, "s", |w| {
+                w.str("org.freedesktop.login1.Manager")
+            });
+            field(w, MEMBER, "s", |w| w.str("PrepareForSleep"));
+            field(w, DESTINATION, "s", |w| w.str(":1.42"));
+            field(w, SIGNATURE, "g", |w| w.sig("b"));
+        };
+        message(SIGNAL, fields, &0u32.to_le_bytes())
     }
 
     /// A fake bus on the other end of `stream`: checks the auth, then answers each call (member, body) with
@@ -791,6 +819,7 @@ pub(crate) mod tests {
             signal("/a", "org.example.I", "Changed", "u", &7u32.to_le_bytes()),
             message(SIGNAL, path_only, &[]),
         ];
+        assert_eq!(bus.receive_signal().unwrap(), None, "nothing waiting");
         server.write_all(&sent.concat()).unwrap();
         assert_eq!(bus.receive_signal().unwrap(), None, "a reply is no signal");
         let got = bus.receive_signal().unwrap().unwrap();

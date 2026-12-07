@@ -16,8 +16,9 @@ use crate::teardown::{repoint_endpoint, set_dns, EndpointRoutes, Error, LinkDns}
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_MANAGER: &str = "org.freedesktop.login1.Manager";
 const PREPARE_FOR_SLEEP: &str = "PrepareForSleep";
-/// The bus delivers only logind's own signal: the `sender` match is checked by the bus against the owner of
-/// `org.freedesktop.login1`, so no other client can make the daemon re-apply anything.
+/// Broadcast signals reach the daemon only from the owner of `org.freedesktop.login1`: the bus checks the `sender`
+/// match. It checks no match for a unicast signal, which any local client may send with any path, interface and
+/// member, so [`prepare_for_sleep`] ignores every signal that has a destination. logind broadcasts this one.
 pub const MATCH_RULE: &str = concat!(
     "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',",
     "interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"
@@ -57,7 +58,8 @@ impl AsFd for SleepWatch {
 
 /// The argument of a `PrepareForSleep(b)` signal; `None` for any other signal.
 fn prepare_for_sleep(signal: &Signal) -> Result<Option<bool>, DbusError> {
-    let ours = signal.path == LOGIN1_PATH
+    let ours = signal.destination.is_none()
+        && signal.path == LOGIN1_PATH
         && signal.interface == LOGIN1_MANAGER
         && signal.member == PREPARE_FOR_SLEEP
         && signal.signature == "b";
@@ -85,6 +87,10 @@ pub struct Resumed {
 /// After a resume: re-points the endpoint host route through the current uplink and sets the profile's DNS
 /// `servers` on `wg0` (`tunnel`) again. Both are journaled at most once, so sleeping often does not grow the
 /// journal. A route that cannot be added yet (Wi-Fi not back) is put in place by the next network change.
+///
+/// The route follows the last known `endpoint.ip`. A hostname endpoint is looked up again by
+/// [`roam::on_network_change`](crate::roam::on_network_change), which the caller (T13) runs when the watcher
+/// reports the uplink back after the wakeup, as for any other network change.
 pub fn on_resume(
     journal: &mut Journal,
     routes: &mut impl EndpointRoutes,
@@ -101,7 +107,7 @@ pub fn on_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dbus::tests::{fake_bus, ok_reply, signal};
+    use crate::dbus::tests::{fake_bus, ok_reply, signal, unicast_resume};
     use crate::dbus::Reader;
     use crate::route::{endpoint_route, Uplink};
     use crate::store::tests::TempDir;
@@ -143,6 +149,7 @@ mod tests {
                 signal(LOGIN1_PATH, LOGIN1_MANAGER, "PrepareForShutdown", "b", f),
                 signal(LOGIN1_PATH, LOGIN1_MANAGER, PREPARE_FOR_SLEEP, "u", f),
                 signal("/org/example", LOGIN1_MANAGER, PREPARE_FOR_SLEEP, "b", f),
+                unicast_resume(),
                 signal(LOGIN1_PATH, LOGIN1_MANAGER, PREPARE_FOR_SLEEP, "b", f),
                 signal(
                     LOGIN1_PATH,
@@ -155,8 +162,8 @@ mod tests {
             sent.concat()
         });
         let mut watch = SleepWatch::open(Bus::open(client).unwrap()).unwrap();
-        let got: Vec<Option<bool>> = (0..7).map(|_| watch.receive().unwrap()).collect();
-        let want = [None, Some(true), None, None, None, None, Some(false)];
+        let got: Vec<Option<bool>> = (0..8).map(|_| watch.receive().unwrap()).collect();
+        let want = [None, Some(true), None, None, None, None, None, Some(false)];
         assert_eq!(got, want);
         let garbled = watch.receive();
         assert!(
