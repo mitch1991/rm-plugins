@@ -16,3 +16,4 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", optional = true }
+zeroize.workspace = true
