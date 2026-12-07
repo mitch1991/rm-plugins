@@ -5,9 +5,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
-use crate::netlink::{
-    attrs, malformed, messages, open_raw, recv_from_kernel, retry, set_option, NetlinkError,
-};
+use crate::netlink::{attrs, malformed, messages, open_raw, recv_from_kernel, retry, NetlinkError};
 use crate::route::{PROTOCOL, RTA_OIF, RTA_TABLE, RT_TABLE_MAIN};
 
 const OP: &str = "watch links and routes";
@@ -40,13 +38,7 @@ impl Watcher {
     /// Subscribes to link, IPv4 route and IPv6 route changes. Needs no privileges.
     pub fn open() -> Result<Watcher, NetlinkError> {
         let groups = RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
-        let fd = open_raw(libc::NETLINK_ROUTE, libc::SOCK_NONBLOCK, groups)?;
-        set_option(
-            fd.as_fd(),
-            libc::SO_RCVBUF,
-            &RECV_QUEUE,
-            "set receive queue",
-        )?;
+        let fd = open_raw(libc::NETLINK_ROUTE, libc::SOCK_NONBLOCK, groups, RECV_QUEUE)?;
         Ok(Watcher {
             fd,
             buf: vec![0; RECV_BUF],

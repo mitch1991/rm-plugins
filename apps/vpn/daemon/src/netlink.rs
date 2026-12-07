@@ -235,7 +235,7 @@ pub(crate) struct Socket {
 impl Socket {
     /// `protocol` is `NETLINK_ROUTE` or `NETLINK_GENERIC`.
     pub(crate) fn open(protocol: libc::c_int) -> Result<Socket, NetlinkError> {
-        let fd = open_raw(protocol, 0, 0)?;
+        let fd = open_raw(protocol, 0, 0, 0)?;
         let timeout = libc::timeval {
             tv_sec: REPLY_TIMEOUT_SECS,
             tv_usec: 0,
@@ -292,11 +292,13 @@ impl Socket {
 }
 
 /// A raw netlink socket of `protocol` with extra socket `flags` (e.g. `SOCK_NONBLOCK`), subscribed to the multicast
-/// `groups` (`nl_groups` bits; 0 for none, and then the kernel binds it on the first send).
+/// `groups` (`nl_groups` bits; 0 for none, and then the kernel binds it on the first send). A non-zero
+/// `rcvbuf` sets `SO_RCVBUF` before the bind, so no event is ever queued under the default size.
 pub(crate) fn open_raw(
     protocol: libc::c_int,
     flags: libc::c_int,
     groups: u32,
+    rcvbuf: libc::c_int,
 ) -> Result<OwnedFd, NetlinkError> {
     let io_err = |op| move |source| NetlinkError::Io { op, source };
     let flags = libc::SOCK_RAW | libc::SOCK_CLOEXEC | flags;
@@ -305,6 +307,9 @@ pub(crate) fn open_raw(
         .map_err(io_err("socket"))?;
     // SAFETY: `fd` is a fresh descriptor that nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    if rcvbuf != 0 {
+        set_option(fd.as_fd(), libc::SO_RCVBUF, &rcvbuf, "set receive queue")?;
+    }
     if groups != 0 {
         // SAFETY: zeroed sockaddr_nl is a valid value.
         let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
@@ -321,8 +326,14 @@ pub(crate) fn open_raw(
     Ok(fd)
 }
 
+/// Plain-data option values `setsockopt` may be given; sealed so a reference or a type with padding cannot be
+/// passed by mistake.
+pub(crate) trait OptionValue: Copy {}
+impl OptionValue for libc::c_int {}
+impl OptionValue for libc::timeval {}
+
 /// `setsockopt(SOL_SOCKET, name, value)`.
-pub(crate) fn set_option<T>(
+pub(crate) fn set_option<T: OptionValue>(
     fd: BorrowedFd,
     name: libc::c_int,
     value: &T,
@@ -460,5 +471,36 @@ mod tests {
         assert!(matches!(errno(1), Err(NetlinkError::Malformed { .. })));
         assert!(errno(i32::MIN).is_err());
         assert!(parse(header(libc::NLMSG_OVERRUN, 5, &[])).is_err());
+    }
+
+    /// Sending to another socket's port id needs `CAP_NET_ADMIN`, so this runs in a namespace of its own and is
+    /// skipped without one (CI's netlink-test job requires it).
+    #[test]
+    fn datagrams_from_other_processes_are_dropped_and_wiped() {
+        crate::test_util::in_network_namespace("recv_from_kernel", other_process_datagram);
+    }
+
+    fn other_process_datagram() {
+        let rx = open_raw(libc::NETLINK_ROUTE, libc::SOCK_NONBLOCK, 0, 0).unwrap();
+        // SAFETY: zeroed sockaddr_nl is valid; bind and getsockname get a sockaddr_nl of the stated size.
+        let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        let size = mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        let mut len = size;
+        let p = (&mut addr as *mut libc::sockaddr_nl).cast::<libc::sockaddr>();
+        // SAFETY: see above; nl_pid 0 lets the kernel pick a port id.
+        unsafe {
+            assert_eq!(libc::bind(rx.as_raw_fd(), p, size), 0);
+            assert_eq!(libc::getsockname(rx.as_raw_fd(), p, &mut len), 0);
+        }
+        assert_ne!(addr.nl_pid, 0);
+        let tx = open_raw(libc::NETLINK_ROUTE, 0, 0, 0).unwrap();
+        // SAFETY: `addr` is a valid sockaddr_nl naming the receiver; the payload is valid for its length.
+        let sent = unsafe { libc::sendto(tx.as_raw_fd(), [7u8; 8].as_ptr().cast(), 8, 0, p, size) };
+        assert_eq!(sent, 8, "{}", io::Error::last_os_error());
+        let mut buf = [0xAAu8; 4]; // smaller than the datagram: also covers the truncated case
+        let got = recv_from_kernel(rx.as_fd(), &mut buf, 0).unwrap();
+        assert_eq!(got, None);
+        assert_eq!(buf, [0; 4]);
     }
 }

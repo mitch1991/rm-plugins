@@ -1,4 +1,5 @@
-//! Helpers for the netlink tests in a network namespace of their own, through raw rtnetlink (no `ip` binary).
+//! Helpers for the netlink tests in a network namespace of their own, through raw rtnetlink (no `ip` binary),
+//! and the in-memory fakes the `teardown` and `roam` tests share.
 
 use std::ffi::CStr;
 use std::io;
@@ -84,7 +85,7 @@ pub(crate) fn fib_match(sock: &mut Socket, dst: [u8; 4]) -> (u8, u8) {
 }
 
 /// A routing table: the uplink per family (`None`: no route, as `Routes::uplink` reports it), the routes in
-/// place, and route adds that fail with `EBUSY`. Also used by the roaming tests.
+/// place, and route adds that fail with `EBUSY`: the in-memory `EndpointRoutes` fake for the `teardown` and `roam` tests.
 #[derive(Default)]
 pub(crate) struct Table {
     pub(crate) uplink: Option<Uplink>,
