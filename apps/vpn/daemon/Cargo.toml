@@ -10,6 +10,8 @@ description = "VPN daemon for the reMarkable Paper Pro"
 base64 = "0.23.1"
 libc = "0.2.191"
 rm-common = { path = "../../../crates/rm-common", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 # Only the bare `x25519` function is used: no precomputed tables (size). `zeroize` wipes some internal scratch values.
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = "1.9.2"

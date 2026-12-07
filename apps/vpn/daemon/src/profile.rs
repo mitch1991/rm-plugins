@@ -247,12 +247,13 @@ impl Profile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::keys::PrivateKey;
     use rm_common::ipc::Secret;
 
-    fn input() -> ProfileInput {
+    /// A valid profile with throwaway keys, also used by the store tests.
+    pub(crate) fn input() -> ProfileInput {
         ProfileInput {
             endpoint: "VPN.Example.org:51820".into(),
             server_public_key: PrivateKey::generate().unwrap().public_key().to_base64(),
