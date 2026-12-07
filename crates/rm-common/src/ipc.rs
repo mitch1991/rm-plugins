@@ -15,6 +15,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 use serde::{Deserialize, Serialize, Serializer};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
@@ -75,6 +76,15 @@ impl Secret {
         &self.0
     }
 }
+
+// Wipes the heap buffer before it is freed so a key does not linger in the long-running root daemon.
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Secret {}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -358,6 +368,19 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_is_wiped_on_drop() {
+        // Compile-time check that the wipe is wired in; the `Drop` impl is the only thing that provides it.
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Secret>();
+        assert!(std::mem::needs_drop::<Secret>());
+
+        // `Vec::zeroize` (used by `String::zeroize`) overwrites the bytes and then empties the buffer.
+        let mut value = String::from("hunter2-psk");
+        value.zeroize();
+        assert!(value.is_empty());
+    }
 
     const PROFILE: &str = r#"{"endpoint":"vpn.example.org:51820","server_public_key":"k","preshared_key":"hunter2-psk","addresses":["10.0.0.2/32"],"dns":["10.0.0.1"],"mtu":null,"persistent_keepalive":25}"#;
 

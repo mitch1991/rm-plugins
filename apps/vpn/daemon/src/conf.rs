@@ -211,7 +211,6 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
     let input = ProfileInput {
         endpoint: required("Endpoint")?.to_string(),
         server_public_key: required("PublicKey")?.to_string(),
-        // Known limit: `Secret` is not wiped on drop. It lives only until validation below returns.
         preshared_key: one("PresharedKey").map(|v| Secret::new(v.to_string())),
         addresses: many("Address"),
         dns: many("DNS"),
