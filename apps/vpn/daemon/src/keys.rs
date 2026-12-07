@@ -166,6 +166,11 @@ impl fmt::Debug for PresharedKey {
 }
 
 impl PublicKey {
+    /// A key the kernel reported, e.g. the peer in a WireGuard dump.
+    pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        PublicKey(bytes)
+    }
+
     pub fn from_base64(text: &str) -> Result<Self, KeyError> {
         decode(text).map(|key| PublicKey(**key.0))
     }

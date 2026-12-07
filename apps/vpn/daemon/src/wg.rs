@@ -64,6 +64,9 @@ pub struct Peer<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerStats {
+    pub public_key: PublicKey,
+    /// Seconds; 0 when off.
+    pub persistent_keepalive: u16,
     /// Wall-clock time of the last handshake; `None` before the first one.
     pub last_handshake: Option<SystemTime>,
     pub rx_bytes: u64,
@@ -264,33 +267,7 @@ impl WireGuard {
     /// Sets the private key and replaces all peers with `peer`, which routes everything (full tunnel). Without a
     /// keepalive the interval is set to 0, so a value left from an earlier profile does not stay.
     pub fn configure(&mut self, key: &PrivateKey, peer: &Peer) -> Result<(), NetlinkError> {
-        let header = [WG_CMD_SET_DEVICE, WG_GENL_VERSION, 0, 0];
-        let mut msg = Message::new(self.family, 0, &header);
-        msg.attr(WGDEVICE_A_IFNAME, IFNAME.to_bytes_with_nul())
-            .attr(WGDEVICE_A_PRIVATE_KEY, key.expose())
-            .attr(WGDEVICE_A_FLAGS, &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes());
-        msg.begin(WGDEVICE_A_PEERS).begin(0);
-        msg.attr(WGPEER_A_PUBLIC_KEY, peer.public_key.as_bytes())
-            .attr(WGPEER_A_FLAGS, &WGPEER_F_REPLACE_ALLOWEDIPS.to_ne_bytes())
-            .attr(WGPEER_A_ENDPOINT, &sockaddr(peer.endpoint));
-        let keepalive = peer.persistent_keepalive.unwrap_or(0);
-        msg.attr(
-            WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
-            &keepalive.to_ne_bytes(),
-        );
-        if let Some(psk) = peer.preshared_key {
-            msg.attr(WGPEER_A_PRESHARED_KEY, psk.expose());
-        }
-        msg.begin(WGPEER_A_ALLOWEDIPS);
-        let any: [(libc::c_int, &[u8]); 2] = [(libc::AF_INET, &[0; 4]), (libc::AF_INET6, &[0; 16])];
-        for (i, (family, ip)) in any.into_iter().enumerate() {
-            msg.begin(i as u16)
-                .attr(WGALLOWEDIP_A_FAMILY, &(family as u16).to_ne_bytes())
-                .attr(WGALLOWEDIP_A_IPADDR, ip)
-                .attr(WGALLOWEDIP_A_CIDR_MASK, &[0])
-                .end();
-        }
-        msg.end().end().end();
+        let mut msg = configure_message(self.family, key, peer);
         self.genl.request("configure wg0", &mut msg).map(drop)
     }
 
@@ -303,6 +280,40 @@ impl WireGuard {
         let replies = self.genl.request("read wg0", &mut msg)?;
         parse_stats(replies.iter().map(|r| &r[..]))
     }
+}
+
+/// The `WG_CMD_SET_DEVICE` request behind [`WireGuard::configure`]. Every nest carries `NLA_F_NESTED` (set by
+/// [`Message::begin`]): WireGuard parses them strictly and rejects a nest without it.
+fn configure_message(family: u16, key: &PrivateKey, peer: &Peer) -> Message {
+    let header = [WG_CMD_SET_DEVICE, WG_GENL_VERSION, 0, 0];
+    let mut msg = Message::new(family, 0, &header);
+
+    msg.attr(WGDEVICE_A_IFNAME, IFNAME.to_bytes_with_nul())
+        .attr(WGDEVICE_A_PRIVATE_KEY, key.expose())
+        .attr(WGDEVICE_A_FLAGS, &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes());
+    msg.begin(WGDEVICE_A_PEERS).begin(0);
+    msg.attr(WGPEER_A_PUBLIC_KEY, peer.public_key.as_bytes())
+        .attr(WGPEER_A_FLAGS, &WGPEER_F_REPLACE_ALLOWEDIPS.to_ne_bytes())
+        .attr(WGPEER_A_ENDPOINT, &sockaddr(peer.endpoint));
+    let keepalive = peer.persistent_keepalive.unwrap_or(0);
+    msg.attr(
+        WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+        &keepalive.to_ne_bytes(),
+    );
+    if let Some(psk) = peer.preshared_key {
+        msg.attr(WGPEER_A_PRESHARED_KEY, psk.expose());
+    }
+    msg.begin(WGPEER_A_ALLOWEDIPS);
+    let any: [(libc::c_int, &[u8]); 2] = [(libc::AF_INET, &[0; 4]), (libc::AF_INET6, &[0; 16])];
+    for (i, (family, ip)) in any.into_iter().enumerate() {
+        msg.begin(i as u16)
+            .attr(WGALLOWEDIP_A_FAMILY, &(family as u16).to_ne_bytes())
+            .attr(WGALLOWEDIP_A_IPADDR, ip)
+            .attr(WGALLOWEDIP_A_CIDR_MASK, &[0])
+            .end();
+    }
+    msg.end().end().end();
+    msg
 }
 
 /// Reads the peer from a `WG_CMD_GET_DEVICE` dump. A peer with many allowed IPs can be continued in a later
@@ -322,7 +333,10 @@ fn parse_stats<'a>(
         {
             for (_, peer) in attrs(OP, peers)? {
                 let mut key = None;
+                let mut keepalive = 0;
                 let mut stats = PeerStats {
+                    public_key: PublicKey::from_bytes([0; KEY_LEN]),
+                    persistent_keepalive: 0,
                     last_handshake: None,
                     rx_bytes: 0,
                     tx_bytes: 0,
@@ -337,6 +351,9 @@ fn parse_stats<'a>(
                     match ty {
                         WGPEER_A_PUBLIC_KEY => {
                             key = Some(<[u8; KEY_LEN]>::try_from(v).map_err(|_| bad())?)
+                        }
+                        WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL => {
+                            keepalive = u16::from_ne_bytes(v.try_into().map_err(|_| bad())?)
                         }
                         WGPEER_A_RX_BYTES => stats.rx_bytes = u64_at(0)?,
                         WGPEER_A_TX_BYTES => stats.tx_bytes = u64_at(0)?,
@@ -359,6 +376,8 @@ fn parse_stats<'a>(
                     }
                 }
                 let key = key.ok_or_else(|| malformed(OP, "peer without a public key"))?;
+                (stats.public_key, stats.persistent_keepalive) =
+                    (PublicKey::from_bytes(key), keepalive);
                 match &found {
                     None => found = Some((key, stats)),
                     Some((first, _)) if *first == key => {}
@@ -378,6 +397,7 @@ fn parse_stats<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netlink::NLA_F_NESTED;
     use std::process::Command;
 
     const NAME: &str = "wg::tests::wireguard_in_network_namespace";
@@ -413,7 +433,8 @@ mod tests {
             .end();
     }
 
-    /// A dump reply as the kernel sends it, without the `nlmsghdr`.
+    /// A dump reply as the kernel sends it, without the `nlmsghdr`. `begin` sets `NLA_F_NESTED` on the nests,
+    /// as the kernel's `nla_nest_start` does.
     fn device(peers: &[(u8, (u64, u64), u64)]) -> Vec<u8> {
         let mut msg = Message::new(0, 0, &[WG_CMD_GET_DEVICE, WG_GENL_VERSION, 0, 0]);
         msg.attr(WGDEVICE_A_IFNAME, b"wg0\0")
@@ -430,10 +451,11 @@ mod tests {
 
     #[test]
     fn stats_read_handshake_and_counters() {
-        let stats = parse(&[device(&[(1, (1_700_000_000, 5), 1234)])])
-            .unwrap()
-            .unwrap();
+        let reply = device(&[(1, (1_700_000_000, 5), 1234)]);
+        assert_eq!(raw_types(&reply[4..])[1].0, WGDEVICE_A_PEERS | NLA_F_NESTED);
+        let stats = parse(&[reply]).unwrap().unwrap();
         assert_eq!((stats.rx_bytes, stats.tx_bytes), (1234, 7));
+        assert_eq!(stats.public_key, PublicKey::from_bytes([1; KEY_LEN]));
         let at = UNIX_EPOCH + Duration::new(1_700_000_000, 5);
         assert_eq!(stats.last_handshake, Some(at));
         let age = |now| stats.handshake_age(now);
@@ -479,6 +501,50 @@ mod tests {
         msg.begin(WGDEVICE_A_PEERS).begin(0);
         msg.attr(WGPEER_A_RX_BYTES, &[0; 4]).end().end();
         assert!(bad(msg.finish(1)[16..].to_vec()));
+    }
+
+    /// The raw attribute types of one level, flags included (`attrs` masks them).
+    fn raw_types(mut data: &[u8]) -> Vec<(u16, &[u8])> {
+        let mut out = Vec::new();
+        while data.len() >= 4 {
+            let len = u16::from_ne_bytes([data[0], data[1]]) as usize;
+            out.push((u16::from_ne_bytes([data[2], data[3]]), &data[4..len]));
+            data = &data[((len + 3) & !3).min(data.len())..];
+        }
+        out
+    }
+
+    #[test]
+    fn configure_message_marks_every_nest() {
+        let (key, server) = (
+            PrivateKey::generate().unwrap(),
+            PrivateKey::generate().unwrap(),
+        );
+        let server = server.public_key();
+        let peer = Peer {
+            public_key: &server,
+            preshared_key: None,
+            endpoint: "192.0.2.1:51820".parse().unwrap(),
+            persistent_keepalive: None,
+        };
+        let mut msg = configure_message(0x20, &key, &peer);
+        let bytes = msg.finish(1).to_vec();
+        let nested = |ty: u16, data: &[u8]| -> Vec<u8> {
+            let found = raw_types(data).into_iter().find(|(t, _)| t & 0x3fff == ty);
+            let (t, v) = found.expect("attribute present");
+            assert_eq!(t, ty | NLA_F_NESTED, "nest {ty} without NLA_F_NESTED");
+            v.to_vec()
+        };
+        let peers = nested(WGDEVICE_A_PEERS, &bytes[20..]);
+        let first = nested(0, &peers);
+        let allowed = nested(WGPEER_A_ALLOWEDIPS, &first);
+        for i in 0..2 {
+            nested(i, &allowed);
+        }
+        let keepalive = raw_types(&first)
+            .into_iter()
+            .find(|(t, _)| *t == WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL);
+        assert_eq!(keepalive.unwrap().1, &0u16.to_ne_bytes());
     }
 
     #[test]
@@ -577,6 +643,7 @@ mod tests {
         wg.configure(&key, &peer).unwrap();
         let stats = wg.stats().unwrap().expect("peer configured");
         assert_eq!((stats.last_handshake, stats.rx_bytes), (None, 0));
+        assert_eq!((stats.public_key, stats.persistent_keepalive), (server, 25));
         // A second profile replaces the peer instead of adding one; `stats` rejects two peers.
         let other = PrivateKey::generate().unwrap().public_key();
         peer.public_key = &other;
@@ -584,7 +651,8 @@ mod tests {
         peer.endpoint = "[2001:db8::1]:443".parse().unwrap();
         peer.persistent_keepalive = None;
         wg.configure(&key, &peer).unwrap();
-        assert!(wg.stats().unwrap().is_some());
+        let stats = wg.stats().unwrap().expect("peer configured");
+        assert_eq!((stats.public_key, stats.persistent_keepalive), (other, 0));
         assert!(wg.delete().unwrap());
         assert_eq!(wg.link().unwrap(), None);
         // Another tool's `wg0` of a different kind is never deleted.
