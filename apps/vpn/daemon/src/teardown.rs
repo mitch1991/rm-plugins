@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::dbus::DbusError;
 use crate::dns::Resolved;
 use crate::netlink::NetlinkError;
-use crate::route::{Route, Routes};
+use crate::route::{endpoint_route, Route, Routes};
 use crate::wg::{Link, WireGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +206,34 @@ pub fn add_routes(journal: &mut Journal, routes: &mut Routes, plan: &[Route]) ->
     Ok(())
 }
 
+/// Re-points the endpoint host route after a gateway or link change, or at a new `endpoint` address after a
+/// hostname lookup (DESIGN §8). `current` is the endpoint route in place and is kept up to date. Returns whether
+/// anything changed. While no uplink is found, e.g. Wi-Fi is gone, the old route stays and the error is returned.
+///
+/// The old route is deleted before the new one is added: the kernel takes a route with the same destination and
+/// metric for the same one, so adding first would fail with `EEXIST`. Its journal entry stays, which is harmless,
+/// because undoing a route that is already gone succeeds.
+pub fn repoint_endpoint(
+    journal: &mut Journal,
+    routes: &mut Routes,
+    current: &mut Option<Route>,
+    endpoint: IpAddr,
+    tunnel: u32,
+) -> Result<bool, Error> {
+    let new = endpoint_route(endpoint, routes.uplink(endpoint, tunnel)?);
+    if *current == Some(new) {
+        return Ok(false);
+    }
+    if let Some(old) = current {
+        routes.delete(old)?;
+        *current = None;
+    }
+    journal.record(&Change::Route(new))?;
+    routes.add(&new)?;
+    *current = Some(new);
+    Ok(true)
+}
+
 /// Points all DNS lookups at the profile's `servers` through `wg0` (`ifindex`), after journaling it. On an error
 /// the caller runs [`teardown`], which reverts the link whether or not resolved took part of it.
 pub fn set_dns(
@@ -258,7 +286,7 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
 mod tests {
     use super::*;
     use crate::netlink::Socket;
-    use crate::route::{full_tunnel, Uplink};
+    use crate::route::{full_tunnel, kill_switch, Uplink, PROTOCOL};
     use crate::store::tests::TempDir;
     use crate::test_util::{add_foreign, dummy, fib_match, in_network_namespace, netns_required};
     use std::io;
@@ -407,10 +435,45 @@ mod tests {
         assert!(routes.lookup(elsewhere, None).is_err(), "routed into wg0");
         let again = create_link(&mut journal, &mut wg, 1420);
         assert!(matches!(again, Err(Error::LinkExists)), "{again:?}");
+
+        // Roaming: a more specific route through another uplink appears. The kernel can no longer be asked (it
+        // answers with wg0), but the endpoint route still follows the uplink, once.
+        let up1 = dummy(&mut sock, c"up1", [100, 64, 0, 2], 24);
+        add_foreign(&mut sock, [198, 51, 100, 0], 24, up1, [100, 64, 0, 1]);
+        let mut endpoint = Some(plan[0]);
+        let mut repoint = |current: &mut Option<Route>| {
+            repoint_endpoint(
+                &mut journal,
+                &mut routes,
+                current,
+                ENDPOINT.into(),
+                link.index,
+            )
+        };
+        assert!(repoint(&mut endpoint).unwrap());
+        let gateway = Some(Ipv4Addr::new(100, 64, 0, 1).into());
+        let roamed = Some(endpoint_route(
+            ENDPOINT.into(),
+            Uplink { oif: up1, gateway },
+        ));
+        assert_eq!(endpoint, roamed);
+        assert!(!repoint(&mut endpoint).unwrap(), "same uplink, no change");
+        assert_eq!(fib_match(&mut sock, ENDPOINT.octets()), (32, PROTOCOL));
+
+        // The kill switch outlives wg0: traffic then hits a blackhole instead of the Wi-Fi default route.
+        add_routes(&mut journal, &mut routes, &kill_switch()).unwrap();
+        assert!(wg.delete().unwrap());
+        match routes.lookup(elsewhere, None) {
+            Err(NetlinkError::Io { source, .. }) if source.raw_os_error() == Some(libc::EINVAL) => {
+            }
+            Err(e) if e.to_string().contains("blackhole") => {}
+            other => panic!("kill switch not in place: {other:?}"),
+        }
+        assert_eq!(routes.uplink(elsewhere, link.index).unwrap(), wifi);
         // As after a reboot: the index the DNS entry names now belongs to another link, which keeps its DNS. The
         // bus is never contacted: it is a path with no bus, so contacting it would fail the teardown.
         journal.record(&Change::Dns { ifindex: up }).unwrap();
-        assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 7);
+        assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 12);
 
         drop(journal);
         let mut journal = Journal::open(&path).unwrap();

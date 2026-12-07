@@ -1,7 +1,10 @@
 //! Full-tunnel routes through rtnetlink (DESIGN §8): a host route to the endpoint through the current uplink, then
 //! `0.0.0.0/1` + `128.0.0.0/1` on `wg0`, and `::/1` + `8000::/1` on `wg0` or, without an IPv6 tunnel address,
 //! as `unreachable` so IPv6 cannot leak past the tunnel. No policy routing: `CONFIG_IP_MULTIPLE_TABLES` is not
-//! confirmed on the device. `usb0` (USB SSH) is never used or changed.
+//! confirmed on the device. `usb0` (USB SSH) is never used or changed. The optional kill switch adds `blackhole`
+//! routes for the same `/1` halves at a higher metric: they do not depend on `wg0`, so traffic is dropped instead of
+//! falling back to Wi-Fi when `wg0` is gone. More specific routes still win over them: the endpoint host route, the
+//! connected Wi-Fi subnet and `usb0`'s own subnet.
 
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -17,6 +20,9 @@ const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_VIA: u16 = 18;
+const RTA_TABLE: u16 = 15;
+/// `rtm_flags` of a route whose next hop cannot be used: `RTNH_F_DEAD` and `RTNH_F_LINKDOWN`.
+const RTNH_F_UNUSABLE: u32 = 0x1 | 0x10;
 const RTN_UNICAST: u8 = 1;
 const RTN_LOCAL: u8 = 2;
 const RTN_BLACKHOLE: u8 = 6;
@@ -36,6 +42,8 @@ pub const PROTOCOL: u8 = 118;
 /// Fixed, so a delete matches exactly (the kernel matches the metric). Below the usual DHCP metrics; the `/1` and
 /// host routes win by prefix length anyway.
 pub const METRIC: u32 = 50;
+/// Higher than [`METRIC`], so the `wg0` routes win while they exist and the kill switch only takes over without them.
+pub const KILL_SWITCH_METRIC: u32 = 100;
 const USB_IFNAME: &CStr = c"usb0";
 
 /// Where the kernel currently sends traffic for the endpoint: the physical uplink, before the tunnel is up.
@@ -55,6 +63,17 @@ pub enum Target {
     },
     /// No device: the kernel answers `ENETUNREACH` at once, so applications fall back to IPv4 quickly.
     Unreachable,
+    /// The kill switch: drops the packet. Added with [`KILL_SWITCH_METRIC`].
+    Blackhole,
+}
+
+impl Target {
+    fn metric(self) -> u32 {
+        match self {
+            Target::Blackhole => KILL_SWITCH_METRIC,
+            Target::Dev { .. } | Target::Unreachable => METRIC,
+        }
+    }
 }
 
 /// One route in the main table, as written to the state journal.
@@ -69,7 +88,6 @@ pub struct Route {
 /// The routes for one tunnel, in the order to add them. The endpoint route comes first, so the handshake never
 /// goes into the tunnel itself, and it stays more specific than the IPv6 block when the endpoint is IPv6.
 pub fn full_tunnel(endpoint: IpAddr, uplink: Uplink, wg0: u32, ipv6: bool) -> Vec<Route> {
-    let host = if endpoint.is_ipv4() { 32 } else { 128 };
     let tunnel = Target::Dev {
         oif: wg0,
         gateway: None,
@@ -81,18 +99,38 @@ pub fn full_tunnel(endpoint: IpAddr, uplink: Uplink, wg0: u32, ipv6: bool) -> Ve
         target,
     };
     vec![
-        Route {
-            dst: endpoint,
-            prefix: host,
-            target: Target::Dev {
-                oif: uplink.oif,
-                gateway: uplink.gateway,
-            },
-        },
+        endpoint_route(endpoint, uplink),
         half(Ipv4Addr::UNSPECIFIED.into(), tunnel),
         half(Ipv4Addr::new(128, 0, 0, 0).into(), tunnel),
         half(Ipv6Addr::UNSPECIFIED.into(), v6),
         half(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0).into(), v6),
+    ]
+}
+
+/// The host route that keeps the handshake to `endpoint` on the physical `uplink`.
+pub fn endpoint_route(endpoint: IpAddr, uplink: Uplink) -> Route {
+    Route {
+        dst: endpoint,
+        prefix: if endpoint.is_ipv4() { 32 } else { 128 },
+        target: Target::Dev {
+            oif: uplink.oif,
+            gateway: uplink.gateway,
+        },
+    }
+}
+
+/// The kill switch routes (DESIGN §8), added after [`full_tunnel`] and removed only when the user turns the VPN off.
+pub fn kill_switch() -> [Route; 4] {
+    let half = |dst: IpAddr| Route {
+        dst,
+        prefix: 1,
+        target: Target::Blackhole,
+    };
+    [
+        half(Ipv4Addr::UNSPECIFIED.into()),
+        half(Ipv4Addr::new(128, 0, 0, 0).into()),
+        half(Ipv6Addr::UNSPECIFIED.into()),
+        half(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0).into()),
     ]
 }
 
@@ -127,6 +165,7 @@ fn route_message(route: &Route, add: bool) -> Message {
             (RTN_UNICAST, scope, Some(oif), gateway)
         }
         Target::Unreachable => (RTN_UNREACHABLE, RT_SCOPE_UNIVERSE, None, None),
+        Target::Blackhole => (RTN_BLACKHOLE, RT_SCOPE_UNIVERSE, None, None),
     };
     let (kind, flags, scope) = match add {
         true => (
@@ -139,7 +178,7 @@ fn route_message(route: &Route, add: bool) -> Message {
     let header = rtmsg(family(route.dst), route.prefix, PROTOCOL, scope, ty);
     let mut msg = Message::new(kind, flags, &header);
     msg.attr(RTA_DST, &octets(route.dst))
-        .attr(RTA_PRIORITY, &METRIC.to_ne_bytes());
+        .attr(RTA_PRIORITY, &route.target.metric().to_ne_bytes());
     if let Some(oif) = oif {
         msg.attr(RTA_OIF, &oif.to_ne_bytes());
     }
@@ -195,6 +234,74 @@ fn parse_lookup(op: &'static str, reply: &[u8]) -> Result<Uplink, NetlinkError> 
     Ok(Uplink { oif, gateway })
 }
 
+fn contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    let bits = |a: IpAddr| match a {
+        IpAddr::V4(a) => (u128::from(u32::from(a)) << 96, 32),
+        IpAddr::V6(a) => (u128::from(a), 128),
+    };
+    let ((net, len), (ip, ip_len)) = (bits(net), bits(ip));
+    let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+    len == ip_len && u32::from(prefix) <= len && net & mask == ip & mask
+}
+
+/// Picks the uplink for `dst` from a dump of the routing tables, as the kernel would without the daemon's routes:
+/// the longest matching prefix, then the lowest metric, among the main table's unicast routes with one usable next
+/// hop that are neither the daemon's own nor through `skip` (`wg0`, `usb0`). The kernel itself cannot be asked
+/// once the tunnel is up: it answers with `wg0` or a kill switch blackhole.
+fn pick_uplink(
+    op: &'static str,
+    dst: IpAddr,
+    dump: &[impl AsRef<[u8]>],
+    skip: &[u32],
+) -> Result<Option<Uplink>, NetlinkError> {
+    let mut best: Option<(u8, u32, Uplink)> = None;
+    for reply in dump {
+        let reply = reply.as_ref();
+        let header = reply
+            .get(..12)
+            .ok_or_else(|| malformed(op, "short route message"))?;
+        let flags = u32::from_ne_bytes(header[8..12].try_into().unwrap());
+        let other = header[0] != family(dst) || header[7] != RTN_UNICAST;
+        if other || header[5] == PROTOCOL || flags & RTNH_F_UNUSABLE != 0 {
+            continue;
+        }
+        let (mut table, mut net, mut oif, mut gateway, mut metric) =
+            (u32::from(header[4]), None, None, None, 0);
+        for (ty, v) in attrs(op, &reply[12..])? {
+            let bad = || malformed(op, "route attribute has the wrong size");
+            let ip = |v: &[u8]| match v.len() {
+                4 => Ok(IpAddr::from(<[u8; 4]>::try_from(v).unwrap())),
+                16 => Ok(IpAddr::from(<[u8; 16]>::try_from(v).unwrap())),
+                _ => Err(bad()),
+            };
+            let u32_of = |v: &[u8]| v.try_into().map(u32::from_ne_bytes).map_err(|_| bad());
+            match ty {
+                RTA_TABLE => table = u32_of(v)?,
+                RTA_DST => net = Some(ip(v)?),
+                RTA_OIF => oif = Some(u32_of(v)?),
+                RTA_GATEWAY => gateway = Some(ip(v)?),
+                RTA_PRIORITY => metric = u32_of(v)?,
+                // No single next hop of the endpoint's family: the handshake cannot be pointed at it.
+                RTA_VIA | RTA_MULTIPATH => oif = None,
+                _ => {}
+            }
+        }
+        let net = net.unwrap_or(match dst {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        });
+        let Some(oif) = oif.filter(|o| !skip.contains(o)) else {
+            continue;
+        };
+        let prefix = header[1];
+        let better = best.is_none_or(|(p, m, _)| prefix > p || (prefix == p && metric < m));
+        if table == u32::from(RT_TABLE_MAIN) && contains(net, prefix, dst) && better {
+            best = Some((prefix, metric, Uplink { oif, gateway }));
+        }
+    }
+    Ok(best.map(|(_, _, uplink)| uplink))
+}
+
 fn not_found(e: &NetlinkError) -> bool {
     matches!(e, NetlinkError::Io { source, .. }
         if matches!(source.raw_os_error(), Some(libc::ESRCH | libc::ENODEV | libc::ENOENT)))
@@ -233,6 +340,21 @@ impl Routes {
             });
         }
         Ok(uplink)
+    }
+
+    /// The physical uplink for `dst` while the tunnel (`wg0` at index `tunnel`) is up, for re-pointing the endpoint
+    /// route after a gateway or link change. See [`pick_uplink`].
+    pub fn uplink(&mut self, dst: IpAddr, tunnel: u32) -> Result<Uplink, NetlinkError> {
+        const OP: &str = "find the uplink";
+        let header = rtmsg(family(dst), 0, 0, 0, 0);
+        let mut msg = Message::new(libc::RTM_GETROUTE, libc::NLM_F_DUMP as u16, &header);
+        let dump = self.sock.request(OP, &mut msg)?;
+        // SAFETY: a NUL-terminated name; 0 means no such interface.
+        let usb = unsafe { libc::if_nametoindex(USB_IFNAME.as_ptr()) };
+        pick_uplink(OP, dst, &dump, &[tunnel, usb])?.ok_or(NetlinkError::Unexpected {
+            op: OP,
+            reason: "no route to the endpoint outside the tunnel (no network?)",
+        })
     }
 
     /// Adds a route; fails with `EEXIST` if an identical one is already there. Record it in the journal first.
@@ -370,6 +492,77 @@ mod tests {
         via.attr(RTA_OIF, &3u32.to_ne_bytes())
             .attr(RTA_VIA, &[10, 0]);
         assert!(reason(via.finish(1)[16..].to_vec()).contains("other address family"));
+    }
+
+    #[test]
+    fn kill_switch_is_device_free_blackholes_below_the_tunnel() {
+        let shown: Vec<_> = kill_switch()
+            .iter()
+            .map(|r| format!("{}/{}", r.dst, r.prefix))
+            .collect();
+        assert_eq!(shown, ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+        for route in kill_switch() {
+            let (add, a) = header_and_attrs(&mut route_message(&route, true));
+            assert_eq!(add[16 + 7], RTN_BLACKHOLE);
+            assert_eq!(a.len(), 2, "no device, so it stays without wg0");
+            assert_eq!(
+                a[1],
+                (RTA_PRIORITY, KILL_SWITCH_METRIC.to_ne_bytes().to_vec())
+            );
+        }
+        const { assert!(KILL_SWITCH_METRIC > METRIC) };
+    }
+
+    /// One DHCP-made (RTPROT_BOOT) route of a dump: prefix length, type, flags, table, device, gateway, metric.
+    fn dumped(
+        prefix: u8,
+        ty: u8,
+        flags: u32,
+        table: u32,
+        oif: u32,
+        gw: u8,
+        metric: u32,
+    ) -> Vec<u8> {
+        let mut header = rtmsg(2, prefix, 3, 0, ty);
+        header[8..12].copy_from_slice(&flags.to_ne_bytes());
+        let mut msg = Message::new(0, 0, &header);
+        msg.attr(RTA_TABLE, &table.to_ne_bytes());
+        if prefix > 0 {
+            msg.attr(RTA_DST, &[198, 51, 100, 0]);
+        }
+        msg.attr(RTA_OIF, &oif.to_ne_bytes())
+            .attr(RTA_GATEWAY, &[192, 0, 2, gw])
+            .attr(RTA_PRIORITY, &metric.to_ne_bytes());
+        msg.finish(1)[16..].to_vec()
+    }
+
+    #[test]
+    fn uplink_is_picked_past_the_daemons_own_routes() {
+        let pick = |dump: &[Vec<u8>]| pick_uplink("t", ENDPOINT.into(), dump, &[9]).unwrap();
+        let up = |oif, gw| {
+            Some(Uplink {
+                oif,
+                gateway: Some(Ipv4Addr::new(192, 0, 2, gw).into()),
+            })
+        };
+        let default = |metric, gw| dumped(0, RTN_UNICAST, 0, 254, 3, gw, metric);
+        // The lowest metric among the defaults; the daemon's own, wg0, other tables and dead links never count.
+        let mut dump = vec![default(600, 1), default(100, 2), default(50, 3)];
+        dump[2][5] = PROTOCOL;
+        dump.push(dumped(24, RTN_UNICAST, 0, 254, 9, 4, 0));
+        dump.push(dumped(24, RTN_UNICAST, 0, 100, 4, 5, 0));
+        dump.push(dumped(24, RTN_UNICAST, 0x10, 254, 4, 6, 0));
+        dump.push(dumped(24, RTN_BLACKHOLE, 0, 254, 4, 7, 0));
+        assert_eq!(pick(&dump), up(3, 2));
+        // A longer prefix wins over any metric.
+        dump.push(dumped(24, RTN_UNICAST, 0, 254, 4, 8, 900));
+        assert_eq!(pick(&dump), up(4, 8));
+        let elsewhere = pick_uplink("t", [203, 0, 113, 9].into(), &dump, &[9]).unwrap();
+        assert_eq!(elsewhere, up(3, 2));
+        let v6 = pick_uplink("t", "2001:db8::1".parse().unwrap(), &dump, &[9]).unwrap();
+        assert_eq!(v6, None, "IPv4 routes never match an IPv6 endpoint");
+        assert_eq!(pick(&[]), None);
+        assert!(pick_uplink("t", ENDPOINT.into(), &[vec![0; 4]], &[]).is_err());
     }
 
     #[test]
