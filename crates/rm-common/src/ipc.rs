@@ -5,7 +5,9 @@
 //! `{"v":1,"result":{"error":{"code":"no_profile","message":"..."}}}`.
 //!
 //! No secrets in responses: [`Secret`] has no `Serialize` impl, so a response type holding one does not compile.
-//! A request field opts in explicitly with `serialize_with = "expose_secret"`.
+//! A request field in this module opts in with `serialize_with = "expose_secret"`, which is private for that reason.
+//!
+//! Adding a field or command needs a [`PROTOCOL_VERSION`] bump; only new error codes and states decode as `Unknown`.
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize, Serializer};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub v: u32,
@@ -27,13 +29,9 @@ pub struct Request {
 // Adjacent tagging (`args`) because with internal tagging serde ignores unknown keys next to a unit variant.
 /// `ImportConf` takes the path of a WireGuard `.conf` the user copied to the tablet; the daemon moves its values
 /// into the store.
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(
-    tag = "type",
-    content = "args",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", content = "args")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Status,
     Up,
@@ -43,21 +41,18 @@ pub enum Command {
     ImportConf { path: String },
     MarkHome,
     ListHomes,
-    RemoveHome { index: usize },
+    RemoveHome(HomeNetwork),
     SetKillSwitch { enabled: bool },
 }
 
 /// Profile as typed in Settings → VPN. Validated by the daemon, not here.
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileInput {
     pub endpoint: String,
     pub server_public_key: String,
-    #[serde(
-        default,
-        serialize_with = "expose_secret",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "expose_secret")]
     pub preshared_key: Option<Secret>,
     pub addresses: Vec<String>,
     pub dns: Vec<String>,
@@ -66,7 +61,8 @@ pub struct ProfileInput {
 }
 
 /// A secret sent by a client. `Debug` is redacted and there is deliberately no `Serialize`.
-#[derive(Deserialize, PartialEq, Eq, Clone)]
+// No `PartialEq` (not constant time, invites comparisons) and no `Clone` (fewer copies in memory).
+#[derive(Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -87,7 +83,7 @@ impl fmt::Debug for Secret {
 }
 
 /// For request fields only (see the module docs).
-pub fn expose_secret<S: Serializer>(value: &Option<Secret>, s: S) -> Result<S::Ok, S::Error> {
+fn expose_secret<S: Serializer>(value: &Option<Secret>, s: S) -> Result<S::Ok, S::Error> {
     value.as_ref().map(Secret::expose).serialize(s)
 }
 
@@ -134,12 +130,8 @@ impl Response {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(
-    tag = "type",
-    content = "args",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[serde(tag = "type", content = "args")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Done,
     Status { status: Status },
@@ -169,6 +161,8 @@ pub enum VpnState {
     Connecting,
     On,
     Error,
+    #[serde(other)]
+    Unknown,
 }
 
 /// The profile without secrets: the pre-shared key is reported as present or not.
@@ -184,6 +178,8 @@ pub struct ProfileSummary {
     pub persistent_keepalive: Option<u16>,
 }
 
+/// `RemoveHome` sends back an entry from `ListHomes`; the daemon matches it on gateway IPv4 and MAC, not on its
+/// position, so a change made meanwhile by another client cannot make it remove a different network.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct HomeNetwork {
@@ -210,6 +206,9 @@ pub enum ErrorCode {
     KernelNotSupported,
     Busy,
     Internal,
+    /// From a newer daemon; clients still show the `message`.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug)]
@@ -220,10 +219,10 @@ pub enum Error {
     Truncated,
     /// Malformed JSON. Only the position is kept: serde's message can quote the offending value, which may be a
     /// secret typed into the wrong field, and this error ends up in logs and responses.
-    Json {
-        line: usize,
-        column: usize,
-    },
+    /// Holds the error class (syntax, data, eof) and position, built here and never from client input.
+    Json(String),
+    /// Our own message could not be encoded or is over the limit, so it is the sender's fault, not the peer's.
+    Unsendable,
     UnsupportedVersion(u32),
     NotRoot(u32),
 }
@@ -236,12 +235,10 @@ impl From<io::Error> for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(e: serde_json::Error) -> Self {
+        let at = format!("{}:{}", e.line(), e.column());
         match e.io_error_kind() {
             Some(kind) => Error::Io(kind.into()),
-            None => Error::Json {
-                line: e.line(),
-                column: e.column(),
-            },
+            None => Error::Json(format!("{:?} error at {at}", e.classify())),
         }
     }
 }
@@ -252,7 +249,8 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "socket error: {e}"),
             Error::TooLarge => write!(f, "message larger than {MAX_MESSAGE_SIZE} bytes"),
             Error::Truncated => write!(f, "connection closed in the middle of a message"),
-            Error::Json { line, column } => write!(f, "invalid message at {line}:{column}"),
+            Error::Json(detail) => write!(f, "invalid message: {detail}"),
+            Error::Unsendable => write!(f, "cannot encode message in {MAX_MESSAGE_SIZE} bytes"),
             Error::UnsupportedVersion(v) => write!(
                 f,
                 "protocol version {v} is not supported (expected {PROTOCOL_VERSION})"
@@ -269,8 +267,8 @@ impl Error {
     /// The response the daemon sends when a request fails before it reaches a handler.
     pub fn to_response(&self) -> Response {
         let code = match self {
-            Error::Io(_) => ErrorCode::Internal,
-            Error::TooLarge | Error::Truncated | Error::Json { .. } => ErrorCode::BadRequest,
+            Error::Io(_) | Error::Unsendable => ErrorCode::Internal,
+            Error::TooLarge | Error::Truncated | Error::Json(_) => ErrorCode::BadRequest,
             Error::UnsupportedVersion(_) => ErrorCode::UnsupportedProtocol,
             Error::NotRoot(_) => ErrorCode::Forbidden,
         };
@@ -278,7 +276,8 @@ impl Error {
     }
 }
 
-/// Reads one message without its newline. `Ok(None)` means the peer closed the connection between messages.
+/// Reads one message without its newline. `Ok(None)` means the peer closed the connection between messages. After
+/// any `Err` (including a read timeout) the partial line is lost and framing is out of sync: close the connection.
 pub fn read_message<R: BufRead>(r: &mut R) -> Result<Option<Vec<u8>>, Error> {
     let mut buf = Vec::new();
     let n = r
@@ -295,10 +294,10 @@ pub fn read_message<R: BufRead>(r: &mut R) -> Result<Option<Vec<u8>>, Error> {
 
 /// Writes one message. serde_json escapes newlines inside strings, so the output is always a single line.
 pub fn write_message<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), Error> {
-    let mut buf = serde_json::to_vec(msg)?;
+    let mut buf = serde_json::to_vec(msg).map_err(|_| Error::Unsendable)?;
     buf.push(b'\n');
     if buf.len() > MAX_MESSAGE_SIZE {
-        return Err(Error::TooLarge);
+        return Err(Error::Unsendable);
     }
     w.write_all(&buf)?;
     w.flush()?;
@@ -397,12 +396,15 @@ mod tests {
             Command::ImportConf { path },
             Command::MarkHome,
             Command::ListHomes,
-            Command::RemoveHome { index: 1 },
+            Command::RemoveHome(HomeNetwork {
+                gateway_ipv4: "192.168.1.1".into(),
+                gateway_mac: "02:00:00:00:00:01".into(),
+                ssid: None,
+            }),
         ] {
-            let req = Request::new(cmd);
-            assert_eq!(decode::<Request>(line(&req).as_bytes()).unwrap(), req);
+            let json = line(&Request::new(cmd));
+            assert_eq!(line(&decode::<Request>(json.as_bytes()).unwrap()), json);
         }
-
         let done = Response::ok(Reply::Done);
         assert_eq!(line(&done), r#"{"v":1,"result":{"ok":{"type":"done"}}}"#);
         let status = r#"{"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"error","reason":"no handshake","profile":null,"public_key":null,"last_handshake_secs":180,"rx_bytes":1,"tx_bytes":2,"home_network":false,"kill_switch":true}}}}}"#;
@@ -411,6 +413,9 @@ mod tests {
         let err = Response::error(ErrorCode::NoProfile, "set up a profile first");
         let err_json = r#"{"v":1,"result":{"error":{"code":"no_profile","message":"set up a profile first"}}}"#;
         assert_eq!(line(&err), err_json);
+        let newer = decode::<Response>(err_json.replace("no_profile", "new_code").as_bytes());
+        let unknown = Response::error(ErrorCode::Unknown, "set up a profile first");
+        assert_eq!(newer.unwrap(), unknown);
     }
 
     #[test]
@@ -425,7 +430,7 @@ mod tests {
             "not json",
         ] {
             let e = decode::<Request>(bad.as_bytes()).unwrap_err();
-            assert!(matches!(e, Error::Json { .. }), "{bad}: {e:?}");
+            assert!(matches!(e, Error::Json(_)), "{bad}: {e:?}");
             assert_eq!(code(&e), ErrorCode::BadRequest);
         }
         // The version is checked first, so a newer client with a new command learns the real reason.
@@ -444,6 +449,7 @@ mod tests {
         // A secret typed into the wrong field is not echoed back in the error.
         let wrong = br#"{"v":1,"cmd":{"type":"set_profile","args":{"endpoint":"e","server_public_key":"k","addresses":[],"dns":[],"mtu":"hunter2","persistent_keepalive":null}}}"#;
         let e = decode::<Request>(wrong).unwrap_err();
+        assert_eq!(e.to_string(), "invalid message: Data error at 1:121");
         assert!(!format!("{e} {e:?}").contains("hunter2"));
         assert!(!line(&e.to_response()).contains("hunter2"));
     }
@@ -454,22 +460,17 @@ mod tests {
         assert_eq!(read_message(&mut input).unwrap().unwrap(), b"{\"a\":1}");
         assert_eq!(read_message(&mut input).unwrap().unwrap(), b"{\"b\":2}");
         assert!(read_message(&mut input).unwrap().is_none());
-
         let read = |bytes: &[u8]| read_message(&mut &bytes[..]);
         let mut exact = vec![b' '; MAX_MESSAGE_SIZE - 1];
         exact.push(b'\n');
         assert_eq!(read(&exact).unwrap().unwrap().len(), MAX_MESSAGE_SIZE - 1);
         assert!(matches!(read(&exact[..9]), Err(Error::Truncated)));
-        assert!(matches!(
-            read(&[b' '; MAX_MESSAGE_SIZE + 1]),
-            Err(Error::TooLarge)
-        ));
-
+        let over = [b' '; MAX_MESSAGE_SIZE + 1];
+        assert!(matches!(read(&over), Err(Error::TooLarge)));
         let big = "x".repeat(MAX_MESSAGE_SIZE);
-        assert!(matches!(
-            write_message(&mut Vec::new(), &big),
-            Err(Error::TooLarge)
-        ));
+        let e = write_message(&mut Vec::new(), &big).unwrap_err();
+        // An oversized reply is the daemon's failure, not a bad request.
+        assert_eq!(code(&e), ErrorCode::Internal);
     }
 
     #[test]
