@@ -119,6 +119,11 @@ impl PrivateKey {
         self.0.to_base64()
     }
 
+    /// The raw bytes, for the WireGuard netlink request only.
+    pub(crate) fn expose(&self) -> &[u8; KEY_LEN] {
+        &self.0 .0
+    }
+
     pub fn public_key(&self) -> PublicKey {
         // Known limit: `x25519()` takes the scalar by value, and the clamped copy inside curve25519-dalek has no
         // zeroize-on-drop even with its `zeroize` feature on. This local copy is wiped; those stack copies are not.
@@ -136,6 +141,11 @@ impl PresharedKey {
 
     pub fn from_base64(text: &str) -> Result<Self, KeyError> {
         decode(text).map(PresharedKey)
+    }
+
+    /// The raw bytes, for the WireGuard netlink request only.
+    pub(crate) fn expose(&self) -> &[u8; KEY_LEN] {
+        &self.0 .0
     }
 
     pub fn to_base64(&self) -> Zeroizing<String> {

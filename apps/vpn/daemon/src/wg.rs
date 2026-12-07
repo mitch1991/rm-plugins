@@ -1,9 +1,11 @@
-//! The WireGuard interface (DESIGN §3): `wg0`, its addresses and its MTU through rtnetlink. No `wg` or `wg-quick`
-//! binary is used.
+//! The WireGuard interface (DESIGN §3): `wg0`, its addresses and its MTU through rtnetlink, keys and the peer
+//! through the WireGuard generic netlink family. No `wg` or `wg-quick` binary is used.
 
 use std::ffi::CStr;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::keys::{PresharedKey, PrivateKey, PublicKey, KEY_LEN};
 use crate::netlink::{attrs, malformed, Message, NetlinkError, Socket};
 use crate::profile::{Cidr, MTU_RANGE};
 
@@ -17,9 +19,63 @@ const IFLA_INFO_KIND: u16 = 1;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const KIND: &[u8] = b"wireguard";
+// Generic netlink controller, <linux/genetlink.h>.
+const GENL_ID_CTRL: u16 = 0x10;
+const CTRL_CMD_GETFAMILY: u8 = 3;
+const CTRL_ATTR_FAMILY_ID: u16 = 1;
+const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+// <linux/wireguard.h>.
+const WG_CMD_GET_DEVICE: u8 = 0;
+const WG_CMD_SET_DEVICE: u8 = 1;
+const WG_GENL_VERSION: u8 = 1;
+const WGDEVICE_A_IFNAME: u16 = 2;
+const WGDEVICE_A_PRIVATE_KEY: u16 = 3;
+const WGDEVICE_A_FLAGS: u16 = 5;
+const WGDEVICE_A_PEERS: u16 = 8;
+const WGDEVICE_F_REPLACE_PEERS: u32 = 1;
+const WGPEER_A_PUBLIC_KEY: u16 = 1;
+const WGPEER_A_PRESHARED_KEY: u16 = 2;
+const WGPEER_A_FLAGS: u16 = 3;
+const WGPEER_A_ENDPOINT: u16 = 4;
+const WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL: u16 = 5;
+const WGPEER_A_LAST_HANDSHAKE_TIME: u16 = 6;
+const WGPEER_A_RX_BYTES: u16 = 7;
+const WGPEER_A_TX_BYTES: u16 = 8;
+const WGPEER_A_ALLOWEDIPS: u16 = 9;
+const WGPEER_F_REPLACE_ALLOWEDIPS: u32 = 2;
+const WGALLOWEDIP_A_FAMILY: u16 = 1;
+const WGALLOWEDIP_A_IPADDR: u16 = 2;
+const WGALLOWEDIP_A_CIDR_MASK: u16 = 3;
 
 pub struct WireGuard {
     route: Socket,
+    genl: Socket,
+    /// The `wireguard` generic netlink family id, assigned by the kernel when the module loads.
+    family: u16,
+}
+
+/// The server, with the endpoint already resolved through the uplink (DESIGN §8).
+pub struct Peer<'a> {
+    pub public_key: &'a PublicKey,
+    pub preshared_key: Option<&'a PresharedKey>,
+    pub endpoint: SocketAddr,
+    pub persistent_keepalive: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerStats {
+    /// Wall-clock time of the last handshake; `None` before the first one.
+    pub last_handshake: Option<SystemTime>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+impl PeerStats {
+    /// Zero if the clock went backwards since the handshake.
+    pub fn handshake_age(&self, now: SystemTime) -> Option<Duration> {
+        self.last_handshake
+            .map(|t| now.duration_since(t).unwrap_or_default())
+    }
 }
 
 /// What the kernel reports for `wg0`.
@@ -37,6 +93,27 @@ fn ifinfomsg(index: u32, flags: u32, change: u32) -> [u8; 16] {
     h[8..12].copy_from_slice(&flags.to_ne_bytes());
     h[12..16].copy_from_slice(&change.to_ne_bytes());
     h
+}
+
+/// `struct sockaddr_in` or `sockaddr_in6`, the endpoint layout WireGuard expects.
+fn sockaddr(addr: SocketAddr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28);
+    match addr {
+        SocketAddr::V4(a) => {
+            out.extend_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+            out.extend_from_slice(&a.port().to_be_bytes());
+            out.extend_from_slice(&a.ip().octets());
+            out.extend_from_slice(&[0; 8]);
+        }
+        SocketAddr::V6(a) => {
+            out.extend_from_slice(&(libc::AF_INET6 as u16).to_ne_bytes());
+            out.extend_from_slice(&a.port().to_be_bytes());
+            out.extend_from_slice(&a.flowinfo().to_be_bytes());
+            out.extend_from_slice(&a.ip().octets());
+            out.extend_from_slice(&a.scope_id().to_ne_bytes());
+        }
+    }
+    out
 }
 
 fn parse_link(op: &'static str, reply: &[u8]) -> Result<Link, NetlinkError> {
@@ -66,9 +143,32 @@ fn parse_link(op: &'static str, reply: &[u8]) -> Result<Link, NetlinkError> {
 }
 
 impl WireGuard {
+    /// Opens both sockets and looks up the `wireguard` family, which exists once the module is loaded (T9). Without
+    /// the module this fails with `ENOENT`.
     pub fn open() -> Result<WireGuard, NetlinkError> {
+        const OP: &str = "get wireguard family";
         let route = Socket::open(libc::NETLINK_ROUTE)?;
-        Ok(WireGuard { route })
+        let mut genl = Socket::open(libc::NETLINK_GENERIC)?;
+        let mut msg = Message::new(GENL_ID_CTRL, 0, &[CTRL_CMD_GETFAMILY, 1, 0, 0]);
+        msg.attr(CTRL_ATTR_FAMILY_NAME, b"wireguard\0");
+        let mut family = None;
+        for reply in genl.request(OP, &mut msg)? {
+            let body = reply
+                .get(4..)
+                .ok_or_else(|| malformed(OP, "short genetlink header"))?;
+            for (ty, v) in attrs(OP, body)? {
+                if ty == CTRL_ATTR_FAMILY_ID {
+                    let id = <[u8; 2]>::try_from(v).map_err(|_| malformed(OP, "bad family id"))?;
+                    family = Some(u16::from_ne_bytes(id));
+                }
+            }
+        }
+        let family = family.ok_or_else(|| malformed(OP, "no family id in the reply"))?;
+        Ok(WireGuard {
+            route,
+            genl,
+            family,
+        })
     }
 
     /// `wg0` as the kernel sees it, or `None` if it does not exist.
@@ -160,6 +260,119 @@ impl WireGuard {
         let mut msg = Message::new(libc::RTM_NEWLINK, 0, &ifinfomsg(index, up, up));
         self.route.request("set wg0 up", &mut msg).map(drop)
     }
+
+    /// Sets the private key and replaces all peers with `peer`, which routes everything (full tunnel). Without a
+    /// keepalive the interval is set to 0, so a value left from an earlier profile does not stay.
+    pub fn configure(&mut self, key: &PrivateKey, peer: &Peer) -> Result<(), NetlinkError> {
+        let header = [WG_CMD_SET_DEVICE, WG_GENL_VERSION, 0, 0];
+        let mut msg = Message::new(self.family, 0, &header);
+        msg.attr(WGDEVICE_A_IFNAME, IFNAME.to_bytes_with_nul())
+            .attr(WGDEVICE_A_PRIVATE_KEY, key.expose())
+            .attr(WGDEVICE_A_FLAGS, &WGDEVICE_F_REPLACE_PEERS.to_ne_bytes());
+        msg.begin(WGDEVICE_A_PEERS).begin(0);
+        msg.attr(WGPEER_A_PUBLIC_KEY, peer.public_key.as_bytes())
+            .attr(WGPEER_A_FLAGS, &WGPEER_F_REPLACE_ALLOWEDIPS.to_ne_bytes())
+            .attr(WGPEER_A_ENDPOINT, &sockaddr(peer.endpoint));
+        let keepalive = peer.persistent_keepalive.unwrap_or(0);
+        msg.attr(
+            WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+            &keepalive.to_ne_bytes(),
+        );
+        if let Some(psk) = peer.preshared_key {
+            msg.attr(WGPEER_A_PRESHARED_KEY, psk.expose());
+        }
+        msg.begin(WGPEER_A_ALLOWEDIPS);
+        let any: [(libc::c_int, &[u8]); 2] = [(libc::AF_INET, &[0; 4]), (libc::AF_INET6, &[0; 16])];
+        for (i, (family, ip)) in any.into_iter().enumerate() {
+            msg.begin(i as u16)
+                .attr(WGALLOWEDIP_A_FAMILY, &(family as u16).to_ne_bytes())
+                .attr(WGALLOWEDIP_A_IPADDR, ip)
+                .attr(WGALLOWEDIP_A_CIDR_MASK, &[0])
+                .end();
+        }
+        msg.end().end().end();
+        self.genl.request("configure wg0", &mut msg).map(drop)
+    }
+
+    /// Handshake time and traffic of the peer; `None` if no peer is configured.
+    pub fn stats(&mut self) -> Result<Option<PeerStats>, NetlinkError> {
+        // The kernel serves WG_CMD_GET_DEVICE only as a dump.
+        let header = [WG_CMD_GET_DEVICE, WG_GENL_VERSION, 0, 0];
+        let mut msg = Message::new(self.family, libc::NLM_F_DUMP as u16, &header);
+        msg.attr(WGDEVICE_A_IFNAME, IFNAME.to_bytes_with_nul());
+        let replies = self.genl.request("read wg0", &mut msg)?;
+        parse_stats(replies.iter().map(|r| &r[..]))
+    }
+}
+
+/// Reads the peer from a `WG_CMD_GET_DEVICE` dump. A peer with many allowed IPs can be continued in a later
+/// message under the same public key; only its first entry carries the counters.
+fn parse_stats<'a>(
+    replies: impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<PeerStats>, NetlinkError> {
+    const OP: &str = "read wg0";
+    let mut found: Option<([u8; KEY_LEN], PeerStats)> = None;
+    for reply in replies {
+        let body = reply
+            .get(4..)
+            .ok_or_else(|| malformed(OP, "short genetlink header"))?;
+        for (_, peers) in attrs(OP, body)?
+            .into_iter()
+            .filter(|(ty, _)| *ty == WGDEVICE_A_PEERS)
+        {
+            for (_, peer) in attrs(OP, peers)? {
+                let mut key = None;
+                let mut stats = PeerStats {
+                    last_handshake: None,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                };
+                for (ty, v) in attrs(OP, peer)? {
+                    let bad = || malformed(OP, "peer attribute has the wrong size");
+                    let u64_at = |at: usize| {
+                        v.get(at..at + 8)
+                            .map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
+                            .ok_or_else(bad)
+                    };
+                    match ty {
+                        WGPEER_A_PUBLIC_KEY => {
+                            key = Some(<[u8; KEY_LEN]>::try_from(v).map_err(|_| bad())?)
+                        }
+                        WGPEER_A_RX_BYTES => stats.rx_bytes = u64_at(0)?,
+                        WGPEER_A_TX_BYTES => stats.tx_bytes = u64_at(0)?,
+                        WGPEER_A_LAST_HANDSHAKE_TIME => {
+                            // struct __kernel_timespec: 64-bit seconds and nanoseconds; all zero before a handshake.
+                            let (secs, nanos) = (u64_at(0)?, u64_at(8)?);
+                            let nanos = u32::try_from(nanos)
+                                .ok()
+                                .filter(|n| *n < 1_000_000_000)
+                                .ok_or_else(|| {
+                                    malformed(OP, "handshake nanoseconds out of range")
+                                })?;
+                            if secs != 0 || nanos != 0 {
+                                let at = UNIX_EPOCH.checked_add(Duration::new(secs, nanos));
+                                let far = || malformed(OP, "handshake time out of range");
+                                stats.last_handshake = Some(at.ok_or_else(far)?);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let key = key.ok_or_else(|| malformed(OP, "peer without a public key"))?;
+                match &found {
+                    None => found = Some((key, stats)),
+                    Some((first, _)) if *first == key => {}
+                    Some(_) => {
+                        return Err(NetlinkError::Unexpected {
+                            op: OP,
+                            reason: "more than one peer on wg0",
+                        })
+                    }
+                }
+            }
+        }
+    }
+    Ok(found.map(|(_, stats)| stats))
 }
 
 #[cfg(test)]
@@ -190,12 +403,102 @@ mod tests {
         ));
     }
 
+    fn peer_attrs(msg: &mut Message, key: u8, handshake: (u64, u64), rx: u64) {
+        msg.begin(0).attr(WGPEER_A_PUBLIC_KEY, &[key; 32]);
+        let mut ts = handshake.0.to_ne_bytes().to_vec();
+        ts.extend_from_slice(&handshake.1.to_ne_bytes());
+        msg.attr(WGPEER_A_LAST_HANDSHAKE_TIME, &ts)
+            .attr(WGPEER_A_RX_BYTES, &rx.to_ne_bytes())
+            .attr(WGPEER_A_TX_BYTES, &7u64.to_ne_bytes())
+            .end();
+    }
+
+    /// A dump reply as the kernel sends it, without the `nlmsghdr`.
+    fn device(peers: &[(u8, (u64, u64), u64)]) -> Vec<u8> {
+        let mut msg = Message::new(0, 0, &[WG_CMD_GET_DEVICE, WG_GENL_VERSION, 0, 0]);
+        msg.attr(WGDEVICE_A_IFNAME, b"wg0\0")
+            .begin(WGDEVICE_A_PEERS);
+        for &(key, hs, rx) in peers {
+            peer_attrs(&mut msg, key, hs, rx);
+        }
+        msg.end().finish(1)[16..].to_vec()
+    }
+
+    fn parse(replies: &[Vec<u8>]) -> Result<Option<PeerStats>, NetlinkError> {
+        parse_stats(replies.iter().map(|r| &r[..]))
+    }
+
+    #[test]
+    fn stats_read_handshake_and_counters() {
+        let stats = parse(&[device(&[(1, (1_700_000_000, 5), 1234)])])
+            .unwrap()
+            .unwrap();
+        assert_eq!((stats.rx_bytes, stats.tx_bytes), (1234, 7));
+        let at = UNIX_EPOCH + Duration::new(1_700_000_000, 5);
+        assert_eq!(stats.last_handshake, Some(at));
+        let age = |now| stats.handshake_age(now);
+        assert_eq!(
+            age(at + Duration::from_secs(30)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(age(at - Duration::from_secs(1)), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn stats_without_handshake_or_peer() {
+        let stats = parse(&[device(&[(1, (0, 0), 0)])]).unwrap().unwrap();
+        assert_eq!(stats.last_handshake, None);
+        assert_eq!(stats.handshake_age(SystemTime::now()), None);
+        assert_eq!(parse(&[device(&[])]).unwrap(), None);
+        assert_eq!(parse(&[]).unwrap(), None);
+    }
+
+    #[test]
+    fn stats_merge_a_continued_peer_and_reject_a_second_one() {
+        let continued = [device(&[(1, (0, 0), 10)]), device(&[(1, (0, 0), 0)])];
+        assert_eq!(parse(&continued).unwrap().unwrap().rx_bytes, 10);
+        let two = device(&[(1, (0, 0), 0), (2, (0, 0), 0)]);
+        assert!(matches!(
+            parse(&[two]),
+            Err(NetlinkError::Unexpected { .. })
+        ));
+        let split = [device(&[(1, (0, 0), 0)]), device(&[(2, (0, 0), 0)])];
+        assert!(matches!(
+            parse(&split),
+            Err(NetlinkError::Unexpected { .. })
+        ));
+    }
+
+    #[test]
+    fn stats_reject_malformed_peers() {
+        let bad = |r| matches!(parse(&[r]), Err(NetlinkError::Malformed { .. }));
+        assert!(bad(device(&[(1, (1, 1_000_000_000), 0)])));
+        assert!(bad(device(&[(1, (u64::MAX, 0), 0)])));
+        assert!(bad(vec![0, 1]));
+        let mut msg = Message::new(0, 0, &[0; 4]);
+        msg.begin(WGDEVICE_A_PEERS).begin(0);
+        msg.attr(WGPEER_A_RX_BYTES, &[0; 4]).end().end();
+        assert!(bad(msg.finish(1)[16..].to_vec()));
+    }
+
+    #[test]
+    fn endpoint_sockaddr_layout() {
+        let v4 = sockaddr("192.0.2.1:51820".parse().unwrap());
+        assert_eq!(v4.len(), 16);
+        assert_eq!(&v4[..2], &(libc::AF_INET as u16).to_ne_bytes());
+        assert_eq!(&v4[2..8], &[0xca, 0x6c, 192, 0, 2, 1]);
+        let v6 = sockaddr("[2001:db8::1]:443".parse().unwrap());
+        assert_eq!(v6.len(), 28);
+        assert_eq!(&v6[..2], &(libc::AF_INET6 as u16).to_ne_bytes());
+        assert_eq!((&v6[2..4], v6[8], v6[23]), (&[1u8, 0xbb][..], 0x20, 1));
+    }
+
     /// Printed when the network namespace test cannot run, so a skip is visible in the output.
     fn skip(reason: &str) {
         eprintln!("SKIPPED wireguard netlink test: {reason}");
     }
 
-    /// Creates a real `wg0`, checks its MTU, adds addresses and brings it up. Runs only where it cannot touch the
+    /// Creates a real `wg0`, checks its MTU, adds addresses, brings it up and configures a peer. Runs only where it cannot touch the
     /// host's network: inside a fresh user + network namespace (`unshare -rn`), or in a throwaway container that
     /// sets `RM_VPN_NETNS_TEST`. CI sets it to `require`, so a missing module fails there instead of skipping.
     #[test]
@@ -231,23 +534,23 @@ mod tests {
             );
             return;
         }
-        let mut wg = WireGuard::open().unwrap();
+        let mut wg = match WireGuard::open() {
+            Ok(wg) => wg,
+            // No `wireguard` generic netlink family: the module is not loaded.
+            Err(NetlinkError::Io { source, .. })
+                if source.raw_os_error() == Some(libc::ENOENT) && mode != "require" =>
+            {
+                return skip("wireguard module not loaded");
+            }
+            Err(e) => panic!("{e}"),
+        };
         // Never delete an existing wg0: one here means this is not an isolated namespace.
         assert_eq!(
             wg.link().unwrap(),
             None,
             "wg0 already exists; not running in an isolated netns?"
         );
-        let link = match wg.create(1380) {
-            Ok(link) => link,
-            // "Unknown device type": the wireguard module is not loaded.
-            Err(NetlinkError::Io { source, .. })
-                if source.raw_os_error() == Some(libc::EOPNOTSUPP) && mode != "require" =>
-            {
-                return skip("wireguard module not loaded");
-            }
-            Err(e) => panic!("{e}"),
-        };
+        let link = wg.create(1380).unwrap();
         assert_eq!((link.mtu, link.wireguard), (1380, true));
         assert!(
             matches!(wg.create(1380), Err(NetlinkError::Io { source, .. }) if source.raw_os_error() == Some(libc::EEXIST)),
@@ -258,6 +561,30 @@ mod tests {
             wg.add_address(link.index, Cidr { addr, prefix }).unwrap();
         }
         wg.set_up(link.index).unwrap();
+        assert_eq!(wg.stats().unwrap(), None, "no peer before configure");
+        let (server, psk) = (
+            PrivateKey::generate().unwrap(),
+            PresharedKey::generate().unwrap(),
+        );
+        let server = server.public_key();
+        let mut peer = Peer {
+            public_key: &server,
+            preshared_key: Some(&psk),
+            endpoint: "192.0.2.1:51820".parse().unwrap(),
+            persistent_keepalive: Some(25),
+        };
+        let key = PrivateKey::generate().unwrap();
+        wg.configure(&key, &peer).unwrap();
+        let stats = wg.stats().unwrap().expect("peer configured");
+        assert_eq!((stats.last_handshake, stats.rx_bytes), (None, 0));
+        // A second profile replaces the peer instead of adding one; `stats` rejects two peers.
+        let other = PrivateKey::generate().unwrap().public_key();
+        peer.public_key = &other;
+        peer.preshared_key = None;
+        peer.endpoint = "[2001:db8::1]:443".parse().unwrap();
+        peer.persistent_keepalive = None;
+        wg.configure(&key, &peer).unwrap();
+        assert!(wg.stats().unwrap().is_some());
         assert!(wg.delete().unwrap());
         assert_eq!(wg.link().unwrap(), None);
         // Another tool's `wg0` of a different kind is never deleted.
