@@ -29,6 +29,12 @@ impl Default for Resolved {
 }
 
 impl Resolved {
+    /// A client for the bus at `socket`; tests point it at a path with no bus, so any contact fails.
+    #[cfg(test)]
+    pub(crate) fn at(socket: PathBuf) -> Self {
+        Resolved { socket, bus: None }
+    }
+
     fn call(
         &mut self,
         member: &str,
@@ -44,6 +50,8 @@ impl Resolved {
             path: "/org/freedesktop/resolve1",
             interface: "org.freedesktop.resolve1.Manager",
             member,
+            // Only `RevertLink` can run without resolved, and then there is nothing to revert: don't start it.
+            no_auto_start: member == "RevertLink",
         };
         let result = bus.call(&call, signature, body).map(drop);
         // After an I/O error or a garbled message the stream position is unknown: start over next time.
@@ -55,22 +63,22 @@ impl Resolved {
 
     /// Sends all lookups on the system to `servers` through the link `ifindex`.
     pub fn set_link(&mut self, ifindex: u32, servers: &[IpAddr]) -> Result<(), DbusError> {
-        let ifindex = link(ifindex)?;
-        // `~.` and the default route on a link without servers would break every lookup.
-        if servers.is_empty() {
-            return Err(DbusError::InvalidArgument("no DNS servers"));
-        }
+        let ifindex = check(ifindex, servers).map_err(DbusError::InvalidArgument)?;
         self.call("SetLinkDNS", "ia(iay)", |w| {
             w.i32(ifindex);
             w.array(8, |w| {
                 for server in servers {
-                    let (family, octets) = match server {
-                        IpAddr::V4(a) => (libc::AF_INET, a.octets().to_vec()),
-                        IpAddr::V6(a) => (libc::AF_INET6, a.octets().to_vec()),
-                    };
                     w.align(8);
-                    w.i32(family);
-                    w.bytes(&octets);
+                    match server {
+                        IpAddr::V4(a) => {
+                            w.i32(libc::AF_INET);
+                            w.bytes(&a.octets());
+                        }
+                        IpAddr::V6(a) => {
+                            w.i32(libc::AF_INET6);
+                            w.bytes(&a.octets());
+                        }
+                    }
                 }
             })
         })?;
@@ -91,7 +99,7 @@ impl Resolved {
 
     /// Drops everything set on the link. See [`NOTHING_TO_REVERT`] for the errors that count as done.
     pub fn revert(&mut self, ifindex: u32) -> Result<(), DbusError> {
-        let ifindex = link(ifindex)?;
+        let ifindex = link(ifindex).map_err(DbusError::InvalidArgument)?;
         match self.call("RevertLink", "i", |w| w.i32(ifindex)) {
             Err(DbusError::Remote { name, .. }) if NOTHING_TO_REVERT.contains(&name.as_str()) => {
                 Ok(())
@@ -101,12 +109,22 @@ impl Resolved {
     }
 }
 
+/// The arguments of [`Resolved::set_link`], checked before anything is sent (or journaled) and returned as the
+/// D-Bus index. The error names the bad argument.
+pub(crate) fn check(ifindex: u32, servers: &[IpAddr]) -> Result<i32, &'static str> {
+    // `~.` and the default route on a link without servers would break every lookup.
+    if servers.is_empty() {
+        return Err("no DNS servers");
+    }
+    link(ifindex)
+}
+
 /// D-Bus takes the index as `int32`; the kernel's are positive `int`s, so 0 or a larger one is a bug, not a link.
-fn link(ifindex: u32) -> Result<i32, DbusError> {
+fn link(ifindex: u32) -> Result<i32, &'static str> {
     i32::try_from(ifindex)
         .ok()
         .filter(|&i| i > 0)
-        .ok_or(DbusError::InvalidArgument("interface index"))
+        .ok_or("interface index")
 }
 
 #[cfg(test)]

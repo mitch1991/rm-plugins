@@ -46,6 +46,8 @@ pub enum Error {
     Journal(journal::Error),
     Netlink(NetlinkError),
     Dbus(DbusError),
+    /// A caller passed something that cannot be applied (it names what); nothing was journaled.
+    InvalidArgument(&'static str),
     /// `wg0` exists and was not created by the daemon; it is left alone and nothing was recorded for it.
     LinkExists,
     /// These changes (newest first, never empty) could not be undone. The journal is kept, so a later teardown
@@ -114,6 +116,7 @@ impl fmt::Display for Error {
             Error::Journal(e) => write!(f, "{e}"),
             Error::Netlink(e) => write!(f, "{e}"),
             Error::Dbus(e) => write!(f, "{e}"),
+            Error::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
             Error::LinkExists => write!(f, "wg0 already exists and was not created by the VPN"),
             Error::Undo(failed) => {
                 write!(f, "teardown: {} change(s) not undone", failed.len())?;
@@ -131,7 +134,7 @@ impl std::error::Error for Error {
             Error::Journal(e) => Some(e),
             Error::Netlink(e) => Some(e),
             Error::Dbus(e) => Some(e),
-            Error::LinkExists => None,
+            Error::InvalidArgument(_) | Error::LinkExists => None,
             Error::Undo(failed) => failed.first().map(|(_, e)| e as _),
         }
     }
@@ -211,10 +214,8 @@ pub fn set_dns(
     ifindex: u32,
     servers: &[IpAddr],
 ) -> Result<(), Error> {
-    // Checked before journaling too, so a call that cannot apply leaves no entry.
-    if servers.is_empty() {
-        return Err(DbusError::InvalidArgument("no DNS servers").into());
-    }
+    // Checked before journaling, so a call that cannot apply leaves no entry.
+    crate::dns::check(ifindex, servers).map_err(Error::InvalidArgument)?;
     journal.record(&Change::Dns { ifindex })?;
     Ok(resolved.set_link(ifindex, servers)?)
 }
@@ -222,7 +223,7 @@ pub fn set_dns(
 /// Undoes every journaled change, newest first. It keeps going after a failure, so as much as possible is
 /// restored, and clears the journal only when everything was undone.
 pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error> {
-    let mut failed = Vec::new();
+    let mut failed: Vec<(Change, UndoError)> = Vec::new();
     let mut void_link = false;
     for change in journal.read_for_undo::<Change>()? {
         let skip = match change {
@@ -237,8 +238,14 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
         if skip {
             continue;
         }
-        if let Err(e) = undo.undo(&change) {
-            failed.push((change, e));
+        match undo.undo(&change) {
+            // Deleting `wg0` drops resolved's settings for it, so a DNS revert that failed before (no bus, a
+            // timeout) is done now and must not keep the journal and block the next connect.
+            Ok(()) if change == Change::Link => {
+                failed.retain(|(c, _)| !matches!(c, Change::Dns { .. }))
+            }
+            Ok(()) => {}
+            Err(e) => failed.push((change, e)),
         }
     }
     match failed.is_empty() {
@@ -319,6 +326,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_dns_revert_is_done_once_wg0_is_deleted() {
+        let tmp = TempDir::new("teardown-dns");
+        let mut journal = Journal::open(&tmp.0.join("journal")).unwrap();
+        // A call that cannot apply leaves no entry (and never reaches the bus, which does not exist here).
+        let mut resolved = Resolved::at(tmp.0.join("no-bus"));
+        let server = [IpAddr::from([10, 99, 0, 1])];
+        for (ifindex, servers) in [(9, &[][..]), (0, &server[..])] {
+            let err = set_dns(&mut journal, &mut resolved, ifindex, servers).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        }
+        assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
+
+        journal.record(&Change::Link).unwrap();
+        journal.record(&Change::Dns { ifindex: 9 }).unwrap();
+        let mut fake = Fake {
+            fail: vec![Change::Dns { ifindex: 9 }],
+            ..Fake::default()
+        };
+        teardown(&mut journal, &mut fake).unwrap();
+        assert_eq!(fake.undone, [Change::Link]);
+        assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_link_entry_voided_by_link_existed_is_not_undone() {
         let tmp = TempDir::new("teardown-void");
         let mut journal = Journal::open(&tmp.0.join("journal")).unwrap();
@@ -377,13 +408,13 @@ mod tests {
         let again = create_link(&mut journal, &mut wg, 1420);
         assert!(matches!(again, Err(Error::LinkExists)), "{again:?}");
         // As after a reboot: the index the DNS entry names now belongs to another link, which keeps its DNS. The
-        // bus is never contacted (there is none here, so contacting it would fail the teardown).
+        // bus is never contacted: it is a path with no bus, so contacting it would fail the teardown.
         journal.record(&Change::Dns { ifindex: up }).unwrap();
         assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 7);
 
         drop(journal);
         let mut journal = Journal::open(&path).unwrap();
-        let mut resolved = Resolved::default();
+        let mut resolved = Resolved::at(tmp.0.join("no-bus"));
         let mut system = System {
             wg: Some(&mut wg),
             routes: &mut routes,
