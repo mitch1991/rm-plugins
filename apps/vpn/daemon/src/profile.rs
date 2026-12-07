@@ -1,0 +1,342 @@
+//! The validated VPN profile (DESIGN §5.2, §6), built from what the user typed in Settings → VPN.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::RangeInclusive;
+
+use rm_common::ipc::{ProfileInput, ProfileSummary};
+
+use crate::keys::{PresharedKey, PublicKey};
+
+pub const DEFAULT_MTU: u16 = 1420;
+/// IPv6 needs at least 1280. Above 1420 a WireGuard packet no longer fits a 1500-byte Wi-Fi MTU.
+pub const MTU_RANGE: RangeInclusive<u16> = 1280..=1420;
+/// Bounds lists from a client, enough for one IPv4 and one IPv6 entry with room to spare.
+pub const MAX_ENTRIES: usize = 8;
+
+/// `Debug` is safe to log: the pre-shared key is a [`PresharedKey`], whose `Debug` is redacted.
+#[derive(Debug)]
+pub struct Profile {
+    pub endpoint: Endpoint,
+    pub server_public_key: PublicKey,
+    pub preshared_key: Option<PresharedKey>,
+    pub addresses: Vec<Cidr>,
+    pub dns: Vec<IpAddr>,
+    pub mtu: u16,
+    pub persistent_keepalive: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    Ip(IpAddr),
+    /// Resolved through the physical uplink before the tunnel comes up (DESIGN §8). Stored in lower case.
+    Name(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: Host,
+    pub port: u16,
+}
+
+/// A tunnel address with its prefix length. Host bits may be set (`10.0.0.2/24`), as in `.conf` files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+/// Names the field and the rule it broke. Never includes the value: it may be a key typed into the wrong field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileError {
+    pub field: &'static str,
+    pub reason: String,
+}
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.field, self.reason)
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.host {
+            Host::Ip(IpAddr::V6(ip)) => write!(f, "[{ip}]:{}", self.port),
+            Host::Ip(IpAddr::V4(ip)) => write!(f, "{ip}:{}", self.port),
+            Host::Name(name) => write!(f, "{name}:{}", self.port),
+        }
+    }
+}
+
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+fn invalid(field: &'static str, reason: impl Into<String>) -> ProfileError {
+    ProfileError {
+        field,
+        reason: reason.into(),
+    }
+}
+
+/// `u16`/`u8` parsing also takes a leading `+`; a profile field must be plain digits.
+fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let plain = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| text.parse().ok()).flatten()
+}
+
+/// RFC 1123 host name. An all-digit last label is refused so that a mistyped IPv4 address is not taken as a name.
+fn is_host_name(name: &str) -> bool {
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    let last_has_letter = name
+        .rsplit('.')
+        .next()
+        .is_some_and(|l| !l.bytes().all(|b| b.is_ascii_digit()));
+    name.len() <= 253 && name.split('.').all(label_ok) && last_has_letter
+}
+
+pub fn parse_endpoint(text: &str) -> Result<Endpoint, ProfileError> {
+    let field = "endpoint";
+    let text = text.trim();
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (ip, port) = rest
+            .split_once("]:")
+            .ok_or_else(|| invalid(field, "use [IPv6 address]:port"))?;
+        let ip: Ipv6Addr = ip
+            .parse()
+            .map_err(|_| invalid(field, "invalid IPv6 address"))?;
+        (Host::Ip(IpAddr::V6(ip)), port)
+    } else {
+        let (host, port) = text
+            .rsplit_once(':')
+            .ok_or_else(|| invalid(field, "use host:port, for example vpn.example.org:51820"))?;
+        if host.contains(':') {
+            return Err(invalid(
+                field,
+                "put an IPv6 address in brackets: [2001:db8::1]:51820",
+            ));
+        }
+        let host = match host.parse::<Ipv4Addr>() {
+            Ok(ip) => Host::Ip(IpAddr::V4(ip)),
+            Err(_) if is_host_name(host) => Host::Name(host.to_ascii_lowercase()),
+            Err(_) => return Err(invalid(field, "invalid host name or IPv4 address")),
+        };
+        (host, port)
+    };
+    let port = digits::<u16>(port)
+        .filter(|&p| p != 0)
+        .ok_or_else(|| invalid(field, "port must be 1-65535"))?;
+    Ok(Endpoint { host, port })
+}
+
+/// `addr/prefix`, or a bare address meaning a single host (`/32` or `/128`).
+pub fn parse_cidr(text: &str) -> Result<Cidr, ProfileError> {
+    let field = "addresses";
+    let text = text.trim();
+    let (addr, prefix) = match text.split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (text, None),
+    };
+    let addr: IpAddr = addr
+        .parse()
+        .map_err(|_| invalid(field, "invalid IP address"))?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        None => max,
+        Some(p) => digits::<u8>(p)
+            .filter(|&p| p <= max)
+            .ok_or_else(|| invalid(field, format!("prefix length must be 0-{max}")))?,
+    };
+    Ok(Cidr { addr, prefix })
+}
+
+fn list<T>(
+    field: &'static str,
+    items: &[String],
+    parse: impl Fn(&str) -> Result<T, ProfileError>,
+) -> Result<Vec<T>, ProfileError> {
+    if items.is_empty() {
+        return Err(invalid(field, "at least one entry is required"));
+    }
+    if items.len() > MAX_ENTRIES {
+        return Err(invalid(field, format!("at most {MAX_ENTRIES} entries")));
+    }
+    items.iter().map(|item| parse(item)).collect()
+}
+
+impl Profile {
+    pub fn from_input(input: &ProfileInput) -> Result<Profile, ProfileError> {
+        let key_error = |field| move |e| invalid(field, format!("{e}"));
+        let mtu = input.mtu.unwrap_or(DEFAULT_MTU);
+        if !MTU_RANGE.contains(&mtu) {
+            let (lo, hi) = (MTU_RANGE.start(), MTU_RANGE.end());
+            return Err(invalid("mtu", format!("must be {lo}-{hi}")));
+        }
+        Ok(Profile {
+            endpoint: parse_endpoint(&input.endpoint)?,
+            server_public_key: PublicKey::from_base64(&input.server_public_key)
+                .map_err(key_error("server_public_key"))?,
+            preshared_key: input
+                .preshared_key
+                .as_ref()
+                .map(|psk| PresharedKey::from_base64(psk.expose()))
+                .transpose()
+                .map_err(key_error("preshared_key"))?,
+            addresses: list("addresses", &input.addresses, parse_cidr)?,
+            // Required: DNS is routed into the tunnel with `~.` (DESIGN §8); without a server lookups would fail.
+            dns: list("dns", &input.dns, |s| {
+                s.trim()
+                    .parse()
+                    .map_err(|_| invalid("dns", "must be IP addresses"))
+            })?,
+            mtu,
+            // 0 means off, as in `wg` and `.conf` files.
+            persistent_keepalive: input.persistent_keepalive.filter(|&k| k != 0),
+        })
+    }
+
+    /// What the UI and CLI may see (DESIGN §6): the pre-shared key only as present or not.
+    pub fn summary(&self) -> ProfileSummary {
+        ProfileSummary {
+            endpoint: self.endpoint.to_string(),
+            server_public_key: self.server_public_key.to_base64(),
+            has_preshared_key: self.preshared_key.is_some(),
+            addresses: self.addresses.iter().map(Cidr::to_string).collect(),
+            dns: self.dns.iter().map(IpAddr::to_string).collect(),
+            mtu: self.mtu,
+            persistent_keepalive: self.persistent_keepalive,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::PrivateKey;
+    use rm_common::ipc::Secret;
+
+    fn input() -> ProfileInput {
+        ProfileInput {
+            endpoint: "VPN.Example.org:51820".into(),
+            server_public_key: PrivateKey::generate().unwrap().public_key().to_base64(),
+            preshared_key: Some(Secret::new(
+                PresharedKey::generate().unwrap().to_base64().to_string(),
+            )),
+            addresses: vec!["10.8.0.2/24".into(), "fd00:8::2".into()],
+            dns: vec!["10.8.0.1".into()],
+            mtu: None,
+            persistent_keepalive: Some(0),
+        }
+    }
+
+    #[test]
+    fn valid_input_and_summary() {
+        let profile = Profile::from_input(&input()).unwrap();
+        let summary = profile.summary();
+        assert_eq!(summary.endpoint, "vpn.example.org:51820");
+        assert!(summary.has_preshared_key);
+        assert_eq!(summary.addresses, ["10.8.0.2/24", "fd00:8::2/128"]);
+        assert_eq!(summary.dns, ["10.8.0.1"]);
+        assert_eq!(summary.mtu, DEFAULT_MTU);
+        assert_eq!(summary.persistent_keepalive, None);
+    }
+
+    #[test]
+    fn endpoints() {
+        let ok = [
+            ("203.0.113.5:51820", "203.0.113.5:51820"),
+            ("[2001:db8::1]:443", "[2001:db8::1]:443"),
+            ("host-1.example:1", "host-1.example:1"),
+        ];
+        for (text, want) in ok {
+            assert_eq!(parse_endpoint(text).unwrap().to_string(), want);
+        }
+        let bad = [
+            "",
+            "example.org",
+            "example.org:0",
+            "example.org:65536",
+            "example.org:+1",
+            "2001:db8::1:51820",
+            "[2001:db8::1]51820",
+            "[nope]:1",
+            "-bad.example:1",
+            "a..b:1",
+            "256.1.1.1:1",
+            "ex ample.org:1",
+        ];
+        for text in bad {
+            assert_eq!(
+                parse_endpoint(text).unwrap_err().field,
+                "endpoint",
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cidrs() {
+        assert_eq!(parse_cidr("10.0.0.2/0").unwrap().prefix, 0);
+        assert_eq!(parse_cidr("fd00::2/64").unwrap().prefix, 64);
+        for text in [
+            "10.0.0.2/33",
+            "fd00::2/129",
+            "10.0.0.2/",
+            "10.0.0.2/-1",
+            "10.0.0/24",
+            "x/8",
+        ] {
+            assert!(parse_cidr(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_each_invalid_field() {
+        type Mutate = fn(&mut ProfileInput);
+        let cases: [(&str, Mutate); 8] = [
+            ("server_public_key", |i| i.server_public_key.push('A')),
+            ("preshared_key", |i| {
+                i.preshared_key = Some(Secret::new("short=".into()))
+            }),
+            ("addresses", |i| i.addresses.clear()),
+            ("addresses", |i| {
+                i.addresses = vec!["10.0.0.1/8".into(); MAX_ENTRIES + 1]
+            }),
+            ("dns", |i| i.dns.clear()),
+            ("dns", |i| i.dns = vec!["dns.example".into()]),
+            ("mtu", |i| i.mtu = Some(1279)),
+            ("mtu", |i| i.mtu = Some(1421)),
+        ];
+        for (field, mutate) in cases {
+            let mut bad = input();
+            mutate(&mut bad);
+            assert_eq!(Profile::from_input(&bad).unwrap_err().field, field);
+        }
+    }
+
+    #[test]
+    fn secrets_stay_out_of_debug_and_errors() {
+        let mut typed = input();
+        let private = PrivateKey::generate().unwrap().to_base64();
+        let psk = typed.preshared_key.as_ref().unwrap().expose().to_string();
+        let profile = Profile::from_input(&typed).unwrap();
+        let shown = format!("{profile:?} {:?}", profile.summary());
+        assert!(!shown.contains(&psk[..20]), "{shown}");
+
+        // A private key pasted into the wrong field, with one character too many, must not be echoed.
+        typed.server_public_key = format!("{}A", private.as_str());
+        typed.endpoint = format!("{}:1", private.as_str());
+        let err = Profile::from_input(&typed).unwrap_err();
+        assert!(!format!("{err} {err:?}").contains(&private[..20]));
+    }
+}

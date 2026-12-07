@@ -1,3 +1,4 @@
 //! `rm-vpnd`, the VPN daemon (DESIGN §3). Library part, so the CLI and tests can use the same code.
 
 pub mod keys;
+pub mod profile;
