@@ -5,28 +5,42 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub enum Error {
-    Io(io::Error),
+    /// `op` names the step that failed, `path` the file it failed on.
+    Io {
+        op: &'static str,
+        path: PathBuf,
+        source: io::Error,
+    },
+    /// The unit was replaced, but syncing the directory failed, so it may not survive a power loss. Unlike `Io`,
+    /// the new unit is already in place.
+    NotDurable { path: PathBuf, source: io::Error },
     /// The daemon path is not absolute or has characters systemd would interpret (spaces, quotes, `%`, `$`, ...).
     BadExecPath,
 }
 
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Self {
-        Error::Io(e)
-    }
+fn io_err(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
+    let path = path.to_path_buf();
+    move |source| Error::Io { op, path, source }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io(e) => write!(f, "systemd unit: {e}"),
+            Error::Io { op, path, source } => {
+                write!(f, "systemd unit: {op} {}: {source}", path.display())
+            }
+            Error::NotDurable { path, source } => write!(
+                f,
+                "systemd unit: written, but syncing {} failed: {source}",
+                path.display()
+            ),
             Error::BadExecPath => write!(
                 f,
-                "systemd unit: daemon path must be absolute and contain only [A-Za-z0-9/._+-]"
+                "systemd unit: daemon path must be an absolute path to a file, containing only [A-Za-z0-9/._+-]"
             ),
         }
     }
@@ -35,14 +49,16 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(e) => Some(e),
+            Error::Io { source, .. } | Error::NotDurable { source, .. } => Some(source),
             Error::BadExecPath => None,
         }
     }
 }
 
-/// Unit text for the daemon at `exec`. The daemon starts at boot so the UI can reach its socket, but it never turns
-/// the VPN on by itself (DESIGN §7a). `Restart=on-failure` lets a restarted daemon undo a crashed one's journal;
+/// Unit text for the daemon at `exec`. The daemon starts at boot so the UI can reach its socket; systemd marks a
+/// `Type=simple` service started before the socket is bound, so clients must retry a refused connection. The daemon
+/// never turns the VPN on by itself (DESIGN §7a). `Restart=always` (still not after `systemctl stop`) lets a
+/// restarted daemon undo a crashed or killed one's journal, including after a clean exit;
 /// `StartLimitIntervalSec=0` keeps systemd from giving up after a few quick crashes, which would leave the
 /// journalled routes and DNS in place until reboot.
 pub fn render(exec: &str) -> Result<String, Error> {
@@ -50,7 +66,13 @@ pub fn render(exec: &str) -> Result<String, Error> {
         && exec
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._+-".contains(&b));
-    if !plain || exec.contains("/../") || exec.ends_with("/..") {
+    // Every component after the root must be a plain name: this rejects `/`, a trailing `/`, `//`, `.` and `..`.
+    // (Path::components would silently drop `.` and empty components, so split by hand.)
+    let file_path = exec
+        .split('/')
+        .skip(1)
+        .all(|c| !c.is_empty() && c != "." && c != "..");
+    if !plain || !file_path {
         return Err(Error::BadExecPath);
     }
     Ok(format!(
@@ -62,7 +84,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart={exec}
-Restart=on-failure
+Restart=always
 RestartSec=2
 
 [Install]
@@ -74,31 +96,57 @@ WantedBy=multi-user.target
 /// Writes `contents` to `path` (`0644`) atomically: a crash or full disk leaves the old unit or the new one, never
 /// half a file that systemd would reject at the next boot.
 pub fn write(path: &Path, contents: &str) -> Result<(), Error> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Error::Io {
+            op: "resolve",
+            path: path.to_path_buf(),
+            source: io::ErrorKind::InvalidInput.into(),
+        });
     };
+    // A bare file name has the empty path as parent, which cannot be opened.
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    // The pid keeps concurrent writers from unlinking each other's temp file.
     let mut tmp_name = name.to_owned();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = dir.join(tmp_name);
-    // A leftover .tmp may have another mode or be a symlink. Remove it, then create_new (O_EXCL, which never
-    // follows a symlink) and set the mode explicitly, because the umask reduces the creation mode.
+    // A leftover of an earlier process with this pid may have another mode or be a symlink. Remove it, then
+    // create_new (O_EXCL, which never follows a symlink) and set the mode explicitly, because the umask reduces
+    // the creation mode.
     match fs::remove_file(&tmp) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(io_err("remove stale", &tmp)(e));
+        }
         _ => {}
     }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io_err("create", &tmp))?;
+    // From here on the temp file is ours, so it is safe to remove on failure.
     let result = (|| {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.set_permissions(fs::Permissions::from_mode(0o644))?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        File::open(dir)?.sync_all()
+        f.set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(io_err("chmod", &tmp))?;
+        f.write_all(contents.as_bytes())
+            .map_err(io_err("write", &tmp))?;
+        f.sync_all().map_err(io_err("sync", &tmp))?;
+        fs::rename(&tmp, path).map_err(io_err("rename to", path))
     })();
-    if result.is_err() {
-        // Best effort: the original error is what the caller needs; a leftover .tmp is removed next time.
+    if let Err(e) = result {
+        // Best effort: the original error is what the caller needs.
         let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    Ok(result?)
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|source| Error::NotDurable {
+            path: dir.to_path_buf(),
+            source,
+        })
 }
 
 #[cfg(test)]
@@ -123,6 +171,11 @@ mod tests {
             "/a\"",
             "/x/../y",
             "/x/..",
+            "/",
+            "/home/root/",
+            "//",
+            "/a//b",
+            "/a/./b",
             "",
         ] {
             assert!(matches!(render(bad), Err(Error::BadExecPath)), "{bad:?}");
@@ -137,7 +190,12 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         // A stale temp file that is a symlink must be replaced, not followed.
         let target = tmp.0.join("target");
-        std::os::unix::fs::symlink(&target, tmp.0.join(format!("{UNIT_NAME}.tmp"))).unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            tmp.0
+                .join(format!("{UNIT_NAME}.{}.tmp", std::process::id())),
+        )
+        .unwrap();
         let unit = render(DAEMON_BIN).unwrap();
         write(&path, &unit).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), unit);
@@ -152,6 +210,6 @@ mod tests {
         assert_eq!(names, [UNIT_NAME]);
 
         let missing_dir = tmp.0.join("no/such/dir").join(UNIT_NAME);
-        assert!(matches!(write(&missing_dir, &unit), Err(Error::Io(_))));
+        assert!(matches!(write(&missing_dir, &unit), Err(Error::Io { .. })));
     }
 }
