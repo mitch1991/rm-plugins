@@ -12,4 +12,5 @@ pub mod store;
 pub mod teardown;
 #[cfg(test)]
 pub(crate) mod test_util;
+pub mod watch;
 pub mod wg;
