@@ -274,14 +274,23 @@ impl WireGuard {
     }
 
     /// Points the configured peer at a new endpoint address (a hostname endpoint that changed its IP), leaving the
-    /// keys and everything else as they are.
+    /// keys and everything else as they are. With `WGPEER_F_UPDATE_ONLY` the kernel skips a peer it does not have
+    /// and still reports success, so the peer is read back: a missing or different peer is an error.
     pub fn set_endpoint(
         &mut self,
         peer: &PublicKey,
         endpoint: SocketAddr,
     ) -> Result<(), NetlinkError> {
+        const OP: &str = "set wg0 endpoint";
         let mut msg = endpoint_message(self.family, peer, endpoint);
-        self.genl.request("set wg0 endpoint", &mut msg).map(drop)
+        self.genl.request(OP, &mut msg)?;
+        match self.stats()? {
+            Some(stats) if stats.public_key == *peer => Ok(()),
+            _ => Err(NetlinkError::Unexpected {
+                op: OP,
+                reason: "the peer is not configured on wg0",
+            }),
+        }
     }
 
     /// Handshake time and traffic of the peer; `None` if no peer is configured.

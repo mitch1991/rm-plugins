@@ -136,7 +136,7 @@ the stale-handshake error, plus the start-up rule that a crash restart keeps the
 **T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.
 The daemon's event loop calls `Watcher::set_tunnel` once `wg0` exists and runs `roam::on_network_change` on the
-watcher's own thread, because a hostname lookup can block for the 10 s D-Bus deadline; IPC stays responsive.
+watcher's own thread (a hostname lookup can block for the 10 s D-Bus deadline), retrying after a back-off on error.
 
 **T14 DEVICE: xovi and QML dump.** The maintainer installs xovi + qt-resource-rebuilder by following xovi's own
 instructions, and notes each step for the T20 guide. They then export xochitl's QML for the quick settings panel and the Settings page. This is required input

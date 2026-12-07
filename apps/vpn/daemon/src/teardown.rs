@@ -420,10 +420,12 @@ pub(crate) mod tests {
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
     }
 
-    /// A routing table: the uplink to answer, the routes in place, and route adds that fail with `EBUSY`.
+    /// A routing table: the uplink per family (`None`: no route, as `Routes::uplink` reports it), the routes in
+    /// place, and route adds that fail with `EBUSY`. Also used by the roaming tests.
     #[derive(Default)]
     pub(crate) struct Table {
         pub(crate) uplink: Option<Uplink>,
+        pub(crate) uplink6: Option<Uplink>,
         pub(crate) routes: Vec<Route>,
         pub(crate) refuse: Vec<Route>,
     }
@@ -434,8 +436,10 @@ pub(crate) mod tests {
     }
 
     impl EndpointRoutes for Table {
-        fn uplink(&mut self, _: IpAddr, _: u32) -> Result<Uplink, NetlinkError> {
-            self.uplink.ok_or(errno(libc::ENETUNREACH))
+        fn uplink(&mut self, dst: IpAddr, _: u32) -> Result<Uplink, NetlinkError> {
+            let uplink = [self.uplink, self.uplink6][usize::from(dst.is_ipv6())];
+            let (op, reason) = ("t", "no route");
+            uplink.ok_or(NetlinkError::Unexpected { op, reason })
         }
         fn add(&mut self, route: &Route) -> Result<(), NetlinkError> {
             match (self.refuse.contains(route), self.routes.contains(route)) {
