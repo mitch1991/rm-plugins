@@ -1,7 +1,7 @@
 //! `rm-vpn`, the command line client of `rm-vpnd`. Everything goes through the daemon's socket except `repair`
 //! and `uninstall`, which must work when the daemon is gone (a software update wipes its unit from `/etc`).
 
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::process::{Command as Process, ExitCode};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use rm_common::ipc::{
 };
 use rm_common::paths::{DAEMON_BIN, SOCKET_PATH, UNIT_NAME, UNIT_PATH};
 use rm_common::unit;
+use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: rm-vpn <command>
   keygen                       generate the device key pair (keeps an existing one)
@@ -38,11 +39,16 @@ const MAX_PSK_INPUT: u64 = 1024;
 #[derive(Debug)]
 enum Action {
     Ask(Command),
+    /// `Status`, but only the public key is printed.
+    PubKey,
     Repair,
     Uninstall,
 }
 
-fn parse(args: &[String], read_psk: impl FnOnce() -> io::Result<String>) -> Result<Action, String> {
+fn parse(
+    args: &[String],
+    read_psk: impl FnOnce() -> io::Result<Zeroizing<String>>,
+) -> Result<Action, String> {
     let (name, rest) = args.split_first().ok_or("missing command")?;
     let no_args = |action| match rest {
         [] => Ok(action),
@@ -50,7 +56,8 @@ fn parse(args: &[String], read_psk: impl FnOnce() -> io::Result<String>) -> Resu
     };
     match name.as_str() {
         "keygen" => no_args(Action::Ask(Command::GenerateKeys)),
-        "show-pubkey" | "status" => no_args(Action::Ask(Command::Status)),
+        "show-pubkey" => no_args(Action::PubKey),
+        "status" => no_args(Action::Ask(Command::Status)),
         "up" => no_args(Action::Ask(Command::Up)),
         "down" => no_args(Action::Ask(Command::Down)),
         "mark-home" => no_args(Action::Ask(Command::MarkHome)),
@@ -75,7 +82,7 @@ fn parse(args: &[String], read_psk: impl FnOnce() -> io::Result<String>) -> Resu
 
 fn parse_setup(
     args: &[String],
-    read_psk: impl FnOnce() -> io::Result<String>,
+    read_psk: impl FnOnce() -> io::Result<Zeroizing<String>>,
 ) -> Result<ProfileInput, String> {
     let mut endpoint = None;
     let mut server_public_key = None;
@@ -129,10 +136,12 @@ fn connect() -> io::Result<UnixStream> {
         match UnixStream::connect(SOCKET_PATH) {
             Err(e)
                 if attempt < CONNECT_ATTEMPTS
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
+                    && match e.kind() {
+                        io::ErrorKind::ConnectionRefused => true,
+                        // Without a unit there is nothing to wait for (for example after a software update).
+                        io::ErrorKind::NotFound => fs::metadata(UNIT_PATH).is_ok(),
+                        _ => false,
+                    } =>
             {
                 attempt += 1;
                 thread::sleep(CONNECT_PAUSE);
@@ -143,8 +152,11 @@ fn connect() -> io::Result<UnixStream> {
 }
 
 fn ask(cmd: Command) -> Result<Reply, String> {
-    let stream = connect().map_err(|e| {
-        format!("cannot reach the daemon at {SOCKET_PATH}: {e} (try `rm-vpn repair`)")
+    let stream = connect().map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => {
+            format!("{SOCKET_PATH}: {e} (rm-vpn must be run as root)")
+        }
+        _ => format!("cannot reach the daemon at {SOCKET_PATH}: {e} (try `rm-vpn repair`)"),
     })?;
     let timeouts = stream
         .set_read_timeout(Some(REPLY_TIMEOUT))
@@ -237,6 +249,7 @@ fn repair() -> Result<(), String> {
     let text = unit::render(DAEMON_BIN).map_err(|e| e.to_string())?;
     fs::metadata(DAEMON_BIN)
         .map_err(|e| format!("{DAEMON_BIN}: {e} (reinstall the plugin first)"))?;
+    let unchanged = fs::read_to_string(UNIT_PATH).is_ok_and(|old| old == text);
     // `NotDurable` means the unit is in place, so the next steps still apply and the warning is shown.
     match unit::write(UNIT_PATH.as_ref(), &text) {
         Ok(()) => {}
@@ -245,8 +258,9 @@ fn repair() -> Result<(), String> {
     }
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT_NAME])?;
-    // `restart`, so a daemon started from an older unit picks up the new one.
-    systemctl(&["restart", UNIT_NAME])
+    // An unchanged unit may belong to a running tunnel, and a restart would drop it: only start (a no-op when
+    // running). A changed unit needs the restart for the daemon to pick it up.
+    systemctl(&[if unchanged { "start" } else { "restart" }, UNIT_NAME])
 }
 
 fn uninstall() -> Result<(), String> {
@@ -266,14 +280,23 @@ fn uninstall() -> Result<(), String> {
     Ok(())
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    let action = parse(args, || {
-        let mut text = String::new();
-        io::stdin().take(MAX_PSK_INPUT).read_to_string(&mut text)?;
-        Ok(text)
-    })?;
+/// One line from stdin, wiped on drop. More than [`MAX_PSK_INPUT`] bytes is an error, not a truncated key.
+fn read_psk() -> io::Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
+    io::stdin()
+        .lock()
+        .take(MAX_PSK_INPUT + 1)
+        .read_line(&mut line)?;
+    if line.len() as u64 > MAX_PSK_INPUT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "input too long"));
+    }
+    Ok(line)
+}
+
+fn run(action: Action) -> Result<(), String> {
     match action {
-        Action::Ask(cmd) => show(&ask(cmd)?, args[0] == "show-pubkey"),
+        Action::Ask(cmd) => show(&ask(cmd)?, false),
+        Action::PubKey => show(&ask(Command::Status)?, true),
         Action::Repair => repair(),
         Action::Uninstall => uninstall(),
     }
@@ -285,13 +308,18 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match run(&args) {
+    // Every parse error is a usage error; everything after is a runtime error.
+    let action = match parse(&args, read_psk) {
+        Ok(action) => action,
+        Err(msg) => {
+            eprintln!("rm-vpn: {msg}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(action) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("rm-vpn: {msg}");
-            if args.is_empty() || msg.starts_with("unknown command") {
-                eprintln!("{USAGE}");
-            }
             ExitCode::FAILURE
         }
     }
@@ -305,7 +333,7 @@ mod tests {
         s.split_whitespace().map(str::to_owned).collect()
     }
 
-    fn no_stdin() -> io::Result<String> {
+    fn no_stdin() -> io::Result<Zeroizing<String>> {
         panic!("stdin must not be read")
     }
 
@@ -313,7 +341,7 @@ mod tests {
     fn simple_commands_map_to_ipc() {
         for (text, expect) in [
             ("keygen", "GenerateKeys"),
-            ("show-pubkey", "Status"),
+            ("show-pubkey", "PubKey"),
             ("status", "Status"),
             ("up", "Up"),
             ("down", "Down"),
@@ -350,7 +378,8 @@ mod tests {
     fn setup_collects_options_and_reads_the_psk_from_stdin() {
         let line = "setup --endpoint vpn.example:51820 --server-key K --address 10.0.0.2/32 \
                     --address fd00::2/128 --dns 10.0.0.1 --mtu 1380 --keepalive 25 --psk-stdin";
-        let Ok(Action::Ask(Command::SetProfile(p))) = parse(&args(line), || Ok("secret\n".into()))
+        let Ok(Action::Ask(Command::SetProfile(p))) =
+            parse(&args(line), || Ok(Zeroizing::new("secret\n".into())))
         else {
             panic!("not a profile");
         };

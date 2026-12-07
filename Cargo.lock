@@ -135,6 +135,7 @@ name = "rm-vpn"
 version = "0.1.0"
 dependencies = [
  "rm-common",
+ "zeroize",
 ]
 
 [[package]]

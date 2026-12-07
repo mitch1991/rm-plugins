@@ -128,7 +128,6 @@ jobs:
         run: |
           docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
             --user "$(id -u):$(id -g)" -e CARGO_HOME=/work/.cargo-home \
-            -e RUSTFLAGS="-C linker=rust-lld" \
             -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
               rustup target add aarch64-unknown-linux-musl &&
               cargo build --release --locked --target aarch64-unknown-linux-musl -p rm-vpn &&
