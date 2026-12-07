@@ -9,8 +9,9 @@ description = "Code shared by the rm-plugins daemons, CLIs and tools"
 [features]
 default = ["firmware"]
 # Host and CI tooling only. On-device binaries depend on rm-common with `default-features = false`.
-firmware = ["dep:serde", "dep:toml"]
+firmware = ["dep:toml"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = { version = "1", optional = true }

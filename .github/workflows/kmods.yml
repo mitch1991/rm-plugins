@@ -3,19 +3,20 @@ name: kmods
 # Builds the WireGuard and TUN kernel modules (apps/vpn/kmods/build.sh) for every firmware.toml entry.
 # Same security model as ci.yml, see docs/HANDOVER.md section 1.3: no pull_request_target, everything runs on
 # GitHub-hosted runners (fresh VM per job).
+# Manual runs only (Actions → kmods → Run workflow): a build takes about 24 minutes, too long for every PR or
+# push. The fast unit tests of the build checks still run on every PR in ci.yml (kmods-test). Run this by hand
+# before merging or releasing changes to apps/vpn/kmods/, firmware.toml, tools/ci-cleanup.sh or this file.
 on:
-  push:
-    branches: [main]
-    paths: ['apps/vpn/kmods/**', 'firmware.toml', 'tools/ci-cleanup.sh', '.github/workflows/kmods.yml']
-  pull_request:
-    paths: ['apps/vpn/kmods/**', 'firmware.toml', 'tools/ci-cleanup.sh', '.github/workflows/kmods.yml']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: kmods-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A new run never cancels a build in progress. GitHub keeps only one pending run per group, so a third dispatch
+  # on the same ref replaces the second while that one is still waiting.
+  cancel-in-progress: false
 
 env:
   # The repository uses SHA-256 object IDs. actions/checkout runs `git init` with git's default (SHA-1) and then
