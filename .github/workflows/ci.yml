@@ -81,9 +81,10 @@ jobs:
             cargo test -p rm-vpnd --lib --locked -- --exact --test-threads 1 --nocapture \
             wg::tests::wireguard_in_network_namespace route::tests::routes_in_network_namespace \
             teardown::tests::teardown_in_network_namespace \
+            netlink::tests::datagrams_from_other_processes_are_dropped_and_wiped \
             2>&1 | tee "$RUNNER_TEMP/netlink-test.log"
-          # A renamed test matches nothing and cargo still exits 0: require that exactly these three ran.
-          grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/netlink-test.log"
+          # A renamed test matches nothing and cargo still exits 0: require that exactly these four ran.
+          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/netlink-test.log"
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.

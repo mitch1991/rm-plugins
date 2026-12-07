@@ -3,10 +3,9 @@
 //! changes and the daemon sleeps in poll(2) until one arrives.
 
 use std::io;
-use std::mem;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
-use crate::netlink::{attrs, malformed, messages, retry, NetlinkError};
+use crate::netlink::{attrs, malformed, messages, open_raw, recv_from_kernel, retry, NetlinkError};
 use crate::route::{PROTOCOL, RTA_OIF, RTA_TABLE, RT_TABLE_MAIN};
 
 const OP: &str = "watch links and routes";
@@ -38,39 +37,8 @@ pub struct Watcher {
 impl Watcher {
     /// Subscribes to link, IPv4 route and IPv6 route changes. Needs no privileges.
     pub fn open() -> Result<Watcher, NetlinkError> {
-        let io_err = |op| move |source| NetlinkError::Io { op, source };
-        let flags = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
-        // SAFETY: plain socket(2) call; the result is checked before it is owned.
-        let fd = retry(|| unsafe {
-            libc::socket(libc::AF_NETLINK, flags, libc::NETLINK_ROUTE) as isize
-        })
-        .map_err(io_err("socket"))?;
-        // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-        let queue = (&RECV_QUEUE as *const libc::c_int).cast();
-        // SAFETY: `queue` points to a c_int.
-        retry(|| unsafe {
-            let len = mem::size_of::<libc::c_int>() as libc::socklen_t;
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                queue,
-                len,
-            ) as isize
-        })
-        .map_err(io_err("set receive queue"))?;
-        // SAFETY: zeroed sockaddr_nl is a valid value.
-        let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
-        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        addr.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
-        let (ptr, len) = (
-            (&addr as *const libc::sockaddr_nl).cast(),
-            mem::size_of_val(&addr),
-        );
-        // SAFETY: `ptr` points to a sockaddr_nl of `len` bytes.
-        retry(|| unsafe { libc::bind(fd.as_raw_fd(), ptr, len as _) as isize })
-            .map_err(io_err("subscribe"))?;
+        let groups = RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+        let fd = open_raw(libc::NETLINK_ROUTE, libc::SOCK_NONBLOCK, groups, RECV_QUEUE)?;
         Ok(Watcher {
             fd,
             buf: vec![0; RECV_BUF],
@@ -106,26 +74,17 @@ impl Watcher {
     pub fn drain(&mut self) -> Result<bool, NetlinkError> {
         let mut changed = false;
         loop {
-            // SAFETY: zeroed sockaddr_nl is a valid value; the buffers are valid for the lengths passed.
-            let mut from: libc::sockaddr_nl = unsafe { mem::zeroed() };
-            let addr = (&mut from as *mut libc::sockaddr_nl).cast();
-            let (buf, cap) = (self.buf.as_mut_ptr().cast(), self.buf.len());
-            let flags = libc::MSG_TRUNC | libc::MSG_DONTWAIT;
-            let n = retry(|| unsafe {
-                let mut from_len = mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-                libc::recvfrom(self.fd.as_raw_fd(), buf, cap, flags, addr, &mut from_len)
-            });
-            match n {
+            let cap = self.buf.len();
+            match recv_from_kernel(self.fd.as_fd(), &mut self.buf, libc::MSG_DONTWAIT) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(changed),
                 // The receive queue overflowed and events were lost: assume one of them mattered.
                 Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => changed = true,
                 Err(source) => return Err(NetlinkError::Io { op: OP, source }),
-                // Only the kernel (port 0) is trusted; another process may send to our port id.
-                Ok(_) if from.nl_pid != 0 => {}
+                Ok(None) => {}
                 // Truncated, or not understood: like a lost event, it may have mattered. Re-pointing is idempotent,
                 // so a spurious change costs one pass, while a missed one would leave the endpoint route stale.
-                Ok(n) if n > cap => changed = true,
-                Ok(n) => changed |= relevant(&self.buf[..n], self.tunnel).unwrap_or(true),
+                Ok(Some(n)) if n > cap => changed = true,
+                Ok(Some(n)) => changed |= relevant(&self.buf[..n], self.tunnel).unwrap_or(true),
             }
         }
     }
