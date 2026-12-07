@@ -111,6 +111,11 @@ impl Writer {
         self.u32(u32::from_le_bytes(v.to_le_bytes()));
     }
 
+    pub fn u64(&mut self, v: u64) {
+        self.align(8);
+        self.buf.extend(v.to_le_bytes());
+    }
+
     pub fn bool(&mut self, v: bool) {
         self.u32(v.into());
     }
@@ -194,6 +199,10 @@ impl<'a> Reader<'a> {
 
     pub fn i32(&mut self) -> Result<i32, DbusError> {
         self.le().map(i32::from_le_bytes)
+    }
+
+    pub fn u64(&mut self) -> Result<u64, DbusError> {
+        self.le().map(u64::from_le_bytes)
     }
 
     pub fn bool(&mut self) -> Result<bool, DbusError> {
@@ -538,7 +547,12 @@ pub(crate) mod tests {
     }
 
     /// A reply as the bus would send it; `error` makes it an error reply with that name.
-    fn reply(reply_serial: u32, error: Option<&str>, signature: &str, body: &[u8]) -> Vec<u8> {
+    pub(crate) fn reply(
+        reply_serial: u32,
+        error: Option<&str>,
+        signature: &str,
+        body: &[u8],
+    ) -> Vec<u8> {
         let kind = error.map_or(METHOD_RETURN, |_| ERROR);
         let fields = |w: &mut Writer| {
             field(w, REPLY_SERIAL, "u", |w| w.u32(reply_serial));

@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::path::PathBuf;
 
-use crate::dbus::{Bus, Call, DbusError, Writer, SYSTEM_BUS};
+use crate::dbus::{Bus, Call, DbusError, Reply, Writer, SYSTEM_BUS};
 
 /// Answers to `RevertLink` that mean there is nothing to revert: resolved does not know the link (e.g. `wg0` was
 /// deleted, which also drops its DNS), or resolved is not running. In the second case, resolved reloads the saved
@@ -14,6 +14,9 @@ const NOTHING_TO_REVERT: [&str; 3] = [
     "org.freedesktop.DBus.Error.ServiceUnknown",
     "org.freedesktop.DBus.Error.NameHasNoOwner",
 ];
+/// `ResolveHostname` flags: unicast DNS only (`SD_RESOLVED_DNS`). The endpoint is a public name; LLMNR or mDNS on
+/// the uplink would let any host on that network answer for it.
+const RESOLVE_FLAGS: u64 = 1;
 
 pub struct Resolved {
     socket: PathBuf,
@@ -40,7 +43,7 @@ impl Resolved {
         member: &str,
         signature: &str,
         body: impl FnOnce(&mut Writer),
-    ) -> Result<(), DbusError> {
+    ) -> Result<Reply, DbusError> {
         let bus = match &mut self.bus {
             Some(bus) => bus,
             None => self.bus.insert(Bus::connect(&self.socket)?),
@@ -53,7 +56,7 @@ impl Resolved {
             // Only `RevertLink` can run without resolved, and then there is nothing to revert: don't start it.
             no_auto_start: member == "RevertLink",
         };
-        let result = bus.call(&call, signature, body).map(drop);
+        let result = bus.call(&call, signature, body);
         // After an I/O error or a garbled message the stream position is unknown: start over next time.
         if matches!(result, Err(DbusError::Io { .. } | DbusError::Malformed(_))) {
             self.bus = None;
@@ -95,17 +98,69 @@ impl Resolved {
             w.i32(ifindex);
             w.bool(true);
         })
+        .map(drop)
     }
 
     /// Drops everything set on the link. See [`NOTHING_TO_REVERT`] for the errors that count as done.
     pub fn revert(&mut self, ifindex: u32) -> Result<(), DbusError> {
         let ifindex = link(ifindex).map_err(DbusError::InvalidArgument)?;
-        match self.call("RevertLink", "i", |w| w.i32(ifindex)) {
+        match self.call("RevertLink", "i", |w| w.i32(ifindex)).map(drop) {
             Err(DbusError::Remote { name, .. }) if NOTHING_TO_REVERT.contains(&name.as_str()) => {
                 Ok(())
             }
             result => result,
         }
+    }
+
+    /// Looks up `name` on link `ifindex` only, the physical uplink (DESIGN §8): the tunnel's DNS is not asked, and
+    /// the answer is the one that network gives. Returns at least one address, of either family in resolved's
+    /// order: the caller picks one its uplink can reach.
+    ///
+    /// Known limits (DESIGN §8): resolved then uses only that link's servers, never the global ones, so a network
+    /// manager that puts the DHCP servers in the global scope makes every lookup fail. While the kill switch is on,
+    /// a server outside the local subnet matches its `blackhole` `/1` routes and the query is dropped. Either way
+    /// the error is not fatal: the last known address stays in use. A lookup that outlasts the bus deadline is an
+    /// `Io` timeout and reconnects the bus next time, because the stream may stop mid-message.
+    pub fn resolve_hostname(&mut self, ifindex: u32, name: &str) -> Result<Vec<IpAddr>, DbusError> {
+        let ifindex = link(ifindex).map_err(DbusError::InvalidArgument)?;
+        let reply = self.call("ResolveHostname", "isit", |w| {
+            w.i32(ifindex);
+            w.str(name);
+            w.i32(libc::AF_UNSPEC);
+            w.u64(RESOLVE_FLAGS);
+        })?;
+        addresses(&reply)
+    }
+}
+
+/// The `a(iiay)` addresses of a `ResolveHostname` reply; the canonical name and flags that follow are not needed.
+fn addresses(reply: &Reply) -> Result<Vec<IpAddr>, DbusError> {
+    if reply.signature != "a(iiay)st" {
+        return Err(DbusError::Malformed(
+            "unexpected ResolveHostname reply signature",
+        ));
+    }
+    let mut entries = reply.reader().array(8)?;
+    let mut out = Vec::new();
+    while !entries.is_empty() {
+        entries.align(8)?;
+        entries.i32()?; // the link it was found on
+        let family = entries.i32()?;
+        let ip = match (family, entries.bytes()?) {
+            (libc::AF_INET, &[a, b, c, d]) => IpAddr::from([a, b, c, d]),
+            (libc::AF_INET6, bytes) if bytes.len() == 16 => {
+                IpAddr::from(<[u8; 16]>::try_from(bytes).unwrap())
+            }
+            _ => return Err(DbusError::Malformed("address of the wrong family or size")),
+        };
+        out.push(ip);
+    }
+    // resolved answers a name without addresses with an error; an empty success would be a misread reply.
+    match out.is_empty() {
+        true => Err(DbusError::Malformed(
+            "ResolveHostname reply without addresses",
+        )),
+        false => Ok(out),
     }
 }
 
@@ -130,7 +185,7 @@ fn link(ifindex: u32) -> Result<i32, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dbus::tests::{error_reply, fake_bus, ok_reply};
+    use crate::dbus::tests::{error_reply, fake_bus, ok_reply, reply};
     use crate::dbus::Reader;
     use std::os::unix::net::UnixStream;
 
@@ -214,5 +269,72 @@ mod tests {
             members().join(" "),
             "Hello RevertLink RevertLink RevertLink"
         );
+    }
+
+    /// The reply body resolved sends: `a(iiay)st` with the given `(family, address)` entries.
+    fn addresses_body(entries: &[(i32, &[u8])]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.array(8, |w| {
+            for (family, bytes) in entries {
+                w.align(8);
+                w.i32(3);
+                w.i32(*family);
+                w.bytes(bytes);
+            }
+        });
+        w.str("vpn.example.org");
+        w.u64(1);
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn resolve_hostname_asks_the_uplink_and_reads_the_addresses() {
+        let (mut resolved, members) = resolved(|member, serial, body| {
+            assert_eq!(member, "ResolveHostname");
+            let mut r = Reader::new(body);
+            assert_eq!(r.i32().unwrap(), 3, "the uplink's index");
+            let name = r.str().unwrap();
+            assert_eq!(r.i32().unwrap(), libc::AF_UNSPEC);
+            assert_eq!(r.u64().unwrap(), RESOLVE_FLAGS);
+            assert!(r.is_empty());
+            match name {
+                "vpn.example.org" => {
+                    let v6 = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                    let entries = [
+                        (libc::AF_INET, &[198, 51, 100, 7][..]),
+                        (libc::AF_INET6, &v6),
+                    ];
+                    reply(serial, None, "a(iiay)st", &addresses_body(&entries))
+                }
+                "short.example.org" => {
+                    let entries = [(libc::AF_INET, &[198, 51, 100][..])];
+                    reply(serial, None, "a(iiay)st", &addresses_body(&entries))
+                }
+                "empty.example.org" => reply(serial, None, "a(iiay)st", &addresses_body(&[])),
+                "odd.example.org" => reply(serial, None, "s", &addresses_body(&[])[4..]),
+                _ => error_reply(serial, "org.freedesktop.resolve1.NoSuchRR", "no such name"),
+            }
+        });
+        let found = resolved.resolve_hostname(3, "vpn.example.org").unwrap();
+        let want: [IpAddr; 2] = [
+            "198.51.100.7".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        assert_eq!(found, want);
+        for name in ["short.example.org", "empty.example.org", "odd.example.org"] {
+            let err = resolved.resolve_hostname(3, name).unwrap_err();
+            assert!(matches!(err, DbusError::Malformed(_)), "{name}: {err}");
+        }
+        let err = resolved
+            .resolve_hostname(3, "gone.example.org")
+            .unwrap_err();
+        assert!(matches!(&err, DbusError::Remote { name, .. } if name.ends_with("NoSuchRR")));
+        let bad = resolved.resolve_hostname(0, "vpn.example.org");
+        assert!(
+            matches!(bad, Err(DbusError::InvalidArgument(_))),
+            "nothing sent"
+        );
+        drop(resolved);
+        assert_eq!(members().len(), 6, "Hello and five lookups");
     }
 }

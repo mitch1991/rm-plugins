@@ -153,8 +153,30 @@ pub(crate) fn attrs<'a>(
     }
 }
 
+/// One message of a datagram: type, sequence number and the payload after `nlmsghdr`.
+pub(crate) type Received<'a> = (u16, u32, &'a [u8]);
+
+/// Splits a datagram into its messages. Rejects lengths that run past the end.
+pub(crate) fn messages<'a>(
+    op: &'static str,
+    mut rest: &'a [u8],
+) -> Result<Vec<Received<'a>>, NetlinkError> {
+    let mut out = Vec::new();
+    while rest.len() >= NLMSG_HDRLEN {
+        let len = u32::from_ne_bytes(rest[0..4].try_into().unwrap()) as usize;
+        let ty = u16::from_ne_bytes([rest[4], rest[5]]);
+        let seq = u32::from_ne_bytes(rest[8..12].try_into().unwrap());
+        if len < NLMSG_HDRLEN || len > rest.len() {
+            return Err(malformed(op, "message length out of range"));
+        }
+        out.push((ty, seq, &rest[NLMSG_HDRLEN..len]));
+        rest = &rest[align4(len).min(rest.len())..];
+    }
+    Ok(out)
+}
+
 /// Retries a syscall returning `-1` on `EINTR`: the daemon handles signals (SIGTERM, SIGHUP).
-fn retry(mut call: impl FnMut() -> isize) -> io::Result<usize> {
+pub(crate) fn retry(mut call: impl FnMut() -> isize) -> io::Result<usize> {
     loop {
         match call() {
             n if n >= 0 => return Ok(n as usize),
@@ -171,18 +193,10 @@ fn retry(mut call: impl FnMut() -> isize) -> io::Result<usize> {
 fn parse_datagram(
     op: &'static str,
     seq: u32,
-    mut rest: &[u8],
+    datagram: &[u8],
     replies: &mut Vec<Zeroizing<Vec<u8>>>,
 ) -> Result<bool, NetlinkError> {
-    while rest.len() >= NLMSG_HDRLEN {
-        let len = u32::from_ne_bytes(rest[0..4].try_into().unwrap()) as usize;
-        let ty = u16::from_ne_bytes([rest[4], rest[5]]);
-        let reply_seq = u32::from_ne_bytes(rest[8..12].try_into().unwrap());
-        if len < NLMSG_HDRLEN || len > rest.len() {
-            return Err(malformed(op, "message length out of range"));
-        }
-        let payload = &rest[NLMSG_HDRLEN..len];
-        rest = &rest[align4(len).min(rest.len())..];
+    for (ty, reply_seq, payload) in messages(op, datagram)? {
         if reply_seq != seq {
             continue; // a late reply to an earlier request
         }

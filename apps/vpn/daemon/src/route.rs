@@ -15,12 +15,12 @@ use crate::netlink::{attrs, malformed, Message, NetlinkError, Socket};
 
 // <linux/rtnetlink.h>. `libc` lacks some of these on musl.
 const RTA_DST: u16 = 1;
-const RTA_OIF: u16 = 4;
+pub(crate) const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_VIA: u16 = 18;
-const RTA_TABLE: u16 = 15;
+pub(crate) const RTA_TABLE: u16 = 15;
 /// `rtm_flags` of a route whose next hop cannot be used: `RTNH_F_DEAD` and `RTNH_F_LINKDOWN`.
 const RTNH_F_UNUSABLE: u32 = 0x1 | 0x10;
 const RTN_UNICAST: u8 = 1;
@@ -30,7 +30,7 @@ const RTN_UNREACHABLE: u8 = 7;
 const RTN_PROHIBIT: u8 = 8;
 /// `rtm_flags`: answer with the matching table entry; IPv4 reports no protocol for a plain lookup.
 const RTM_F_FIB_MATCH: u32 = 0x2000;
-const RT_TABLE_MAIN: u8 = 254;
+pub(crate) const RT_TABLE_MAIN: u8 = 254;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
 /// Matches any scope when deleting an IPv4 route.
