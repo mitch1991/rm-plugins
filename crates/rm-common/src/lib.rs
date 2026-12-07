@@ -4,7 +4,6 @@
 pub mod firmware;
 pub mod journal;
 pub mod paths;
-pub mod unit;
 
 /// Name of the directory below `/home/root/rm-plugins/` that holds the VPN plugin (DESIGN §9).
 pub const VPN_PLUGIN_DIR: &str = "vpn";

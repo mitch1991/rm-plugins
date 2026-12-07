@@ -28,7 +28,9 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 | T4 | CI: kmods build in Docker, per `firmware.toml` entry, artifacts + cleanup | 3 | T3 |
 | T5 | Device spike kit: install/insmod checklist and a read-only info collector | 0 | T3 |
 | T6 | **DEVICE**: insmod + `dmesg` + `ip link add wg0` (about 5 min), record in `SPIKE.md` | 0 | T4, T5 |
-| T7 | `rm-common`: IPC protocol, paths, state journal, systemd unit helper | 1 | T2 |
+| T7 | `rm-common`: paths, state journal | 1 | T2 |
+| T7b | `rm-common`: IPC protocol (split from T7 for the PR size limit) | 1 | T7 |
+| T7c | `rm-common`: systemd unit helper (split from T7 for the PR size limit) | 1 | T7 |
 | T8 | Daemon: key generation, protected profile store, profile validation, `.conf` import | 1 | T7 |
 | T9 | Daemon: kernel module loader | 1 | T7, T6 |
 | T10 | Daemon: WireGuard over generic netlink, `wg0` link and addresses | 1 | T8, T9 |
@@ -74,8 +76,10 @@ Runs inside a Docker image (`apps/vpn/kmods/Dockerfile`) so local builds and CI 
 
 **T4 CI kmods.** A workflow job matrix comes from `firmware.toml` and runs T3 in Docker. It caches the SDK and the
 tarball and uploads `kmods-<version>` artifacts. It runs only when started by hand (`workflow_dispatch`), because
-a build takes about 24 minutes. The unit tests of the build checks run on every PR in `ci.yml`. Cleanup follows HANDOVER §1.3: an `always()` step in the build job removes the kernel tree and
-the run-labelled containers, images and volumes, and a final `always()` job removes anything left over.
+a build takes about 24 minutes. The unit tests of the build checks run on every PR in `ci.yml`, but the build
+itself does not: run it by hand before merging or releasing changes to `apps/vpn/kmods/`, `firmware.toml`,
+`tools/ci-cleanup.sh` or the workflow. Cleanup follows HANDOVER §1.3: an `always()` step in the build job removes
+the kernel tree and the run-labelled containers, images and volumes (no final cleanup job on hosted runners).
 
 **T5 Spike kit.** `docs/vpn/SPIKE.md` with copy-paste steps. It also adds `tools/spike/collect-info.sh`, a
 read-only collector that runs over SSH and prints `uname -r`, `lsmod`, the stock module list and `modinfo` for the
@@ -87,9 +91,10 @@ in dependency order with `insmod`. They then run `ip link add wg0 type wireguard
 switch to the fallback in DESIGN §11, then re-plan T9 to T13. The handshake test waits for T21 (maintainer's
 choice). A module that loads but fails at runtime is therefore found only there.
 
-**T7 rm-common.** Versioned JSON request/response protocol over `/run/rm-vpn.sock`, with a maximum message size,
-`SO_PEERCRED` check (root only) and no secrets in any response type. Path constants (DESIGN §9). Append-only state
-journal to undo network changes. Helper that writes the systemd unit file.
+**T7 rm-common.** Path constants (DESIGN §9). Append-only state journal to undo network changes.
+**T7b:** versioned JSON request/response protocol over `/run/rm-vpn.sock`, with a maximum message size,
+`SO_PEERCRED` check (root only) and no secrets in any response type. **T7c:** helper that writes the systemd unit
+file. Both were split from T7 for the PR size limit.
 
 **T8 Keys and profile.** X25519 key generation. Store files are created `0600` inside a `0700` directory under
 `/home/root/.local/share/rm-plugins/vpn/`. The profile model is validated: base64 key length and alphabet,

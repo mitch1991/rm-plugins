@@ -4,7 +4,8 @@ name: kmods
 # Same security model as ci.yml, see docs/HANDOVER.md section 1.3: no pull_request_target, everything runs on
 # GitHub-hosted runners (fresh VM per job).
 # Manual runs only (Actions → kmods → Run workflow): a build takes about 24 minutes, too long for every PR or
-# push. The fast unit tests of the build checks still run on every PR in ci.yml (kmods-test).
+# push. The fast unit tests of the build checks still run on every PR in ci.yml (kmods-test). Run this by hand
+# before merging or releasing changes to apps/vpn/kmods/, firmware.toml, tools/ci-cleanup.sh or this file.
 on:
   workflow_dispatch:
 
@@ -13,7 +14,8 @@ permissions:
 
 concurrency:
   group: kmods-${{ github.ref }}
-  # A second manual run on the same ref waits instead of cancelling a build that is already half done.
+  # A new run never cancels a build in progress. GitHub keeps only one pending run per group, so a third dispatch
+  # on the same ref replaces the second while that one is still waiting.
   cancel-in-progress: false
 
 env:
