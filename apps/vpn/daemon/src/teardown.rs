@@ -286,17 +286,32 @@ pub fn repoint_endpoint(
     }
 }
 
+/// The DNS operation [`set_dns`] needs; [`Resolved`] in the daemon, a fake in tests.
+pub trait LinkDns {
+    fn set_link(&mut self, ifindex: u32, servers: &[IpAddr]) -> Result<(), DbusError>;
+}
+
+impl LinkDns for Resolved {
+    fn set_link(&mut self, ifindex: u32, servers: &[IpAddr]) -> Result<(), DbusError> {
+        Resolved::set_link(self, ifindex, servers)
+    }
+}
+
 /// Points all DNS lookups at the profile's `servers` through `wg0` (`ifindex`), after journaling it. On an error
-/// the caller runs [`teardown`], which reverts the link whether or not resolved took part of it.
+/// the caller runs [`teardown`], which reverts the link whether or not resolved took part of it. Setting it again
+/// (after a resume) adds no second entry while one for this index is journaled.
 pub fn set_dns(
     journal: &mut Journal,
-    resolved: &mut Resolved,
+    resolved: &mut impl LinkDns,
     ifindex: u32,
     servers: &[IpAddr],
 ) -> Result<(), Error> {
     // Checked before journaling, so a call that cannot apply leaves no entry.
     crate::dns::check(ifindex, servers).map_err(Error::InvalidArgument)?;
-    journal.record(&Change::Dns { ifindex })?;
+    let entry = Change::Dns { ifindex };
+    if !journal.read_for_undo::<Change>()?.contains(&entry) {
+        journal.record(&entry)?;
+    }
     Ok(resolved.set_link(ifindex, servers)?)
 }
 
