@@ -41,7 +41,9 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 | T12 | Daemon: roaming and sleep/resume, home-network detection, leak protection | 1 | T11 |
 | T12b | Daemon: rtnetlink watcher and hostname endpoint lookup through the uplink (split from T12 for the PR size limit) | 1 | T12 |
 | T12b2 | Daemon: roaming on network changes: hostname re-lookup moves the WireGuard peer and its route (split from T12b for the PR size limit) | 1 | T12b |
-| T12c | Daemon: sleep/resume, home detection, stale-handshake error (split from T12 for the PR size limit) | 1 | T12b |
+| T12c | Daemon: stale-handshake error, kill switch kept on a crash restart (split from T12 for the PR size limit) | 1 | T12b |
+| T12c2 | Daemon: home-network detection (gateway IPv4 + MAC from the neighbour table) (split from T12c) | 1 | T12c |
+| T12c3 | Daemon: logind sleep/resume re-applies routes and DNS (split from T12c) | 1 | T12c |
 | T13 | CLI `rm-vpn` and systemd unit, `repair` | 1 | T12 |
 | T14 | **DEVICE**: install xovi on 3.29.1.0 and dump xochitl's QML for patching | 2 | – |
 | T15 | xovi extension `rm-vpn.so` (QML type `RmVpn`) | 2 | T13 |
@@ -130,8 +132,9 @@ Split because of the PR size limit: T12 the kill switch routes (`blackhole`, hig
 journaled re-pointing of the endpoint route, which picks the uplink from a routing table dump because the kernel's
 own lookup answers with `wg0` or a blackhole once the tunnel is up; T12b the rtnetlink watcher (ignoring the
 daemon's own route events) and the hostname lookup through the uplink; T12b2 the handler that ties them to the
-re-pointing and moves the WireGuard peer to a new address; T12c logind sleep/resume, home detection and
-the stale-handshake error, plus the start-up rule that a crash restart keeps the kill switch in place.
+re-pointing and moves the WireGuard peer to a new address; T12c the stale-handshake error and the start-up rule
+that a crash restart keeps the kill switch in place (the journal is on `/run`, so entries at start mean a crash in
+this boot); T12c2 home detection; T12c3 logind sleep/resume.
 
 **T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.

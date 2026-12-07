@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::dbus::DbusError;
 use crate::dns::Resolved;
 use crate::netlink::NetlinkError;
-use crate::route::{endpoint_route, Route, Routes, Uplink};
+use crate::route::{endpoint_route, kill_switch, Route, Routes, Uplink};
 use crate::wg::{Link, WireGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,10 +293,57 @@ pub fn set_dns(
 
 /// Undoes every journaled change, newest first. It keeps going after a failure, so as much as possible is
 /// restored, and clears the journal only when everything was undone.
+///
+/// The kill switch routes are deleted even without an entry: [`recover`] clears the journal before it records them
+/// again, and a crash in that gap must not leave a blackhole that nothing removes until a reboot. A delete only
+/// matches a route with the daemon's protocol, so this never touches anyone else's.
 pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error> {
+    let entries = journal.read_for_undo::<Change>()?;
+    let unjournaled: Vec<Change> = kill_switch()
+        .map(Change::Route)
+        .into_iter()
+        .filter(|c| !entries.contains(c))
+        .collect();
+    match undo_all(entries.into_iter().chain(unjournaled), undo) {
+        failed if failed.is_empty() => Ok(journal.clear()?),
+        failed => Err(Error::Undo(failed)),
+    }
+}
+
+/// Start-up after a crash (DESIGN §7a, §8). The journal lives on `/run`, so entries at start mean an earlier
+/// daemon died in this boot: a reboot drops the journal together with every change it describes. The VPN is then
+/// off, so everything is undone except the kill switch, which only the user removes (turning the VPN off, or
+/// `rm-vpn down`): until then traffic keeps going into its blackhole rather than past the tunnel. Its entries are
+/// recorded again, so a later teardown, or the next crash restart, still knows about them.
+///
+/// Returns whether the kill switch is still in place, so the daemon can report it. On an undo failure the journal
+/// is kept whole, as with [`teardown`].
+pub fn recover(journal: &mut Journal, undo: &mut impl Undo) -> Result<bool, Error> {
+    let entries = journal.read_for_undo::<Change>()?;
+    let kept: Vec<Change> = kill_switch()
+        .map(Change::Route)
+        .into_iter()
+        .filter(|c| entries.contains(c))
+        .collect();
+    let failed = undo_all(entries.into_iter().filter(|c| !kept.contains(c)), undo);
+    if !failed.is_empty() {
+        return Err(Error::Undo(failed));
+    }
+    journal.clear()?;
+    for change in &kept {
+        journal.record(change)?;
+    }
+    Ok(!kept.is_empty())
+}
+
+/// Undoes `changes` (newest first) and returns those that failed.
+fn undo_all(
+    changes: impl IntoIterator<Item = Change>,
+    undo: &mut impl Undo,
+) -> Vec<(Change, UndoError)> {
     let mut failed: Vec<(Change, UndoError)> = Vec::new();
     let mut void_link = false;
-    for change in journal.read_for_undo::<Change>()? {
+    for change in changes {
         let skip = match change {
             Change::LinkExisted => {
                 void_link = true;
@@ -319,10 +366,7 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
             Err(e) => failed.push((change, e)),
         }
     }
-    match failed.is_empty() {
-        true => Ok(journal.clear()?),
-        false => Err(Error::Undo(failed)),
-    }
+    failed
 }
 
 #[cfg(test)]
@@ -361,6 +405,11 @@ mod tests {
         full_tunnel(ENDPOINT.into(), Uplink { oif: 3, gateway }, 9, true)
     }
 
+    /// `changes`, then the kill switch deletes [`teardown`] adds when they are not journaled.
+    fn and_kill_switch(changes: &[Change]) -> Vec<Change> {
+        [changes, &kill_switch().map(Change::Route)].concat()
+    }
+
     #[test]
     fn teardown_undoes_newest_first_and_keeps_the_journal_on_failure() {
         let tmp = TempDir::new("teardown");
@@ -388,13 +437,17 @@ mod tests {
         assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), fail);
         let routes = [plan()[4], plan()[3], plan()[2], plan()[1]].map(Change::Route);
         let want = [&[Change::Dns { ifindex: 9 }][..], &routes].concat();
-        assert_eq!(fake.undone, want, "kept going after a failure");
+        assert_eq!(
+            fake.undone,
+            and_kill_switch(&want),
+            "kept going after a failure"
+        );
         assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 7);
 
         fake.fail.clear();
         fake.undone.clear();
         teardown(&mut journal, &mut fake).unwrap();
-        assert_eq!(fake.undone.len(), 7);
+        assert_eq!(fake.undone.len(), 7 + 4);
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
     }
 
@@ -418,7 +471,7 @@ mod tests {
             ..Fake::default()
         };
         teardown(&mut journal, &mut fake).unwrap();
-        assert_eq!(fake.undone, [Change::Link]);
+        assert_eq!(fake.undone, and_kill_switch(&[Change::Link]));
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
     }
 
@@ -483,7 +536,59 @@ mod tests {
         }
         let mut fake = Fake::default();
         teardown(&mut journal, &mut fake).unwrap();
-        assert_eq!(fake.undone, [Change::Link]);
+        assert_eq!(fake.undone, and_kill_switch(&[Change::Link]));
+    }
+
+    #[test]
+    fn a_crash_restart_keeps_only_the_kill_switch() {
+        let tmp = TempDir::new("recover");
+        let path = tmp.0.join("journal");
+        let mut journal = Journal::open(&path).unwrap();
+        // Nothing journaled: a fresh boot (or a clean stop) has nothing to recover and no kill switch to report.
+        let mut fake = Fake::default();
+        assert!(!recover(&mut journal, &mut fake).unwrap());
+        assert!(fake.undone.is_empty());
+
+        journal.record(&Change::Link).unwrap();
+        for route in plan().into_iter().chain(kill_switch()) {
+            journal.record(&Change::Route(route)).unwrap();
+        }
+        journal.record(&Change::Dns { ifindex: 9 }).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path).unwrap();
+        let held = kill_switch().map(Change::Route);
+
+        // A failed undo keeps the whole journal, kill switch included, for the next try.
+        let mut fake = Fake {
+            fail: vec![Change::Link],
+            ..Fake::default()
+        };
+        assert!(matches!(
+            recover(&mut journal, &mut fake),
+            Err(Error::Undo(_))
+        ));
+        assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 11);
+
+        let mut fake = Fake::default();
+        assert!(recover(&mut journal, &mut fake).unwrap());
+        assert!(
+            fake.undone.iter().all(|c| !held.contains(c)),
+            "kill switch undone"
+        );
+        assert_eq!(fake.undone.len(), 7);
+        let mut left = journal.read_for_undo::<Change>().unwrap();
+        left.reverse();
+        assert_eq!(left, held, "kill switch journaled again, in order");
+
+        // A second crash restart keeps it as well; only turning the VPN off removes it.
+        let mut fake = Fake::default();
+        assert!(recover(&mut journal, &mut fake).unwrap());
+        assert!(fake.undone.is_empty());
+        teardown(&mut journal, &mut fake).unwrap();
+        let mut undone = fake.undone.clone();
+        undone.reverse();
+        assert_eq!(undone, held);
+        assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
     }
 
     #[test]
@@ -580,6 +685,15 @@ mod tests {
             routes: &mut routes,
             resolved: &mut resolved,
         };
+        // A crash restart undoes everything but the kill switch, which still blackholes traffic.
+        assert!(recover(&mut journal, &mut system).unwrap());
+        assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 4);
+        assert!(
+            system.routes.lookup(elsewhere, None).is_err(),
+            "kill switch gone"
+        );
+        // The roamed endpoint route is gone: the foreign /24 through up1 matches again.
+        assert_eq!(fib_match(&mut sock, ENDPOINT.octets()), (24, 3));
         teardown(&mut journal, &mut system).unwrap();
         assert_eq!(wg.link().unwrap(), None);
         assert_eq!(routes.lookup(elsewhere, None).unwrap(), wifi);
