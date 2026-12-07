@@ -21,8 +21,8 @@ pub const MODULE_INIT_COMPRESSED_FILE: libc::c_uint = 4;
 const MAX_DEPS_SIZE: u64 = 16 * 1024;
 /// The stock `modules.dep` is a few hundred KiB.
 const MAX_MODULES_DEP_SIZE: u64 = 8 * 1024 * 1024;
-/// A decompressed stock module; the largest on the device are a few MiB.
-const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
+/// A decompressed stock module; the largest on the device are a few MiB. Small in tests so the cap is exercised.
+const MAX_MODULE_SIZE: u64 = if cfg!(test) { 64 } else { 64 * 1024 * 1024 };
 
 #[derive(Debug)]
 pub enum KmodError {
@@ -249,6 +249,12 @@ fn dep_entry(module: &str) -> Option<(String, &str)> {
 /// `modules.dep`, read once: normalized module name -> (relative path, normalized names of its dependencies).
 type StockIndex = HashMap<String, (String, Vec<String>)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    None,
+    Zstd,
+}
+
 fn stock_index(lib_modules: &Path, dep_path: &Path) -> Result<StockIndex, KmodError> {
     let mut index = StockIndex::new();
     for line in read_limited(lib_modules, dep_path, MAX_MODULES_DEP_SIZE)?.lines() {
@@ -257,21 +263,28 @@ fn stock_index(lib_modules: &Path, dep_path: &Path) -> Result<StockIndex, KmodEr
             let deps = deps
                 .split_whitespace()
                 .filter_map(|d| Some(dep_entry(d)?.0));
-            index.insert(name, (module.to_owned(), deps.collect()));
+            // depmod already picks one file per name, so a duplicate means the file was not written by it.
+            if index
+                .insert(name.clone(), (module.to_owned(), deps.collect()))
+                .is_some()
+            {
+                return Err(invalid(dep_path, format!("module {name} is listed twice")));
+            }
         }
     }
     Ok(index)
 }
 
-/// The path of a stock module relative to `/lib/modules/<release>/`. T3 only lists `stock` modules that are `=m`
-/// in the stock config, so they are never built in. `seen` holds the modules handled before this one: a dependency
-/// missing from it would make `finit_module` fail with a vague unknown-symbol error.
+/// The path of a stock module relative to `/lib/modules/<release>/`, and its compression. T3 only lists `stock`
+/// modules that are `=m` in the stock config, so they are never built in. `loaded` tells whether a dependency was
+/// handled earlier in `deps.txt` or is already in the kernel: a missing one would make `finit_module` fail with a
+/// vague unknown-symbol error.
 fn find_stock(
     index: &StockIndex,
     dep_path: &Path,
     name: &str,
-    seen: &[String],
-) -> Result<PathBuf, KmodError> {
+    loaded: impl Fn(&str) -> bool,
+) -> Result<(PathBuf, Compression), KmodError> {
     let err = |reason: String| Err(invalid(dep_path, reason));
     let Some((module, deps)) = index.get(&normalize(name)) else {
         return err(format!("stock module {name} is not listed"));
@@ -280,18 +293,21 @@ fn find_stock(
     if module.starts_with('/') || module.split('/').any(|c| c == "..") {
         return err(format!("entry for {name} leaves the directory"));
     }
-    let ext = dep_entry(module).map_or("", |(_, ext)| ext);
-    if !matches!(ext, "" | ".zst") {
+    let compression = match dep_entry(module).map_or("", |(_, ext)| ext) {
+        "" => Compression::None,
+        ".zst" => Compression::Zstd,
+        ext => {
+            return err(format!(
+                "stock module {name} uses unsupported compression {ext:?}"
+            ))
+        }
+    };
+    if let Some(dep) = deps.iter().find(|d| !loaded(d)) {
         return err(format!(
-            "stock module {name} uses unsupported compression {ext:?}"
+            "{name} needs {dep}, which is not loaded and deps.txt does not load before it"
         ));
     }
-    if let Some(dep) = deps.iter().find(|d| !seen.contains(d)) {
-        return err(format!(
-            "{name} needs {dep}, which deps.txt does not load before it"
-        ));
-    }
-    Ok(PathBuf::from(module))
+    Ok((PathBuf::from(module), compression))
 }
 
 /// Decompresses a `.ko.zst` (a single zstd frame) and verifies the frame checksum, which ruzstd computes but does
@@ -303,7 +319,13 @@ fn decompress_zst(mut file: &File, path: &Path) -> Result<Vec<u8>, KmodError> {
         Ok(decoder) => decoder,
         Err(e) => return bad(e.to_string()),
     };
-    let mut image = Vec::new();
+    // kbuild's `zstd` records the size in the header (0 when absent): refuse early and allocate once, since
+    // doubling growth could peak near twice the image.
+    let declared = decoder.decoder.content_size();
+    if declared > MAX_MODULE_SIZE {
+        return bad(format!("decompresses to more than {MAX_MODULE_SIZE} bytes"));
+    }
+    let mut image = Vec::with_capacity(declared as usize);
     if let Err(e) = (&mut decoder)
         .take(MAX_MODULE_SIZE + 1)
         .read_to_end(&mut image)
@@ -332,13 +354,22 @@ fn decompress_zst(mut file: &File, path: &Path) -> Result<Vec<u8>, KmodError> {
     Ok(image)
 }
 
-fn load_file(kernel: &impl Kernel, root: &Path, path: &Path) -> Result<Outcome, KmodError> {
+fn load_file(
+    kernel: &impl Kernel,
+    root: &Path,
+    path: &Path,
+    compression: Compression,
+) -> Result<Outcome, KmodError> {
     let file = open_trusted(root, path)?;
-    let zst = path.to_string_lossy().ends_with(".zst");
+    let zst = compression == Compression::Zstd;
     let mut result = kernel.finit_module(&file, if zst { MODULE_INIT_COMPRESSED_FILE } else { 0 });
-    if zst && matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP)) {
-        // Built without CONFIG_MODULE_DECOMPRESS: decompress here and pass the image, as libkmod does. No memfd,
-        // so the image never exists as a file another process could reach.
+    // EOPNOTSUPP: built without CONFIG_MODULE_DECOMPRESS. EINVAL: decompression for another algorithm (bad magic)
+    // or a kernel older than the flag. Decompress here and pass the image, as libkmod does; a module that is
+    // really invalid fails again in init_module, whose error (with its errno) is reported. No memfd, so the image
+    // never exists as a file another process could reach.
+    let unsupported =
+        |e: &io::Error| matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL));
+    if zst && matches!(&result, Err(e) if unsupported(e)) {
         result = kernel.init_module(&decompress_zst(&file, path)?);
     }
     match result {
@@ -381,14 +412,24 @@ pub fn load_modules(
         let outcome = if fs::symlink_metadata(roots.sys_module.join(normalize(&name))).is_ok() {
             Outcome::AlreadyLoaded
         } else if source == Source::Shipped {
-            load_file(kernel, &roots.kmods, &dir.join(format!("{name}.ko")))?
+            let path = dir.join(format!("{name}.ko"));
+            load_file(kernel, &roots.kmods, &path, Compression::None)?
         } else {
             let index = match index {
                 Some(ref index) => index,
                 None => index.insert(stock_index(&roots.lib_modules, &dep_path)?),
             };
-            let path = release_dir.join(find_stock(index, &dep_path, &name, &seen)?);
-            load_file(kernel, &roots.lib_modules, &path)?
+            let loaded = |dep: &str| {
+                seen.iter().any(|s| s == dep)
+                    || fs::symlink_metadata(roots.sys_module.join(dep)).is_ok()
+            };
+            let (module, compression) = find_stock(index, &dep_path, &name, loaded)?;
+            load_file(
+                kernel,
+                &roots.lib_modules,
+                &release_dir.join(module),
+                compression,
+            )?
         };
         seen.push(normalize(&name));
         done.push((name, outcome));
@@ -407,7 +448,8 @@ mod tests {
     /// A load creates the module's `/sys/module` entry, like the kernel.
     struct FakeKernel {
         release: String,
-        decompresses: bool,
+        /// The error `finit_module` returns for compressed files; `None` = the kernel decompresses.
+        zstd_errno: Option<i32>,
         fail: Option<(&'static str, i32)>,
         sys_module: PathBuf,
         calls: RefCell<Vec<(String, Option<libc::c_uint>)>>,
@@ -435,11 +477,11 @@ mod tests {
                 let mut bytes = vec![0; module.metadata()?.len() as usize];
                 module.read_exact_at(&mut bytes, 0)?;
                 self.load(&bytes, Some(flags))
-            } else if self.decompresses {
+            } else if let Some(errno) = self.zstd_errno {
+                Err(io::Error::from_raw_os_error(errno))
+            } else {
                 let image = decompress_zst(module, Path::new("fake")).map_err(io::Error::other)?;
                 self.load(&image, Some(flags))
-            } else {
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             }
         }
 
@@ -478,7 +520,7 @@ mod tests {
         fs::write(roots.lib_modules.join(RELEASE).join("modules.dep"), dep).unwrap();
         let kernel = FakeKernel {
             release: RELEASE.into(),
-            decompresses: true,
+            zstd_errno: None,
             fail: None,
             sys_module: roots.sys_module.clone(),
             calls: RefCell::new(Vec::new()),
@@ -513,25 +555,28 @@ mod tests {
 
     #[test]
     fn kernel_without_zstd_support_gets_the_image_decompressed() {
-        let tmp = TempDir::new("kmod-no-zstd");
-        let (roots, mut kernel) = tree(&tmp);
-        kernel.decompresses = false;
-        let done = load_modules(&roots, &kernel).unwrap();
-        assert!(done.iter().all(|(_, o)| *o == Outcome::Loaded));
-        let calls = kernel.calls.borrow();
-        let expected = [
-            ("libchacha", None),
-            ("poly1305", Some(0)),
-            ("udp_tunnel", Some(0)),
-        ];
-        assert_eq!(calls[..3], expected.map(|(n, f)| (n.to_string(), f)));
+        // No CONFIG_MODULE_DECOMPRESS, and decompression built for another algorithm.
+        for errno in [libc::EOPNOTSUPP, libc::EINVAL] {
+            let tmp = TempDir::new("kmod-no-zstd");
+            let (roots, mut kernel) = tree(&tmp);
+            kernel.zstd_errno = Some(errno);
+            let done = load_modules(&roots, &kernel).unwrap();
+            assert!(done.iter().all(|(_, o)| *o == Outcome::Loaded));
+            let calls = kernel.calls.borrow();
+            let expected = [
+                ("libchacha", None),
+                ("poly1305", Some(0)),
+                ("udp_tunnel", Some(0)),
+            ];
+            assert_eq!(calls[..3], expected.map(|(n, f)| (n.to_string(), f)));
+        }
     }
 
     #[test]
     fn bad_zstd_images_are_refused() {
         let tmp = TempDir::new("kmod-bad-zstd");
         let (roots, mut kernel) = tree(&tmp);
-        kernel.decompresses = false;
+        kernel.zstd_errno = Some(libc::EOPNOTSUPP);
         let path = roots
             .lib_modules
             .join(RELEASE)
@@ -544,7 +589,12 @@ mod tests {
             (good[..good.len() - 6].to_vec(), "zstd: "),
             (corrupt, "checksum mismatch"),
             ([&good[..], &good[..]].concat(), "data after the frame"),
+            (zst(&[b'a'; 65]), "more than 64 bytes"),
         ];
+        // The cap itself is allowed.
+        fs::write(&path, zst(&[b'a'; 64])).unwrap();
+        let file = File::open(&path).unwrap();
+        assert_eq!(decompress_zst(&file, &path).unwrap().len(), 64);
         for (data, want) in cases {
             fs::write(&path, data).unwrap();
             let reason = invalid_reason(load_modules(&roots, &kernel).unwrap_err());
@@ -606,7 +656,16 @@ mod tests {
                 "k/poly1305.ko.xz:",
                 "unsupported compression \".xz\"",
             ),
+            (
+                "poly_1305",
+                "k/poly-1305.ko:\nu/poly_1305.ko:",
+                "listed twice",
+            ),
         ];
+        let big = "#".repeat(MAX_MODULES_DEP_SIZE as usize + 1);
+        let cases = cases
+            .into_iter()
+            .chain([("poly1305", &big[..], "larger than")]);
         for (name, dep_text, want) in cases {
             fs::write(&deps, format!("stock {name}\n")).unwrap();
             fs::write(&dep, dep_text).unwrap();
@@ -614,6 +673,17 @@ mod tests {
             assert!(reason.contains(want), "{reason}");
         }
         assert!(kernel.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn stock_dependency_already_in_the_kernel_is_accepted() {
+        let tmp = TempDir::new("kmod-stock-loaded");
+        let (roots, kernel) = tree(&tmp);
+        let deps = roots.kmods.join(RELEASE).join(DEPS_FILE);
+        fs::write(&deps, "stock poly1305\n").unwrap();
+        fs::create_dir(roots.sys_module.join("libchacha")).unwrap();
+        let done = load_modules(&roots, &kernel).unwrap();
+        assert_eq!(done, [("poly1305".to_string(), Outcome::Loaded)]);
     }
 
     #[test]
