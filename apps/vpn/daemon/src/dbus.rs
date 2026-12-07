@@ -1,16 +1,12 @@
-//! The D-Bus wire format for a minimal blocking client of the system bus: little-endian marshalling, method calls,
-//! and reply/error parsing. Enough for systemd-resolved (DESIGN §8) without an async stack; no signals, no fd
-//! passing. The connection (SASL `EXTERNAL` auth, `Hello`, calls) builds on this in T11d.
+//! D-Bus wire format (little-endian marshalling, method calls, reply parsing) for a minimal blocking system bus
+//! client, enough for systemd-resolved (DESIGN §8) without an async stack. The connection comes in T11d.
 #![cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "the bus connection that sends and receives these messages comes in T11d"
-    )
+    expect(dead_code, reason = "used by the bus connection in T11d")
 )]
 
 use std::fmt;
-use std::io;
+use std::num::NonZeroU32;
 
 /// Far above any reply the daemon asks for; a larger message is an error, not a large allocation.
 const MAX_MESSAGE: usize = 1 << 20;
@@ -18,6 +14,7 @@ const MAX_MESSAGE: usize = 1 << 20;
 const METHOD_CALL: u8 = 1;
 const METHOD_RETURN: u8 = 2;
 const ERROR: u8 = 3;
+const SIGNAL: u8 = 4;
 // Header field codes.
 const PATH: u8 = 1;
 const INTERFACE: u8 = 2;
@@ -25,73 +22,58 @@ const MEMBER: u8 = 3;
 const ERROR_NAME: u8 = 4;
 const REPLY_SERIAL: u8 = 5;
 const DESTINATION: u8 = 6;
+const SENDER: u8 = 7;
 const SIGNATURE: u8 = 8;
+const UNIX_FDS: u8 = 9;
 
+/// The other errors (I/O, auth, the service's error reply) come with the bus connection in T11d.
 #[derive(Debug)]
 pub enum DbusError {
-    /// A failed socket operation, or a timeout waiting for the reply.
-    Io {
-        op: &'static str,
-        source: io::Error,
-    },
-    /// The bus did not accept `AUTH EXTERNAL`.
-    Auth,
     Malformed(&'static str),
-    /// The called service answered with an error: its D-Bus error name and message.
-    Remote {
-        name: String,
-        message: String,
-    },
 }
 
 impl fmt::Display for DbusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DbusError::Io { op, source } => write!(f, "D-Bus: {op}: {source}"),
-            DbusError::Auth => write!(f, "D-Bus: the bus rejected authentication"),
-            DbusError::Malformed(reason) => write!(f, "D-Bus: malformed message: {reason}"),
-            DbusError::Remote { name, message } => write!(f, "D-Bus: {name}: {message}"),
-        }
+        let DbusError::Malformed(reason) = self;
+        write!(f, "D-Bus: malformed message: {reason}")
     }
 }
 
-impl std::error::Error for DbusError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            DbusError::Io { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for DbusError {}
 
 /// Marshals values. Alignment is relative to the buffer start, which is the message start for the header and the
 /// (8-aligned) body start for a body, as the spec requires. The caller writes the matching signature.
 #[derive(Default)]
-pub struct Writer(Vec<u8>);
+pub struct Writer {
+    buf: Vec<u8>,
+    /// A string had a NUL byte (e.g. a typed host name): [`Writer::finish`] fails rather than upset the bus.
+    nul: bool,
+}
 
 impl Writer {
     /// Also starts a struct (`align(8)`).
     pub fn align(&mut self, n: usize) {
-        self.0.resize(self.0.len().next_multiple_of(n), 0);
+        self.buf.resize(self.buf.len().next_multiple_of(n), 0);
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, DbusError> {
+        match self.nul {
+            true => Err(DbusError::Malformed("string with a NUL byte")),
+            false => Ok(self.buf),
+        }
     }
 
     pub fn u8(&mut self, v: u8) {
-        self.0.push(v);
+        self.buf.push(v);
     }
 
     pub fn u32(&mut self, v: u32) {
         self.align(4);
-        self.0.extend(v.to_le_bytes());
+        self.buf.extend(v.to_le_bytes());
     }
 
     pub fn i32(&mut self, v: i32) {
-        self.align(4);
-        self.0.extend(v.to_le_bytes());
-    }
-
-    pub fn u64(&mut self, v: u64) {
-        self.align(8);
-        self.0.extend(v.to_le_bytes());
+        self.u32(u32::from_le_bytes(v.to_le_bytes()));
     }
 
     pub fn bool(&mut self, v: bool) {
@@ -100,32 +82,33 @@ impl Writer {
 
     /// `s` and `o`.
     pub fn str(&mut self, v: &str) {
+        self.nul |= v.contains('\0');
         self.u32(len32(v.len()));
-        self.0.extend(v.as_bytes());
-        self.0.push(0);
+        self.buf.extend(v.as_bytes());
+        self.buf.push(0);
     }
 
     pub fn sig(&mut self, v: &str) {
-        self.0
+        self.buf
             .push(u8::try_from(v.len()).expect("signatures are constants"));
-        self.0.extend(v.as_bytes());
-        self.0.push(0);
+        self.buf.extend(v.as_bytes());
+        self.buf.push(0);
     }
 
     /// An array of elements aligned to `align` (8 for structs): length, padding, then the elements.
     pub fn array(&mut self, align: usize, elements: impl FnOnce(&mut Writer)) {
         self.u32(0);
-        let at = self.0.len() - 4;
+        let at = self.buf.len() - 4;
         self.align(align);
-        let start = self.0.len();
+        let start = self.buf.len();
         elements(self);
-        let len = len32(self.0.len() - start);
-        self.0[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        let len = len32(self.buf.len() - start);
+        self.buf[at..at + 4].copy_from_slice(&len.to_le_bytes());
     }
 
     /// `ay`.
     pub fn bytes(&mut self, v: &[u8]) {
-        self.array(1, |w| w.0.extend(v));
+        self.array(1, |w| w.buf.extend(v));
     }
 }
 
@@ -178,10 +161,6 @@ impl<'a> Reader<'a> {
         self.le().map(i32::from_le_bytes)
     }
 
-    pub fn u64(&mut self) -> Result<u64, DbusError> {
-        self.le().map(u64::from_le_bytes)
-    }
-
     pub fn bool(&mut self) -> Result<bool, DbusError> {
         match self.u32()? {
             0 => Ok(false),
@@ -192,8 +171,8 @@ impl<'a> Reader<'a> {
 
     fn text(&mut self, len: usize) -> Result<&'a str, DbusError> {
         let bytes = self.take(len)?;
-        if self.u8()? != 0 {
-            return Err(DbusError::Malformed("string without NUL"));
+        if self.u8()? != 0 || bytes.contains(&0) {
+            return Err(DbusError::Malformed("string without a single, final NUL"));
         }
         std::str::from_utf8(bytes).map_err(|_| DbusError::Malformed("string not UTF-8"))
     }
@@ -236,16 +215,25 @@ pub struct Call<'a> {
     pub member: &'a str,
 }
 
-fn method_call(serial: u32, call: &Call, signature: &str, body: &[u8]) -> Vec<u8> {
-    fn field(w: &mut Writer, code: u8, sig: &str, value: impl FnOnce(&mut Writer)) {
-        w.align(8);
-        w.u8(code);
-        w.sig(sig);
-        value(w);
-    }
-    let mut w = Writer(vec![b'l', METHOD_CALL, 0, 1]);
+/// One header field: code, signature and value, as a struct of a byte and a variant.
+fn field(w: &mut Writer, code: u8, sig: &str, value: impl FnOnce(&mut Writer)) {
+    w.align(8);
+    w.u8(code);
+    w.sig(sig);
+    value(w);
+}
+
+/// The serial is non-zero: the bus disconnects a client that sends serial 0.
+fn method_call(
+    serial: NonZeroU32,
+    call: &Call,
+    signature: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, DbusError> {
+    let mut w = Writer::default();
+    w.buf.extend([b'l', METHOD_CALL, 0, 1]);
     w.u32(len32(body.len()));
-    w.u32(serial);
+    w.u32(serial.get());
     w.array(8, |w| {
         field(w, PATH, "o", |w| w.str(call.path));
         field(w, INTERFACE, "s", |w| w.str(call.interface));
@@ -256,8 +244,8 @@ fn method_call(serial: u32, call: &Call, signature: &str, body: &[u8]) -> Vec<u8
         }
     });
     w.align(8);
-    w.0.extend(body);
-    w.0
+    w.buf.extend(body);
+    w.finish()
 }
 
 /// The header fields of a received message that a caller needs.
@@ -268,6 +256,20 @@ struct Header {
     error_name: Option<String>,
     member: Option<String>,
     signature: String,
+}
+
+/// Skips a header field the spec defines but this parser does not need, or a future one (to be ignored). All are
+/// basic types so far; a container-typed one is rejected rather than misread.
+fn skip_basic(r: &mut Reader, sig: &str) -> Result<(), DbusError> {
+    match sig {
+        "y" => r.u8().map(drop),
+        "n" | "q" => r.le::<2>().map(drop),
+        "b" | "i" | "u" | "h" => r.le::<4>().map(drop),
+        "x" | "t" | "d" => r.le::<8>().map(drop),
+        "s" | "o" => r.str().map(drop),
+        "g" => r.sig().map(drop),
+        _ => Err(DbusError::Malformed("container-typed header field")),
+    }
 }
 
 /// Total message length from the 16 fixed header bytes.
@@ -292,8 +294,12 @@ fn parse(msg: &[u8]) -> Result<(Header, &[u8]), DbusError> {
     if message_len(fixed)? != msg.len() {
         return Err(DbusError::Malformed("length mismatch"));
     }
+    let kind = msg[1];
+    if !(METHOD_CALL..=SIGNAL).contains(&kind) {
+        return Err(DbusError::Malformed("unknown message type"));
+    }
     let mut header = Header {
-        kind: msg[1],
+        kind,
         ..Header::default()
     };
     let mut r = Reader::new(msg);
@@ -302,16 +308,32 @@ fn parse(msg: &[u8]) -> Result<(Header, &[u8]), DbusError> {
     while !fields.is_empty() {
         fields.align(8)?;
         let code = fields.u8()?;
-        match (code, fields.sig()?) {
-            (REPLY_SERIAL, "u") => header.reply_serial = Some(fields.u32()?),
-            (ERROR_NAME, "s") => header.error_name = Some(fields.str()?.to_owned()),
-            (MEMBER, "s") => header.member = Some(fields.str()?.to_owned()),
-            (SIGNATURE, "g") => header.signature = fields.sig()?.to_owned(),
-            (_, "s" | "o") => drop(fields.str()?),
-            (_, "g") => drop(fields.sig()?),
-            (_, "u") => drop(fields.u32()?),
-            _ => return Err(DbusError::Malformed("unknown header field type")),
+        let sig = fields.sig()?;
+        let expected = match code {
+            0 => return Err(DbusError::Malformed("header field code 0")),
+            PATH => Some("o"),
+            INTERFACE | MEMBER | ERROR_NAME | DESTINATION | SENDER => Some("s"),
+            REPLY_SERIAL | UNIX_FDS => Some("u"),
+            SIGNATURE => Some("g"),
+            _ => None,
+        };
+        if expected.is_some_and(|e| e != sig) {
+            return Err(DbusError::Malformed("header field of the wrong type"));
         }
+        match code {
+            REPLY_SERIAL => header.reply_serial = Some(fields.u32()?),
+            ERROR_NAME => header.error_name = Some(fields.str()?.to_owned()),
+            MEMBER => header.member = Some(fields.str()?.to_owned()),
+            SIGNATURE => header.signature = fields.sig()?.to_owned(),
+            _ => skip_basic(&mut fields, sig)?,
+        }
+    }
+    // What callers rely on to match a reply to its call and to report an error.
+    if matches!(kind, METHOD_RETURN | ERROR) && header.reply_serial.is_none() {
+        return Err(DbusError::Malformed("reply without a reply serial"));
+    }
+    if kind == ERROR && header.error_name.is_none() {
+        return Err(DbusError::Malformed("error without a name"));
     }
     r.align(8)?;
     Ok((header, &msg[r.pos..]))
@@ -321,43 +343,36 @@ fn parse(msg: &[u8]) -> Result<(Header, &[u8]), DbusError> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A reply as the bus would send it; `error` makes it an error reply with that name.
-    fn reply(reply_serial: u32, error: Option<&str>, signature: &str, body: &[u8]) -> Vec<u8> {
-        let kind = if error.is_some() {
-            ERROR
-        } else {
-            METHOD_RETURN
-        };
-        let mut w = Writer(vec![b'l', kind, 0, 1]);
+    /// A message of type `kind` with serial 7, the header fields `fields` writes, and `body`.
+    fn message(kind: u8, fields: impl FnOnce(&mut Writer), body: &[u8]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.buf.extend([b'l', kind, 0, 1]);
         w.u32(len32(body.len()));
         w.u32(7);
-        w.array(8, |w| {
-            w.align(8);
-            w.u8(REPLY_SERIAL);
-            w.sig("u");
-            w.u32(reply_serial);
-            if let Some(name) = error {
-                w.align(8);
-                w.u8(ERROR_NAME);
-                w.sig("s");
-                w.str(name);
-            }
-            w.align(8);
-            w.u8(SIGNATURE);
-            w.sig("g");
-            w.sig(signature);
-        });
+        w.array(8, fields);
         w.align(8);
-        w.0.extend(body);
-        w.0
+        w.buf.extend(body);
+        w.finish().unwrap()
     }
 
-    /// A fake bus on the other end of `stream`: checks the auth, then answers each call (member, body) with
-    /// `answer`, which gets the call's serial. Returns the members called.
+    /// A reply as the bus would send it; `error` makes it an error reply with that name.
+    fn reply(reply_serial: u32, error: Option<&str>, signature: &str, body: &[u8]) -> Vec<u8> {
+        let kind = error.map_or(METHOD_RETURN, |_| ERROR);
+        let fields = |w: &mut Writer| {
+            field(w, REPLY_SERIAL, "u", |w| w.u32(reply_serial));
+            if let Some(name) = error {
+                field(w, ERROR_NAME, "s", |w| w.str(name));
+            }
+            field(w, SIGNATURE, "g", |w| w.sig(signature));
+        };
+        message(kind, fields, body)
+    }
+
+    /// An ERROR reply to `serial` with error `name` and a single `s` body, `message`.
     pub(crate) fn error_reply(serial: u32, name: &str, message: &str) -> Vec<u8> {
         let mut body = Writer::default();
         body.str(message);
-        reply(serial, Some(name), "s", &body.0)
+        reply(serial, Some(name), "s", &body.finish().unwrap())
     }
     /// Checked against python-jeepney 0.9's `new_method_call(...).serialise(serial=1)`.
     #[test]
@@ -375,7 +390,8 @@ pub(crate) mod tests {
             w.str(".");
             w.bool(true);
         });
-        let msg = method_call(1, &call, "ia(sb)", &body.0);
+        let serial = NonZeroU32::new(1).unwrap();
+        let msg = method_call(serial, &call, "ia(sb)", &body.finish().unwrap()).unwrap();
         let golden = concat!(
             "6c0100011400000001000000a400000001016f00190000002f6f72672f667265656465736b746f702f7265736f6c7665",
             "310000000000000002017300200000006f72672e667265656465736b746f702e7265736f6c7665312e4d616e61676572",
@@ -391,10 +407,8 @@ pub(crate) mod tests {
         assert_eq!(r.i32().unwrap(), 5);
         let mut domains = r.array(8).unwrap();
         domains.align(8).unwrap();
-        assert_eq!(
-            (domains.str().unwrap(), domains.bool().unwrap()),
-            (".", true)
-        );
+        assert_eq!(domains.str().unwrap(), ".");
+        assert!(domains.bool().unwrap());
         assert!(domains.is_empty() && r.is_empty());
     }
 
@@ -402,31 +416,80 @@ pub(crate) mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    fn reason<T: fmt::Debug>(result: Result<T, DbusError>) -> &'static str {
+        match result {
+            Err(DbusError::Malformed(reason)) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn parse_rejects_malformed_messages() {
         let good = error_reply(3, "org.example.Error", "no");
-        let (header, _) = parse(&good).unwrap();
+        let (header, body) = parse(&good).unwrap();
+        assert_eq!((header.kind, header.reply_serial), (ERROR, Some(3)));
         assert_eq!(header.error_name.as_deref(), Some("org.example.Error"));
-        let mut big_endian = good.clone();
+        assert_eq!(Reader::new(body).str().unwrap(), "no");
+        let (mut big_endian, mut huge) = (good.clone(), good.clone());
         big_endian[0] = b'B';
-        assert!(matches!(parse(&big_endian), Err(DbusError::Malformed(_))));
-        assert!(matches!(
-            parse(&good[..good.len() - 1]),
-            Err(DbusError::Malformed(_))
-        ));
-        let mut huge = good.clone();
         huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(
-            message_len(huge.first_chunk().unwrap()),
-            Err(DbusError::Malformed(_))
-        ));
-        assert!(matches!(
-            Reader::new(&[2, 0, 0, 0]).bool(),
-            Err(DbusError::Malformed(_))
-        ));
-        assert!(matches!(
-            Reader::new(&[1, 0, 0, 0, b'a', b'b']).str(),
-            Err(DbusError::Malformed(_))
-        ));
+        let mut nul = Writer::default();
+        nul.str("vpn.example.com\0.evil");
+        let got = [
+            reason(parse(&big_endian)),
+            reason(parse(&good[..good.len() - 1])),
+            reason(message_len(huge.first_chunk().unwrap())),
+            reason(Reader::new(&[2, 0, 0, 0]).bool()),
+            reason(Reader::new(&[1, 0, 0, 0, b'a', b'b']).str()),
+            reason(Reader::new(&[1, 0, 0, 0, 0, 0]).str()),
+            reason(nul.finish()),
+        ];
+        let want = [
+            "not a little-endian D-Bus 1 message",
+            "length mismatch",
+            "message too large",
+            "boolean not 0 or 1",
+            "string without a single, final NUL",
+            "string without a single, final NUL",
+            "string with a NUL byte",
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn parse_checks_header_fields() {
+        let malformed = |kind, fields: fn(&mut Writer)| reason(parse(&message(kind, fields, &[])));
+        let serial: fn(&mut Writer) = |w| field(w, REPLY_SERIAL, "u", |w| w.u32(3));
+        let got = [
+            malformed(0, serial),
+            malformed(5, serial),
+            malformed(METHOD_RETURN, |_| {}),
+            malformed(ERROR, serial),
+            malformed(METHOD_RETURN, |w| {
+                field(w, REPLY_SERIAL, "s", |w| w.str("3"))
+            }),
+            malformed(ERROR, |w| field(w, ERROR_NAME, "u", |w| w.u32(1))),
+            malformed(SIGNAL, |w| field(w, 0, "u", |w| w.u32(1))),
+            malformed(SIGNAL, |w| field(w, 200, "ay", |w| w.bytes(&[1]))),
+        ];
+        let want = [
+            "unknown message type",
+            "unknown message type",
+            "reply without a reply serial",
+            "error without a name",
+            "header field of the wrong type",
+            "header field of the wrong type",
+            "header field code 0",
+            "container-typed header field",
+        ];
+        assert_eq!(got, want);
+        // Unknown codes with basic types are skipped, as the spec asks.
+        let unknown = |w: &mut Writer| {
+            field(w, 200, "y", |w| w.u8(1));
+            field(w, 201, "b", |w| w.bool(true));
+            field(w, REPLY_SERIAL, "u", |w| w.u32(3));
+        };
+        let (header, _) = parse(&message(METHOD_RETURN, unknown, &[])).unwrap();
+        assert_eq!(header.reply_serial, Some(3));
     }
 }
