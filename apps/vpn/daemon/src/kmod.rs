@@ -1,11 +1,11 @@
 //! Kernel module loader (DESIGN §4). Loads the modules listed in `kmods/<uname -r>/deps.txt`, dependencies first,
-//! with `finit_module`. A release without a directory is "not supported"; nothing is ever force-loaded.
-//! `stock` dependencies must already be loaded for now; loading them from `/lib/modules` (with `.ko.zst`
-//! decompression) is task T9b.
+//! with `finit_module`: `shipped` ones from that directory, `stock` ones from `/lib/modules/<uname -r>/`. A release
+//! without a directory is "not supported"; nothing is ever force-loaded.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -14,8 +14,15 @@ use rm_common::paths::{is_plain_release, KMODS_DIR};
 
 pub const DEPS_FILE: &str = "deps.txt";
 const OSRELEASE: &str = "/proc/sys/kernel/osrelease";
+/// `finit_module` flag: the kernel decompresses the file itself. Absent from `libc`. The only flag the loader
+/// ever passes: `MODULE_INIT_IGNORE_MODVERSIONS` and `MODULE_INIT_IGNORE_VERMAGIC` (forcing) are never used.
+pub const MODULE_INIT_COMPRESSED_FILE: libc::c_uint = 4;
 /// The real list has under ten lines.
 const MAX_DEPS_SIZE: u64 = 16 * 1024;
+/// The stock `modules.dep` is a few hundred KiB.
+const MAX_MODULES_DEP_SIZE: u64 = 8 * 1024 * 1024;
+/// A decompressed stock module; the largest on the device are a few MiB.
+const MAX_MODULE_SIZE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum KmodError {
@@ -27,7 +34,7 @@ pub enum KmodError {
         path: PathBuf,
         source: io::Error,
     },
-    /// A malformed `deps.txt`, a stock dependency that is not loaded, or an unusable or unsafe file.
+    /// A malformed `deps.txt` or `modules.dep`, a missing stock module or dependency, or an unusable or unsafe file.
     Invalid { path: PathBuf, reason: String },
 }
 
@@ -74,14 +81,23 @@ fn invalid(path: &Path, reason: String) -> KmodError {
     }
 }
 
-/// The two kernel calls the loader makes; tests substitute a fake.
+/// The kernel calls the loader makes; tests substitute a fake.
 pub trait Kernel {
     /// `uname -r`.
     fn release(&self) -> io::Result<String>;
-    fn finit_module(&self, module: &File) -> io::Result<()>;
+    fn finit_module(&self, module: &File, flags: libc::c_uint) -> io::Result<()>;
+    /// Loads a module image from memory: the fallback for `.ko.zst` on kernels that cannot decompress.
+    fn init_module(&self, image: &[u8]) -> io::Result<()>;
 }
 
 pub struct SystemKernel;
+
+fn syscall_result(rc: libc::c_long) -> io::Result<()> {
+    match rc {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
 
 impl Kernel for SystemKernel {
     fn release(&self) -> io::Result<String> {
@@ -89,23 +105,26 @@ impl Kernel for SystemKernel {
         Ok(fs::read_to_string(OSRELEASE)?.trim_end().to_owned())
     }
 
-    /// Flags are always 0: `MODULE_INIT_IGNORE_MODVERSIONS` and `MODULE_INIT_IGNORE_VERMAGIC` (forcing) are
-    /// never used.
-    fn finit_module(&self, module: &File) -> io::Result<()> {
-        // syscall() is variadic and reads each argument as a long, so the fd and flags are passed as longs.
-        let fd = module.as_raw_fd() as libc::c_long;
-        // SAFETY: a valid fd, an empty NUL-terminated parameter string and no flags.
-        match unsafe { libc::syscall(libc::SYS_finit_module, fd, c"".as_ptr(), 0 as libc::c_long) }
-        {
-            0 => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        }
+    fn finit_module(&self, module: &File, flags: libc::c_uint) -> io::Result<()> {
+        // syscall() is variadic and reads each argument as a long, so the 32-bit values are widened explicitly.
+        let (fd, flags) = (module.as_raw_fd() as libc::c_long, flags as libc::c_long);
+        // SAFETY: a valid fd, an empty NUL-terminated parameter string and plain flags.
+        syscall_result(unsafe { libc::syscall(libc::SYS_finit_module, fd, c"".as_ptr(), flags) })
+    }
+
+    fn init_module(&self, image: &[u8]) -> io::Result<()> {
+        let len = image.len() as libc::c_long;
+        // SAFETY: `image` is valid for `len` bytes during the call; an empty NUL-terminated parameter string.
+        syscall_result(unsafe {
+            libc::syscall(libc::SYS_init_module, image.as_ptr(), len, c"".as_ptr())
+        })
     }
 }
 
 /// Where the loader looks. [`Default`] gives the device paths.
 pub struct ModuleRoots {
     pub kmods: PathBuf,
+    pub lib_modules: PathBuf,
     /// `/sys/module`: a directory per loaded (and some built-in) module.
     pub sys_module: PathBuf,
 }
@@ -114,6 +133,7 @@ impl Default for ModuleRoots {
     fn default() -> Self {
         ModuleRoots {
             kmods: PathBuf::from(KMODS_DIR),
+            lib_modules: PathBuf::from("/lib/modules"),
             sys_module: PathBuf::from("/sys/module"),
         }
     }
@@ -176,6 +196,18 @@ fn open_trusted(root: &Path, path: &Path) -> Result<File, KmodError> {
     Ok(file)
 }
 
+fn read_limited(root: &Path, path: &Path, max: u64) -> Result<String, KmodError> {
+    let mut text = String::new();
+    open_trusted(root, path)?
+        .take(max + 1)
+        .read_to_string(&mut text)
+        .map_err(io_err("read", path))?;
+    if text.len() as u64 > max {
+        return Err(invalid(path, format!("larger than {max} bytes")));
+    }
+    Ok(text)
+}
+
 /// Parses `deps.txt` as written by `apps/vpn/kmods/kmods.py`: `# comment` lines and `shipped|stock <name>`.
 pub fn parse_deps(text: &str, path: &Path) -> Result<Vec<(Source, String)>, KmodError> {
     let mut out: Vec<(Source, String)> = Vec::new();
@@ -208,6 +240,115 @@ pub fn parse_deps(text: &str, path: &Path) -> Result<Vec<(Source, String)>, Kmod
     Ok(out)
 }
 
+/// A `modules.dep` path such as `kernel/lib/crypto/libchacha.ko.zst` -> (normalized name, suffix after `.ko`).
+fn dep_entry(module: &str) -> Option<(String, &str)> {
+    let (stem, ext) = module.rsplit('/').next()?.split_once(".ko")?;
+    Some((normalize(stem), ext))
+}
+
+/// `modules.dep`, read once: normalized module name -> (relative path, normalized names of its dependencies).
+type StockIndex = HashMap<String, (String, Vec<String>)>;
+
+fn stock_index(lib_modules: &Path, dep_path: &Path) -> Result<StockIndex, KmodError> {
+    let mut index = StockIndex::new();
+    for line in read_limited(lib_modules, dep_path, MAX_MODULES_DEP_SIZE)?.lines() {
+        let (module, deps) = line.split_once(':').unwrap_or((line, ""));
+        if let Some((name, _)) = dep_entry(module) {
+            let deps = deps
+                .split_whitespace()
+                .filter_map(|d| Some(dep_entry(d)?.0));
+            index.insert(name, (module.to_owned(), deps.collect()));
+        }
+    }
+    Ok(index)
+}
+
+/// The path of a stock module relative to `/lib/modules/<release>/`. T3 only lists `stock` modules that are `=m`
+/// in the stock config, so they are never built in. `seen` holds the modules handled before this one: a dependency
+/// missing from it would make `finit_module` fail with a vague unknown-symbol error.
+fn find_stock(
+    index: &StockIndex,
+    dep_path: &Path,
+    name: &str,
+    seen: &[String],
+) -> Result<PathBuf, KmodError> {
+    let err = |reason: String| Err(invalid(dep_path, reason));
+    let Some((module, deps)) = index.get(&normalize(name)) else {
+        return err(format!("stock module {name} is not listed"));
+    };
+    // modules.dep is written by depmod on the read-only root; still, stay inside the directory.
+    if module.starts_with('/') || module.split('/').any(|c| c == "..") {
+        return err(format!("entry for {name} leaves the directory"));
+    }
+    let ext = dep_entry(module).map_or("", |(_, ext)| ext);
+    if !matches!(ext, "" | ".zst") {
+        return err(format!(
+            "stock module {name} uses unsupported compression {ext:?}"
+        ));
+    }
+    if let Some(dep) = deps.iter().find(|d| !seen.contains(d)) {
+        return err(format!(
+            "{name} needs {dep}, which deps.txt does not load before it"
+        ));
+    }
+    Ok(PathBuf::from(module))
+}
+
+/// Decompresses a `.ko.zst` (a single zstd frame) and verifies the frame checksum, which ruzstd computes but does
+/// not compare itself. Reads from the start of the file whatever its offset.
+fn decompress_zst(mut file: &File, path: &Path) -> Result<Vec<u8>, KmodError> {
+    let bad = |reason: String| Err(invalid(path, format!("zstd: {reason}")));
+    file.rewind().map_err(io_err("read", path))?;
+    let mut decoder = match ruzstd::decoding::StreamingDecoder::new(file) {
+        Ok(decoder) => decoder,
+        Err(e) => return bad(e.to_string()),
+    };
+    let mut image = Vec::new();
+    if let Err(e) = (&mut decoder)
+        .take(MAX_MODULE_SIZE + 1)
+        .read_to_end(&mut image)
+    {
+        return bad(e.to_string());
+    }
+    if image.len() as u64 > MAX_MODULE_SIZE {
+        return bad(format!("decompresses to more than {MAX_MODULE_SIZE} bytes"));
+    }
+    let (mut rest, frame) = decoder.into_parts();
+    if !frame.is_finished() {
+        return bad("truncated frame".into());
+    }
+    // kbuild's `zstd` always writes the checksum, so a frame without one is refused too.
+    match (
+        frame.get_checksum_from_data(),
+        frame.get_calculated_checksum(),
+    ) {
+        (Some(stored), Some(computed)) if stored == computed => {}
+        (None, _) => return bad("frame has no checksum".into()),
+        _ => return bad("checksum mismatch".into()),
+    }
+    if rest.read(&mut [0]).map_err(io_err("read", path))? != 0 {
+        return bad("data after the frame".into());
+    }
+    Ok(image)
+}
+
+fn load_file(kernel: &impl Kernel, root: &Path, path: &Path) -> Result<Outcome, KmodError> {
+    let file = open_trusted(root, path)?;
+    let zst = path.to_string_lossy().ends_with(".zst");
+    let mut result = kernel.finit_module(&file, if zst { MODULE_INIT_COMPRESSED_FILE } else { 0 });
+    if zst && matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP)) {
+        // Built without CONFIG_MODULE_DECOMPRESS: decompress here and pass the image, as libkmod does. No memfd,
+        // so the image never exists as a file another process could reach.
+        result = kernel.init_module(&decompress_zst(&file, path)?);
+    }
+    match result {
+        Ok(()) => Ok(Outcome::Loaded),
+        // Loaded between the /sys/module check and the call, e.g. by a parallel modprobe.
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(Outcome::AlreadyLoaded),
+        Err(e) => Err(io_err("load", path)(e)),
+    }
+}
+
 /// Loads every module for the running kernel, dependencies first, and stops at the first failure. Modules that are
 /// already loaded are skipped, so calling this again (e.g. after the VPN was turned off and on) is harmless.
 pub fn load_modules(
@@ -226,41 +367,30 @@ pub fn load_modules(
     }
     let dir = roots.kmods.join(&release);
     let deps_path = dir.join(DEPS_FILE);
-    let file = match open_trusted(&roots.kmods, &deps_path) {
+    let deps = match read_limited(&roots.kmods, &deps_path, MAX_DEPS_SIZE) {
         Err(KmodError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             return Err(not_supported());
         }
-        other => other?,
+        other => parse_deps(&other?, &deps_path)?,
     };
-    let mut text = String::new();
-    file.take(MAX_DEPS_SIZE + 1)
-        .read_to_string(&mut text)
-        .map_err(io_err("read", &deps_path))?;
-    if text.len() as u64 > MAX_DEPS_SIZE {
-        return Err(invalid(
-            &deps_path,
-            format!("larger than {MAX_DEPS_SIZE} bytes"),
-        ));
-    }
+    let release_dir = roots.lib_modules.join(&release);
+    let dep_path = release_dir.join("modules.dep");
 
-    let mut done = Vec::new();
-    for (source, name) in parse_deps(&text, &deps_path)? {
+    let (mut done, mut seen, mut index) = (Vec::new(), Vec::new(), None);
+    for (source, name) in deps {
         let outcome = if fs::symlink_metadata(roots.sys_module.join(normalize(&name))).is_ok() {
             Outcome::AlreadyLoaded
-        } else if source == Source::Stock {
-            return Err(invalid(
-                &deps_path,
-                format!("stock module {name} is not loaded (load it with modprobe)"),
-            ));
+        } else if source == Source::Shipped {
+            load_file(kernel, &roots.kmods, &dir.join(format!("{name}.ko")))?
         } else {
-            let path = dir.join(format!("{name}.ko"));
-            match kernel.finit_module(&open_trusted(&roots.kmods, &path)?) {
-                Ok(()) => Outcome::Loaded,
-                // Loaded between the /sys/module check and the call, e.g. by a parallel modprobe.
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Outcome::AlreadyLoaded,
-                Err(e) => return Err(io_err("load", &path)(e)),
-            }
+            let index = match index {
+                Some(ref index) => index,
+                None => index.insert(stock_index(&roots.lib_modules, &dep_path)?),
+            };
+            let path = release_dir.join(find_stock(index, &dep_path, &name, &seen)?);
+            load_file(kernel, &roots.lib_modules, &path)?
         };
+        seen.push(normalize(&name));
         done.push((name, outcome));
     }
     Ok(done)
@@ -273,26 +403,20 @@ mod tests {
     use std::cell::RefCell;
     use std::os::unix::fs::{symlink, FileExt, PermissionsExt};
 
-    /// Records each load by the file's content; test modules contain their own name. A load creates the module's
-    /// `/sys/module` entry, like the kernel.
+    /// Records each load as (content, flags), flags `None` for `init_module`; test modules contain their own name.
+    /// A load creates the module's `/sys/module` entry, like the kernel.
     struct FakeKernel {
         release: String,
+        decompresses: bool,
         fail: Option<(&'static str, i32)>,
         sys_module: PathBuf,
-        calls: RefCell<Vec<String>>,
+        calls: RefCell<Vec<(String, Option<libc::c_uint>)>>,
     }
 
-    impl Kernel for FakeKernel {
-        fn release(&self) -> io::Result<String> {
-            Ok(self.release.clone())
-        }
-
-        fn finit_module(&self, module: &File) -> io::Result<()> {
-            // Like the kernel, read from offset 0 without moving the file offset.
-            let mut bytes = vec![0; module.metadata()?.len() as usize];
-            module.read_exact_at(&mut bytes, 0)?;
-            let content = String::from_utf8_lossy(&bytes).into_owned();
-            self.calls.borrow_mut().push(content.clone());
+    impl FakeKernel {
+        fn load(&self, image: &[u8], flags: Option<libc::c_uint>) -> io::Result<()> {
+            let content = String::from_utf8_lossy(image).into_owned();
+            self.calls.borrow_mut().push((content.clone(), flags));
             if let Some((_, errno)) = self.fail.filter(|(name, _)| *name == content) {
                 return Err(io::Error::from_raw_os_error(errno));
             }
@@ -300,25 +424,61 @@ mod tests {
         }
     }
 
+    impl Kernel for FakeKernel {
+        fn release(&self) -> io::Result<String> {
+            Ok(self.release.clone())
+        }
+
+        fn finit_module(&self, module: &File, flags: libc::c_uint) -> io::Result<()> {
+            if flags & MODULE_INIT_COMPRESSED_FILE == 0 {
+                // Like the kernel, read from offset 0 without moving the file offset.
+                let mut bytes = vec![0; module.metadata()?.len() as usize];
+                module.read_exact_at(&mut bytes, 0)?;
+                self.load(&bytes, Some(flags))
+            } else if self.decompresses {
+                let image = decompress_zst(module, Path::new("fake")).map_err(io::Error::other)?;
+                self.load(&image, Some(flags))
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            }
+        }
+
+        fn init_module(&self, image: &[u8]) -> io::Result<()> {
+            self.load(image, None)
+        }
+    }
+
+    fn zst(data: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
     const RELEASE: &str = "6.12.49+git-imx8mm-ferrari-geadc2c7b4701";
 
-    /// A device-like tree: kmods/<release>/ with deps.txt and shipped .ko files; the stock libchacha is loaded.
+    /// A device-like tree: kmods/<release>/ with deps.txt and shipped .ko files, /lib/modules/<release>/ with
+    /// libchacha as .ko.zst and poly1305 (which needs libchacha) as a plain .ko.
     fn tree(tmp: &TempDir) -> (ModuleRoots, FakeKernel) {
         let roots = ModuleRoots {
             kmods: tmp.0.join("kmods"),
+            lib_modules: tmp.0.join("lib-modules"),
             sys_module: tmp.0.join("sys-module"),
         };
         let kdir = roots.kmods.join(RELEASE);
-        for d in [&kdir, &roots.sys_module.join("libchacha")] {
+        let crypto = roots.lib_modules.join(RELEASE).join("kernel/lib/crypto");
+        for d in [&kdir, &crypto, &roots.sys_module] {
             fs::create_dir_all(d).unwrap();
         }
-        let deps = "# Load order.\nstock libchacha\nshipped udp_tunnel\nshipped wireguard\n";
+        let deps = "# Load order.\nstock libchacha\nstock poly1305\nshipped udp_tunnel\nshipped wireguard\n";
         fs::write(kdir.join(DEPS_FILE), deps).unwrap();
         for name in ["udp_tunnel", "wireguard", "tun"] {
             fs::write(kdir.join(format!("{name}.ko")), name).unwrap();
         }
+        fs::write(crypto.join("libchacha.ko.zst"), zst(b"libchacha")).unwrap();
+        fs::write(crypto.join("poly1305.ko"), "poly1305").unwrap();
+        let dep = "kernel/lib/crypto/libchacha.ko.zst:\nkernel/lib/crypto/poly1305.ko: kernel/lib/crypto/libchacha.ko.zst\n";
+        fs::write(roots.lib_modules.join(RELEASE).join("modules.dep"), dep).unwrap();
         let kernel = FakeKernel {
             release: RELEASE.into(),
+            decompresses: true,
             fail: None,
             sys_module: roots.sys_module.clone(),
             calls: RefCell::new(Vec::new()),
@@ -338,18 +498,59 @@ mod tests {
         let tmp = TempDir::new("kmod-order");
         let (roots, kernel) = tree(&tmp);
         let done = load_modules(&roots, &kernel).unwrap();
+        let order = ["libchacha", "poly1305", "udp_tunnel", "wireguard"];
         let names: Vec<_> = done.iter().map(|(n, o)| (n.as_str(), *o)).collect();
-        let expected = [
-            ("libchacha", Outcome::AlreadyLoaded),
-            ("udp_tunnel", Outcome::Loaded),
-            ("wireguard", Outcome::Loaded),
-        ];
-        assert_eq!(names, expected);
-        assert_eq!(*kernel.calls.borrow(), ["udp_tunnel", "wireguard"]);
+        assert_eq!(names, order.map(|n| (n, Outcome::Loaded)));
+        // Only the .ko.zst gets the decompression flag; never a force flag.
+        let calls = kernel.calls.borrow().clone();
+        let expected = order.map(|n| (n.to_string(), Some(if n == "libchacha" { 4 } else { 0 })));
+        assert_eq!(calls, expected);
 
         let done = load_modules(&roots, &kernel).unwrap();
-        assert_eq!(kernel.calls.borrow().len(), 2);
+        assert_eq!(kernel.calls.borrow().len(), calls.len());
         assert!(done.iter().all(|(_, o)| *o == Outcome::AlreadyLoaded));
+    }
+
+    #[test]
+    fn kernel_without_zstd_support_gets_the_image_decompressed() {
+        let tmp = TempDir::new("kmod-no-zstd");
+        let (roots, mut kernel) = tree(&tmp);
+        kernel.decompresses = false;
+        let done = load_modules(&roots, &kernel).unwrap();
+        assert!(done.iter().all(|(_, o)| *o == Outcome::Loaded));
+        let calls = kernel.calls.borrow();
+        let expected = [
+            ("libchacha", None),
+            ("poly1305", Some(0)),
+            ("udp_tunnel", Some(0)),
+        ];
+        assert_eq!(calls[..3], expected.map(|(n, f)| (n.to_string(), f)));
+    }
+
+    #[test]
+    fn bad_zstd_images_are_refused() {
+        let tmp = TempDir::new("kmod-bad-zstd");
+        let (roots, mut kernel) = tree(&tmp);
+        kernel.decompresses = false;
+        let path = roots
+            .lib_modules
+            .join(RELEASE)
+            .join("kernel/lib/crypto/libchacha.ko.zst");
+        let good = zst(b"libchacha");
+        let mut corrupt = good.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        let cases = [
+            (b"libchacha".to_vec(), "zstd: "),
+            (good[..good.len() - 6].to_vec(), "zstd: "),
+            (corrupt, "checksum mismatch"),
+            ([&good[..], &good[..]].concat(), "data after the frame"),
+        ];
+        for (data, want) in cases {
+            fs::write(&path, data).unwrap();
+            let reason = invalid_reason(load_modules(&roots, &kernel).unwrap_err());
+            assert!(reason.contains(want), "{reason}");
+        }
+        assert!(kernel.calls.borrow().is_empty());
     }
 
     #[test]
@@ -374,28 +575,44 @@ mod tests {
         let (roots, mut kernel) = tree(&tmp);
         kernel.fail = Some(("udp_tunnel", libc::ENOEXEC));
         let err = load_modules(&roots, &kernel).unwrap_err();
-        let ko = |p: &Path| p.ends_with("udp_tunnel.ko");
         assert!(
-            matches!(&err, KmodError::Io { op: "load", path, .. } if ko(path)),
+            matches!(&err, KmodError::Io { op: "load", path, .. } if path.ends_with("udp_tunnel.ko")),
             "{err}"
         );
-        assert_eq!(*kernel.calls.borrow(), ["udp_tunnel"]);
+        assert!(kernel.calls.borrow().iter().all(|(c, _)| c != "wireguard"));
 
         kernel.fail = Some(("udp_tunnel", libc::EEXIST));
         let done = load_modules(&roots, &kernel).unwrap();
-        assert_eq!(done[1], ("udp_tunnel".into(), Outcome::AlreadyLoaded));
+        assert_eq!(done[2], ("udp_tunnel".into(), Outcome::AlreadyLoaded));
     }
 
     #[test]
-    fn stock_module_that_is_not_loaded_is_named() {
+    fn bad_stock_entries_are_named() {
         let tmp = TempDir::new("kmod-stock");
         let (roots, kernel) = tree(&tmp);
-        fs::remove_dir(roots.sys_module.join("libchacha")).unwrap();
-        let reason = invalid_reason(load_modules(&roots, &kernel).unwrap_err());
-        assert!(
-            reason.contains("stock module libchacha is not loaded"),
-            "{reason}"
-        );
+        let deps = roots.kmods.join(RELEASE).join(DEPS_FILE);
+        let dep = roots.lib_modules.join(RELEASE).join("modules.dep");
+        let cases = [
+            ("nosuch", "a.ko:", "stock module nosuch is not listed"),
+            (
+                "poly1305",
+                "k/poly1305.ko: k/libchacha.ko",
+                "poly1305 needs libchacha, which",
+            ),
+            ("poly1305", "../k/poly1305.ko:", "leaves the directory"),
+            ("poly1305", "/k/poly1305.ko:", "leaves the directory"),
+            (
+                "poly1305",
+                "k/poly1305.ko.xz:",
+                "unsupported compression \".xz\"",
+            ),
+        ];
+        for (name, dep_text, want) in cases {
+            fs::write(&deps, format!("stock {name}\n")).unwrap();
+            fs::write(&dep, dep_text).unwrap();
+            let reason = invalid_reason(load_modules(&roots, &kernel).unwrap_err());
+            assert!(reason.contains(want), "{reason}");
+        }
         assert!(kernel.calls.borrow().is_empty());
     }
 
@@ -404,9 +621,23 @@ mod tests {
         let tmp = TempDir::new("kmod-trust");
         let (roots, kernel) = tree(&tmp);
         let kdir = roots.kmods.join(RELEASE);
-        fs::write(kdir.join(DEPS_FILE), "shipped tun\n").unwrap();
+        let lib = roots.lib_modules.join(RELEASE);
         let chmod = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
-        for (path, mode) in [(kdir.join("tun.ko"), 0o644), (kdir.clone(), 0o755)] {
+        let untrusted = [
+            (lib.join("modules.dep"), 0o644),
+            (lib.join("kernel/lib/crypto/libchacha.ko.zst"), 0o644),
+            (lib.clone(), 0o755),
+            (roots.lib_modules.clone(), 0o755),
+            (kdir.join("tun.ko"), 0o644),
+            (kdir.clone(), 0o755),
+        ];
+        for (path, mode) in untrusted {
+            let deps = if path.starts_with(&kdir) {
+                "shipped tun\n"
+            } else {
+                "stock libchacha\n"
+            };
+            fs::write(kdir.join(DEPS_FILE), deps).unwrap();
             chmod(&path, 0o777);
             let reason = invalid_reason(load_modules(&roots, &kernel).unwrap_err());
             assert!(reason.contains("writable by group/others"), "{reason}");
