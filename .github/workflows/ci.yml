@@ -2,11 +2,8 @@ name: ci
 
 # Security notes, see docs/HANDOVER.md section 1.3 (public repository):
 # - Never switch this to pull_request_target and never check out PR code from a fork with secrets.
-# - On pull_request events GitHub runs the workflow file from the PR itself, so a fork PR can edit
-#   this file. The `runner` routing and the guard step below only protect against honest PRs and
-#   are NOT a security boundary. The real controls are the repository setting "Require approval for
-#   all outside collaborators" and keeping the self-hosted runners in a runner group limited to this
-#   repository, ephemeral or VM-isolated.
+# - All jobs run on GitHub-hosted runners (fresh VM per job, nothing persistent). Keep the repository
+#   setting "Require approval for all outside collaborators" on, so fork PRs still need a maintainer's OK.
 on:
   push:
     branches: [main]
@@ -21,7 +18,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Pinned by version and digest so self-hosted and GitHub-hosted runs use the same toolchain, and a
+  # Pinned by version and digest so every run uses the same toolchain, and a
   # new stable release cannot break `clippy -D warnings` without a code change. Update both
   # `rust-version` in Cargo.toml and this tag together.
   RUST_IMAGE: rust:1.100.1@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539
@@ -30,33 +27,13 @@ env:
   # job's own cleanup), so one job never removes the containers of a parallel job.
   RUN_LABEL: ci.run=${{ github.run_id }}-${{ github.run_attempt }}
   JOB_LABEL: ci.job=${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-  IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
 
 jobs:
-  # Routes honest fork PRs to GitHub-hosted runners (no secrets, nothing persistent). The job names
-  # stay the same either way, so required status checks are satisfied in both cases.
-  runner:
-    runs-on: ubuntu-latest
-    outputs:
-      labels: ${{ steps.pick.outputs.labels }}
-    steps:
-      - id: pick
-        run: |
-          if [ "$IS_FORK" = "true" ]; then
-            echo 'labels=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'labels=["self-hosted","local-hosted"]' >> "$GITHUB_OUTPUT"
-          fi
-
   # fmt, clippy and tests share one job, so the workspace is compiled once.
   check:
-    needs: runner
-    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: refuse fork PRs on self-hosted runners
-        if: runner.environment == 'self-hosted' && env.IS_FORK == 'true'
-        run: echo "fork PRs must not run on self-hosted runners" && exit 1
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -76,13 +53,9 @@ jobs:
   # Device binaries are static aarch64 musl. `cargo check` needs no cross linker, so this catches
   # target-specific compile errors early. The linked build is added with the first binary crate (T13).
   musl-check:
-    needs: runner
-    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: refuse fork PRs on self-hosted runners
-        if: runner.environment == 'self-hosted' && env.IS_FORK == 'true'
-        run: echo "fork PRs must not run on self-hosted runners" && exit 1
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -100,13 +73,9 @@ jobs:
   # Unit tests of the kernel module build checks (config diff guard, vermagic, load order, symbol CRCs). The build
   # itself needs the SDK and runs in its own workflow (T4).
   kmods-test:
-    needs: runner
-    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: refuse fork PRs on self-hosted runners
-        if: runner.environment == 'self-hosted' && env.IS_FORK == 'true'
-        run: echo "fork PRs must not run on self-hosted runners" && exit 1
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -120,13 +89,12 @@ jobs:
         if: always()
         run: sh tools/ci-cleanup.sh "$JOB_LABEL"
 
-  # Catches containers a cancelled or crashed job left behind. Docker state is per host, so this
-  # only helps when it runs on the same host as that job. Ephemeral runners remove the rest.
-  # It is skipped when the `runner` job failed, because then there are no labels to run on.
+  # Removes labelled containers of this run. Each hosted runner is a fresh VM, so this is a safety net
+  # for the job's own Docker state; the VM itself is discarded after the job.
   cleanup:
-    needs: [runner, check, musl-check, kmods-test]
-    if: always() && needs.runner.result == 'success'
-    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    needs: [check, musl-check, kmods-test]
+    if: always()
+    runs-on: ubuntu-latest
     steps:
       - name: remove leftover containers of this run
         run: docker ps -aq --filter "label=$RUN_LABEL" | xargs -r docker rm -f

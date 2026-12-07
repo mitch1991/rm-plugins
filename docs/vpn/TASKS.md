@@ -12,8 +12,8 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 - Nothing private in the repo (see [HANDOVER.md](../HANDOVER.md) §1.1). Test keys are generated at test time.
 - Rust code: `cargo fmt`, `cargo clippy -D warnings`, `cargo test` pass. Device binaries are static
   `aarch64-unknown-linux-musl`.
-- CI runs on self-hosted runners labelled `[self-hosted, local-hosted]` (Docker available), following the security
-  and cleanup rules in [HANDOVER.md](../HANDOVER.md) §1.3. In short: no fork PRs on these runners. **Every job that
+- CI runs on GitHub-hosted runners (`ubuntu-latest`, Docker available), following the security
+  and cleanup rules in [HANDOVER.md](../HANDOVER.md) §1.3. In short: no secrets for fork PRs. **Every job that
   creates resources ends with an `if: always()` cleanup step**, which removes its build trees and only the Docker
   resources labelled with the run ID. Every workflow also ends with an `if: always()` cleanup job for anything a
   cancelled job left behind.
@@ -154,4 +154,4 @@ followed by repair. Results go in `SPIKE.md` / release notes.
 | Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. nftables over netlink can be evaluated in T19 for the remaining gaps. |
 | Recovery path | The kill switch never blocks `usb0`, and `rm-vpn` over USB SSH is always the recovery path | After an update both xovi and the unit are gone, so the UI can't repair itself |
 | `rm-vpn.so` language | C++/Qt (everything else Rust) | Registering a QML type needs Qt's C++ API |
-| CI | `[self-hosted, local-hosted]`, Docker builds, no fork PRs, run-labelled `always()` cleanup per job + final job | Maintainer's runners in a public repo (HANDOVER §1.3) |
+| CI | `ubuntu-latest`, Docker builds, run-labelled `always()` cleanup per job + final job | Switched from self-hosted runners (HANDOVER §1.3) |
