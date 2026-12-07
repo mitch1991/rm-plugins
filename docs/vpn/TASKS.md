@@ -115,7 +115,9 @@ counters for status.
 
 **T11 Routing and DNS.** Host route to the endpoint through the current gateway, `0.0.0.0/1` + `128.0.0.0/1`, IPv6
 `::/1` + `8000::/1` or IPv6 blocked. DNS on `wg0` with `~.` through the systemd-resolved D-Bus API. Each change is
-written to the journal first, so teardown, including after a crash, restores the exact previous state.
+written to the journal first, so teardown, including after a crash, restores the exact previous state. Split
+because of the PR size limit: T11 the routes (`route.rs`, every route tagged with the daemon's own protocol number
+so a delete never removes someone else's route), T11b the journaled teardown, T11c DNS through systemd-resolved.
 
 **T12 Events.** rtnetlink watcher: on a gateway or link change, re-point the endpoint route, and look up a hostname
 endpoint again through the uplink (DESIGN §8). Kill switch `blackhole` routes. logind sleep/resume: re-apply

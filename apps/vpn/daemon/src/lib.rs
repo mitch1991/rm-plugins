@@ -5,5 +5,6 @@ pub mod keys;
 pub mod kmod;
 pub mod netlink;
 pub mod profile;
+pub mod route;
 pub mod store;
 pub mod wg;
