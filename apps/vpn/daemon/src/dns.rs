@@ -113,7 +113,14 @@ impl Resolved {
     }
 
     /// Looks up `name` on link `ifindex` only, the physical uplink (DESIGN §8): the tunnel's DNS is not asked, and
-    /// the answer is the one that network gives. The addresses come in resolved's order.
+    /// the answer is the one that network gives. Returns at least one address, of either family in resolved's
+    /// order: the caller picks one its uplink can reach.
+    ///
+    /// Known limits (DESIGN §8): resolved then uses only that link's servers, never the global ones, so a network
+    /// manager that puts the DHCP servers in the global scope makes every lookup fail. While the kill switch is on,
+    /// a server outside the local subnet matches its `blackhole` `/1` routes and the query is dropped. Either way
+    /// the error is not fatal: the last known address stays in use. A lookup that outlasts the bus deadline is an
+    /// `Io` timeout and reconnects the bus next time, because the stream may stop mid-message.
     pub fn resolve_hostname(&mut self, ifindex: u32, name: &str) -> Result<Vec<IpAddr>, DbusError> {
         let ifindex = link(ifindex).map_err(DbusError::InvalidArgument)?;
         let reply = self.call("ResolveHostname", "isit", |w| {
@@ -148,7 +155,13 @@ fn addresses(reply: &Reply) -> Result<Vec<IpAddr>, DbusError> {
         };
         out.push(ip);
     }
-    Ok(out)
+    // resolved answers a name without addresses with an error; an empty success would be a misread reply.
+    match out.is_empty() {
+        true => Err(DbusError::Malformed(
+            "ResolveHostname reply without addresses",
+        )),
+        false => Ok(out),
+    }
 }
 
 /// The arguments of [`Resolved::set_link`], checked before anything is sent (or journaled) and returned as the
@@ -297,6 +310,7 @@ mod tests {
                     let entries = [(libc::AF_INET, &[198, 51, 100][..])];
                     reply(serial, None, "a(iiay)st", &addresses_body(&entries))
                 }
+                "empty.example.org" => reply(serial, None, "a(iiay)st", &addresses_body(&[])),
                 "odd.example.org" => reply(serial, None, "s", &addresses_body(&[])[4..]),
                 _ => error_reply(serial, "org.freedesktop.resolve1.NoSuchRR", "no such name"),
             }
@@ -307,7 +321,7 @@ mod tests {
             "2001:db8::1".parse().unwrap(),
         ];
         assert_eq!(found, want);
-        for name in ["short.example.org", "odd.example.org"] {
+        for name in ["short.example.org", "empty.example.org", "odd.example.org"] {
             let err = resolved.resolve_hostname(3, name).unwrap_err();
             assert!(matches!(err, DbusError::Malformed(_)), "{name}: {err}");
         }
@@ -321,6 +335,6 @@ mod tests {
             "nothing sent"
         );
         drop(resolved);
-        assert_eq!(members().len(), 5, "Hello and four lookups");
+        assert_eq!(members().len(), 6, "Hello and five lookups");
     }
 }

@@ -15,7 +15,7 @@ use crate::netlink::{attrs, malformed, Message, NetlinkError, Socket};
 
 // <linux/rtnetlink.h>. `libc` lacks some of these on musl.
 const RTA_DST: u16 = 1;
-const RTA_OIF: u16 = 4;
+pub(crate) const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_MULTIPATH: u16 = 9;

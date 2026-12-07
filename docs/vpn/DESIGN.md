@@ -174,7 +174,10 @@ The VPN changes state **only** when the user taps the quick settings toggle, use
 - A hostname endpoint is resolved before the tunnel comes up and again on every gateway or link change. The lookup
   goes **through the physical uplink**, not the tunnel: systemd-resolved `ResolveHostname` with the uplink's
   ifindex. Until a new lookup succeeds, the last known IP stays in use. A new IP replaces the old host route
-  through the journal.
+  through the journal. Known limits, to check on the device (T21): with an ifindex, resolved asks only that link's
+  servers, never the global ones; and with the kill switch on, a DNS server outside the Wi-Fi subnet matches the
+  `blackhole` `/1` routes, so the lookup fails and the last known IP stays. If either bites, a host route to the
+  uplink's DNS servers (like the endpoint route) is the planned fix.
 - Teardown restores the previous routes and DNS exactly, including after a daemon crash (state journal).
 
 ## 9. Persistence and software updates

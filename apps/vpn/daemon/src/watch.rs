@@ -7,7 +7,7 @@ use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use crate::netlink::{attrs, malformed, messages, retry, NetlinkError};
-use crate::route::{PROTOCOL, RTA_TABLE, RT_TABLE_MAIN};
+use crate::route::{PROTOCOL, RTA_OIF, RTA_TABLE, RT_TABLE_MAIN};
 
 const OP: &str = "watch links and routes";
 // <linux/rtnetlink.h> multicast groups as `nl_groups` bits; `libc` lacks some of these on musl.
@@ -25,10 +25,14 @@ const IFLA_WIRELESS: u16 = 11;
 const RTM_F_CLONED: u32 = 0x200;
 /// A link message with all its statistics fits easily; a larger one is not parsed but still counts as a change.
 const RECV_BUF: usize = 32 * 1024;
+/// Socket receive queue, as `ip monitor` sizes it: a roam or the `wg0` setup sends a burst of link and route events,
+/// and an overrun, though handled, costs an extra wake-up. The kernel caps it at `rmem_max`.
+const RECV_QUEUE: libc::c_int = 256 * 1024;
 
 pub struct Watcher {
     fd: OwnedFd,
     buf: Vec<u8>,
+    tunnel: Option<u32>,
 }
 
 impl Watcher {
@@ -43,6 +47,19 @@ impl Watcher {
         .map_err(io_err("socket"))?;
         // SAFETY: `fd` is a fresh descriptor that nothing else owns.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        let queue = (&RECV_QUEUE as *const libc::c_int).cast();
+        // SAFETY: `queue` points to a c_int.
+        retry(|| unsafe {
+            let len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                queue,
+                len,
+            ) as isize
+        })
+        .map_err(io_err("set receive queue"))?;
         // SAFETY: zeroed sockaddr_nl is a valid value.
         let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
@@ -57,7 +74,14 @@ impl Watcher {
         Ok(Watcher {
             fd,
             buf: vec![0; RECV_BUF],
+            tunnel: None,
         })
+    }
+
+    /// Ignores the events of the daemon's own `wg0` (index `tunnel`) from now on: its creation, MTU, state and
+    /// routes do not move the endpoint's uplink, which is never `wg0`.
+    pub fn set_tunnel(&mut self, tunnel: Option<u32>) {
+        self.tunnel = tunnel;
     }
 
     /// Blocks until a relevant change arrives. Changes that arrive together come back as one.
@@ -78,7 +102,7 @@ impl Watcher {
     }
 
     /// Reads every queued event without blocking and tells whether one is relevant, for a caller that polls
-    /// [`Watcher::as_fd`] itself.
+    /// [`Watcher::as_fd`] itself. Only a failing socket is an error; an event that cannot be read is a change.
     pub fn drain(&mut self) -> Result<bool, NetlinkError> {
         let mut changed = false;
         loop {
@@ -98,8 +122,10 @@ impl Watcher {
                 Err(source) => return Err(NetlinkError::Io { op: OP, source }),
                 // Only the kernel (port 0) is trusted; another process may send to our port id.
                 Ok(_) if from.nl_pid != 0 => {}
+                // Truncated, or not understood: like a lost event, it may have mattered. Re-pointing is idempotent,
+                // so a spurious change costs one pass, while a missed one would leave the endpoint route stale.
                 Ok(n) if n > cap => changed = true,
-                Ok(n) => changed |= relevant(&self.buf[..n])?,
+                Ok(n) => changed |= relevant(&self.buf[..n], self.tunnel).unwrap_or(true),
             }
         }
     }
@@ -113,17 +139,19 @@ impl AsFd for Watcher {
 
 /// Whether a datagram of events can move the endpoint's uplink: any link change except wireless extension events
 /// (scan results and the like, sent as `RTM_NEWLINK` with `IFLA_WIRELESS`), and any main-table route change except
-/// the daemon's own. Without that last exception, every re-pointing would wake the watcher again, forever.
-pub(crate) fn relevant(datagram: &[u8]) -> Result<bool, NetlinkError> {
+/// the daemon's own. Without that last exception, every re-pointing would wake the watcher again, forever. Events
+/// of the `tunnel` link and its routes do not count either.
+pub(crate) fn relevant(datagram: &[u8], tunnel: Option<u32>) -> Result<bool, NetlinkError> {
     for (ty, _, payload) in messages(OP, datagram)? {
         let hit = match ty {
             RTM_NEWLINK | RTM_DELLINK => {
                 let rest = payload
                     .get(IFINFOMSG_LEN..)
                     .ok_or_else(|| malformed(OP, "short link message"))?;
-                !attrs(OP, rest)?.iter().any(|&(t, _)| t == IFLA_WIRELESS)
+                let index = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+                tunnel != Some(index) && !attrs(OP, rest)?.iter().any(|&(t, _)| t == IFLA_WIRELESS)
             }
-            RTM_NEWROUTE | RTM_DELROUTE => route_changed(payload)?,
+            RTM_NEWROUTE | RTM_DELROUTE => route_changed(payload, tunnel)?,
             _ => false,
         };
         if hit {
@@ -133,7 +161,7 @@ pub(crate) fn relevant(datagram: &[u8]) -> Result<bool, NetlinkError> {
     Ok(false)
 }
 
-fn route_changed(payload: &[u8]) -> Result<bool, NetlinkError> {
+fn route_changed(payload: &[u8], tunnel: Option<u32>) -> Result<bool, NetlinkError> {
     let header = payload
         .get(..RTMSG_LEN)
         .ok_or_else(|| malformed(OP, "short route message"))?;
@@ -142,16 +170,20 @@ fn route_changed(payload: &[u8]) -> Result<bool, NetlinkError> {
         return Ok(false);
     }
     // Tables above 255 are only in `RTA_TABLE`; the header then says `RT_TABLE_UNSPEC`.
-    let mut table = u32::from(header[4]);
+    let (mut table, mut oif) = (u32::from(header[4]), None);
     for (ty, v) in attrs(OP, &payload[RTMSG_LEN..])? {
-        if ty == RTA_TABLE {
-            let v = v
-                .try_into()
-                .map_err(|_| malformed(OP, "table of the wrong size"))?;
-            table = u32::from_ne_bytes(v);
+        let u32_of = |v: &[u8]| {
+            v.try_into()
+                .map(u32::from_ne_bytes)
+                .map_err(|_| malformed(OP, "route attribute has the wrong size"))
+        };
+        match ty {
+            RTA_TABLE => table = u32_of(v)?,
+            RTA_OIF => oif = Some(u32_of(v)?),
+            _ => {}
         }
     }
-    Ok(table == u32::from(RT_TABLE_MAIN))
+    Ok(table == u32::from(RT_TABLE_MAIN) && (oif.is_none() || oif != tunnel))
 }
 
 #[cfg(test)]
@@ -177,48 +209,65 @@ mod tests {
     #[test]
     fn link_events_count_except_wireless_extensions() {
         let ifinfo = [0; IFINFOMSG_LEN];
-        assert!(relevant(&event(RTM_NEWLINK, &ifinfo, &[(3, b"wlan0\0")])).unwrap());
-        assert!(relevant(&event(RTM_DELLINK, &ifinfo, &[])).unwrap());
+        assert!(relevant(&event(RTM_NEWLINK, &ifinfo, &[(3, b"wlan0\0")]), None).unwrap());
+        assert!(relevant(&event(RTM_DELLINK, &ifinfo, &[]), None).unwrap());
         let scan = event(
             RTM_NEWLINK,
             &ifinfo,
             &[(3, b"wlan0\0"), (IFLA_WIRELESS, &[0; 8])],
         );
-        assert!(!relevant(&scan).unwrap());
-        assert!(relevant(&event(RTM_NEWLINK, &[0; 8], &[])).is_err());
+        assert!(!relevant(&scan, None).unwrap());
+        assert!(relevant(&event(RTM_NEWLINK, &[0; 8], &[]), None).is_err());
     }
 
     #[test]
     fn route_events_count_in_the_main_table_except_the_daemons_own() {
         let main = RT_TABLE_MAIN;
         assert!(
-            relevant(&route(3, main, 0, &[])).unwrap(),
+            relevant(&route(3, main, 0, &[]), None).unwrap(),
             "e.g. a new DHCP default route"
         );
         assert!(
-            !relevant(&route(PROTOCOL, main, 0, &[])).unwrap(),
+            !relevant(&route(PROTOCOL, main, 0, &[]), None).unwrap(),
             "re-pointing must not loop"
         );
-        assert!(!relevant(&route(2, 255, 0, &[])).unwrap(), "local table");
         assert!(
-            !relevant(&route(2, main, RTM_F_CLONED, &[])).unwrap(),
+            !relevant(&route(2, 255, 0, &[]), None).unwrap(),
+            "local table"
+        );
+        assert!(
+            !relevant(&route(2, main, RTM_F_CLONED, &[]), None).unwrap(),
             "IPv6 cache"
         );
         let big_table = 1000u32.to_ne_bytes();
-        assert!(!relevant(&route(3, 0, 0, &[(RTA_TABLE, &big_table)])).unwrap());
+        assert!(!relevant(&route(3, 0, 0, &[(RTA_TABLE, &big_table)]), None).unwrap());
         let main_attr = u32::from(main).to_ne_bytes();
-        assert!(relevant(&route(3, 0, 0, &[(RTA_TABLE, &main_attr)])).unwrap());
-        assert!(relevant(&route(3, 0, 0, &[(RTA_TABLE, &[1])])).is_err());
-        assert!(relevant(&event(RTM_DELROUTE, &[0; 8], &[])).is_err());
+        assert!(relevant(&route(3, 0, 0, &[(RTA_TABLE, &main_attr)]), None).unwrap());
+        assert!(relevant(&route(3, 0, 0, &[(RTA_TABLE, &[1])]), None).is_err());
+        assert!(relevant(&event(RTM_DELROUTE, &[0; 8], &[]), None).is_err());
     }
 
     #[test]
     fn one_relevant_event_in_a_datagram_is_enough() {
         let mut datagram = route(PROTOCOL, RT_TABLE_MAIN, 0, &[]);
         datagram.extend(event(20, &[0; 8], &[])); // RTM_NEWADDR: not subscribed, ignored
-        assert!(!relevant(&datagram).unwrap());
+        assert!(!relevant(&datagram, None).unwrap());
         datagram.extend(route(4, RT_TABLE_MAIN, 0, &[]));
-        assert!(relevant(&datagram).unwrap());
+        assert!(relevant(&datagram, None).unwrap());
+    }
+
+    #[test]
+    fn the_tunnels_own_link_and_routes_do_not_count() {
+        let mut ifinfo = [0; IFINFOMSG_LEN];
+        ifinfo[4..8].copy_from_slice(&9u32.to_ne_bytes());
+        let wg0 = event(RTM_NEWLINK, &ifinfo, &[]);
+        assert!(!relevant(&wg0, Some(9)).unwrap());
+        assert!(relevant(&wg0, Some(3)).unwrap());
+        // E.g. the kernel's own `fe80::/64` on `wg0`.
+        let on_wg0 = route(2, RT_TABLE_MAIN, 0, &[(RTA_OIF, &9u32.to_ne_bytes())]);
+        assert!(!relevant(&on_wg0, Some(9)).unwrap());
+        assert!(relevant(&on_wg0, None).unwrap());
+        assert!(relevant(&route(2, RT_TABLE_MAIN, 0, &[]), Some(9)).unwrap());
     }
 
     /// Subscribing needs no privileges, so this runs everywhere; nothing has changed yet in a fresh socket.
