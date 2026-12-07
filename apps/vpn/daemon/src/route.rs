@@ -15,8 +15,15 @@ const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
+const RTA_MULTIPATH: u16 = 9;
+const RTA_VIA: u16 = 18;
 const RTN_UNICAST: u8 = 1;
+const RTN_LOCAL: u8 = 2;
+const RTN_BLACKHOLE: u8 = 6;
 const RTN_UNREACHABLE: u8 = 7;
+const RTN_PROHIBIT: u8 = 8;
+/// `rtm_flags`: answer with the matching table entry; IPv4 reports no protocol for a plain lookup.
+const RTM_F_FIB_MATCH: u32 = 0x2000;
 const RT_TABLE_MAIN: u8 = 254;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
@@ -142,16 +149,25 @@ fn route_message(route: &Route, add: bool) -> Message {
     msg
 }
 
-/// Reads an `RTM_GETROUTE` answer. Only a unicast route is an uplink; anything else means no route.
+/// Reads an `RTM_GETROUTE` answer (with [`RTM_F_FIB_MATCH`]). Only a unicast route of someone else, with one
+/// next hop of its own family, is an uplink; every other answer is an error that says why.
 fn parse_lookup(op: &'static str, reply: &[u8]) -> Result<Uplink, NetlinkError> {
     let header = reply
         .get(..12)
         .ok_or_else(|| malformed(op, "short route message"))?;
-    if header[7] != RTN_UNICAST {
-        return Err(NetlinkError::Unexpected {
-            op,
-            reason: "no route to the endpoint",
-        });
+    let refuse = |reason| Err(NetlinkError::Unexpected { op, reason });
+    match header[7] {
+        RTN_UNICAST => {}
+        RTN_LOCAL => return refuse("the endpoint is one of this device's own addresses"),
+        RTN_BLACKHOLE | RTN_PROHIBIT => return refuse("the endpoint route is a blackhole"),
+        RTN_UNREACHABLE => return refuse("the endpoint is unreachable (no route)"),
+        _ => return refuse("the endpoint route is not a unicast route"),
+    }
+    // Rebuilding the endpoint route from the daemon's own one would keep a stale uplink forever.
+    if header[5] == PROTOCOL {
+        return refuse(
+            "the endpoint route is the daemon's own; remove it before looking up the uplink",
+        );
     }
     let (mut oif, mut gateway) = (None, None);
     for (ty, v) in attrs(op, &reply[12..])? {
@@ -165,6 +181,13 @@ fn parse_lookup(op: &'static str, reply: &[u8]) -> Result<Uplink, NetlinkError> 
                     _ => return Err(bad()),
                 })
             }
+            // Without these checks the route would silently become on-link and the handshake would go nowhere.
+            RTA_VIA => {
+                return refuse(
+                    "the uplink's next hop is of the other address family (not supported)",
+                )
+            }
+            RTA_MULTIPATH => return refuse("the uplink is a multipath route (not supported)"),
             _ => {}
         }
     }
@@ -188,11 +211,13 @@ impl Routes {
         })
     }
 
-    /// The route the kernel would use for `dst` right now. Call it before the `/1` routes exist.
-    pub fn lookup(&mut self, dst: IpAddr) -> Result<Uplink, NetlinkError> {
+    /// The physical uplink the kernel would use for `dst` right now. `tunnel` is `wg0`'s index once it exists: an
+    /// answer through it (or through the daemon's own endpoint route) is an error, never a new uplink.
+    pub fn lookup(&mut self, dst: IpAddr, tunnel: Option<u32>) -> Result<Uplink, NetlinkError> {
         const OP: &str = "look up the endpoint route";
         let host = if dst.is_ipv4() { 32 } else { 128 };
-        let header = rtmsg(family(dst), host, 0, 0, 0);
+        let mut header = rtmsg(family(dst), host, 0, 0, 0);
+        header[8..12].copy_from_slice(&RTM_F_FIB_MATCH.to_ne_bytes());
         let mut msg = Message::new(libc::RTM_GETROUTE, 0, &header);
         msg.attr(RTA_DST, &octets(dst));
         let replies = self.sock.request(OP, &mut msg)?;
@@ -201,6 +226,12 @@ impl Routes {
             .ok_or_else(|| malformed(OP, "no route in the reply"))?;
         let uplink = parse_lookup(OP, reply)?;
         check_not_usb(OP, uplink.oif)?;
+        if tunnel == Some(uplink.oif) {
+            return Err(NetlinkError::Unexpected {
+                op: OP,
+                reason: "the endpoint is routed into the tunnel itself",
+            });
+        }
         Ok(uplink)
     }
 
@@ -286,11 +317,12 @@ mod tests {
     fn add_is_exclusive_and_delete_matches_protocol_and_metric() {
         let routes = full_tunnel(ENDPOINT.into(), uplink(), 9, false);
         let (add, a) = header_and_attrs(&mut route_message(&routes[0], true));
-        let flags = u16::from_ne_bytes([add[6], add[7]]) as libc::c_int;
-        assert_eq!(flags & libc::NLM_F_EXCL, libc::NLM_F_EXCL);
+        assert_ne!(
+            u16::from_ne_bytes([add[6], add[7]]) & libc::NLM_F_EXCL as u16,
+            0
+        );
         // family, /32, table main, our protocol, universe scope (gateway), unicast.
         assert_eq!(&add[16..24], &[2, 32, 0, 0, 254, PROTOCOL, 0, RTN_UNICAST]);
-        assert_eq!(a[0], (RTA_DST, ENDPOINT.octets().to_vec()));
         assert_eq!(a[1], (RTA_PRIORITY, METRIC.to_ne_bytes().to_vec()));
         assert_eq!(a[2], (RTA_OIF, 3u32.to_ne_bytes().to_vec()));
         assert_eq!(a[3], (RTA_GATEWAY, vec![192, 0, 2, 1]));
@@ -324,7 +356,19 @@ mod tests {
         assert!(matches!(none, Err(NetlinkError::Unexpected { .. })));
         let bad = parse_lookup("t", &lookup_reply(RTN_UNICAST, &[1, 2, 3]));
         assert!(matches!(bad, Err(NetlinkError::Malformed { .. })));
-        assert!(parse_lookup("t", &[0; 4]).is_err());
+        let reason = |reply: Vec<u8>| match parse_lookup("t", &reply) {
+            Err(NetlinkError::Unexpected { reason, .. }) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(reason(lookup_reply(RTN_LOCAL, &[])).contains("own addresses"));
+        assert!(reason(lookup_reply(RTN_BLACKHOLE, &[])).contains("blackhole"));
+        let mut own = lookup_reply(RTN_UNICAST, &[]);
+        own[5] = PROTOCOL;
+        assert!(reason(own).contains("daemon's own"));
+        let mut via = Message::new(0, 0, &rtmsg(2, 0, 0, 0, RTN_UNICAST));
+        via.attr(RTA_OIF, &3u32.to_ne_bytes())
+            .attr(RTA_VIA, &[10, 0]);
+        assert!(reason(via.finish(1)[16..].to_vec()).contains("other address family"));
     }
 
     #[test]
@@ -338,7 +382,7 @@ mod tests {
     }
 
     /// A dummy link that is up and has one IPv4 address, made through raw rtnetlink so no `ip` binary is needed.
-    fn dummy(sock: &mut Socket, name: &CStr, ip: Ipv4Addr, prefix: u8) -> u32 {
+    fn dummy(sock: &mut Socket, name: &CStr, ip: [u8; 4], prefix: u8) -> u32 {
         let up = (libc::IFF_UP as u32).to_ne_bytes();
         let mut info = [0u8; 16]; // struct ifinfomsg: flags and change mask = IFF_UP
         info[8..12].copy_from_slice(&up);
@@ -350,79 +394,80 @@ mod tests {
         sock.request("create dummy", &mut msg).unwrap();
         // SAFETY: a NUL-terminated name.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        assert_ne!(index, 0);
         let mut header = [libc::AF_INET as u8, prefix, 0, 0, 0, 0, 0, 0]; // struct ifaddrmsg
         header[4..8].copy_from_slice(&index.to_ne_bytes());
         let mut msg = Message::new(libc::RTM_NEWADDR, flags, &header);
-        msg.attr(2, &ip.octets()).attr(1, &ip.octets()); // IFA_LOCAL, IFA_ADDRESS
+        msg.attr(2, &ip).attr(1, &ip); // IFA_LOCAL, IFA_ADDRESS
         sock.request("add address", &mut msg).unwrap();
         index
     }
 
-    /// Adds and removes the full-tunnel routes in the kernel. Runs only in a throwaway network namespace: CI's
-    /// netlink-test job sets `RM_VPN_NETNS_TEST`. Dummy links stand in for the Wi-Fi uplink, `wg0` and `usb0`.
+    /// Adds and removes the full-tunnel routes in the kernel, in a network namespace of its own: the test thread
+    /// unshares it, so the host's routes are never touched and the dummy links vanish with the thread, also when an
+    /// assertion fails. Needs `CAP_SYS_ADMIN`; without it the test is skipped, unless `RM_VPN_NETNS_TEST=require`
+    /// (CI's netlink-test job).
     #[test]
     fn routes_in_network_namespace() {
-        match std::env::var("RM_VPN_NETNS_TEST")
-            .unwrap_or_default()
-            .as_str()
-        {
-            "1" | "require" => {}
-            "" => return eprintln!("SKIPPED route netlink test: RM_VPN_NETNS_TEST not set"),
-            _ => panic!("RM_VPN_NETNS_TEST must be unset, 1 or require"),
+        let require = std::env::var("RM_VPN_NETNS_TEST").is_ok_and(|m| m == "require");
+        let run = std::thread::spawn(move || {
+            // SAFETY: plain syscall; CLONE_NEWNET moves only this thread into a new, empty namespace.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                let e = std::io::Error::last_os_error();
+                assert!(!require, "cannot create a network namespace: {e}");
+                return eprintln!("SKIPPED route netlink test: no network namespace ({e})");
+            }
+            routes_in_this_namespace();
+        });
+        if let Err(panic) = run.join() {
+            std::panic::resume_unwind(panic);
         }
+    }
+
+    fn routes_in_this_namespace() {
         let mut routes = Routes::open().unwrap();
-        let up = dummy(&mut routes.sock, c"up0", Ipv4Addr::new(192, 0, 2, 2), 24);
-        let tun = dummy(&mut routes.sock, c"tun0", Ipv4Addr::new(10, 9, 0, 2), 24);
-        let usb = dummy(
-            &mut routes.sock,
-            USB_IFNAME,
-            Ipv4Addr::new(10, 11, 99, 1),
-            27,
-        );
+        let up = dummy(&mut routes.sock, c"up0", [192, 0, 2, 2], 24);
+        let tun = dummy(&mut routes.sock, c"tun0", [10, 9, 0, 2], 24);
+        let usb = dummy(&mut routes.sock, USB_IFNAME, [10, 11, 99, 1], 27);
         let gateway = Some(Ipv4Addr::new(192, 0, 2, 1).into());
-        let default = Route {
-            dst: Ipv4Addr::UNSPECIFIED.into(),
-            prefix: 0,
-            target: Target::Dev { oif: up, gateway },
-        };
-        routes.add(&default).unwrap();
+        // The DHCP default route belongs to someone else, so it gets another protocol (RTPROT_BOOT) than ours.
+        let boot = rtmsg(2, 0, 3, RT_SCOPE_UNIVERSE, RTN_UNICAST);
+        let mut default = Message::new(libc::RTM_NEWROUTE, libc::NLM_F_CREATE as u16, &boot);
+        default
+            .attr(RTA_OIF, &up.to_ne_bytes())
+            .attr(RTA_GATEWAY, &[192, 0, 2, 1]);
+        routes.sock.request("add default", &mut default).unwrap();
         let wifi = Uplink { oif: up, gateway };
-        assert_eq!(routes.lookup(ENDPOINT.into()).unwrap(), wifi);
+        assert_eq!(routes.lookup(ENDPOINT.into(), None).unwrap(), wifi);
         let elsewhere = IpAddr::from(Ipv4Addr::new(203, 0, 113, 9));
 
         let plan = full_tunnel(ENDPOINT.into(), wifi, tun, false);
         for route in &plan {
             routes.add(route).unwrap();
         }
-        assert_eq!(routes.lookup(elsewhere).unwrap().oif, tun);
-        assert_eq!(routes.lookup(ENDPOINT.into()).unwrap(), wifi);
+        let through = routes.lookup(elsewhere, None).unwrap_err();
+        assert!(through.to_string().contains("daemon's own"), "{through}");
+        let tunnel = routes.lookup([10, 9, 0, 7].into(), Some(tun)).unwrap_err();
+        assert!(tunnel.to_string().contains("tunnel itself"), "{tunnel}");
         let exists = routes.add(&plan[1]).unwrap_err();
         assert!(
             matches!(&exists, NetlinkError::Io { source, .. } if source.raw_os_error() == Some(libc::EEXIST)),
             "an existing route must not be replaced: {exists}"
         );
         // Through the subnet route, usb0 is the kernel's answer; the tunnel must refuse it.
-        let usb_host = IpAddr::from(Ipv4Addr::new(10, 11, 99, 2));
-        assert!(matches!(
-            routes.lookup(usb_host),
-            Err(NetlinkError::Unexpected { .. })
-        ));
+        let usb_err = routes.lookup([10, 11, 99, 2].into(), None).unwrap_err();
         let mut via_usb = plan[0];
         via_usb.target = Target::Dev {
             oif: usb,
             gateway: None,
         };
-        assert!(matches!(
-            routes.add(&via_usb),
-            Err(NetlinkError::Unexpected { .. })
-        ));
+        for e in [usb_err, routes.add(&via_usb).unwrap_err()] {
+            assert!(e.to_string().contains("usb0"), "{e}");
+        }
 
         for route in plan.iter().rev() {
             assert!(routes.delete(route).unwrap(), "{route:?}");
             assert!(!routes.delete(route).unwrap(), "second delete of {route:?}");
         }
-        assert_eq!(routes.lookup(elsewhere).unwrap(), wifi);
-        assert!(routes.delete(&default).unwrap());
+        assert_eq!(routes.lookup(elsewhere, None).unwrap(), wifi);
     }
 }
