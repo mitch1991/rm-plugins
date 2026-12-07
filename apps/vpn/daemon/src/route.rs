@@ -309,9 +309,11 @@ fn pick_uplink(
     Ok(best.and_then(|(_, _, uplink)| uplink))
 }
 
+/// The route is not there. `EAFNOSUPPORT`: IPv6 is disabled (`ipv6.disable=1`), so no IPv6 route can exist; start-up
+/// deletes the IPv6 kill switch routes on every kernel.
 fn not_found(e: &NetlinkError) -> bool {
     matches!(e, NetlinkError::Io { source, .. }
-        if matches!(source.raw_os_error(), Some(libc::ESRCH | libc::ENODEV | libc::ENOENT)))
+        if matches!(source.raw_os_error(), Some(libc::ESRCH | libc::ENODEV | libc::ENOENT | libc::EAFNOSUPPORT)))
 }
 
 pub struct Routes {
@@ -412,6 +414,17 @@ mod tests {
             oif: 3,
             gateway: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
         }
+    }
+
+    #[test]
+    fn a_route_the_kernel_cannot_hold_is_already_gone() {
+        let io = |errno| NetlinkError::Io {
+            op: "t",
+            source: std::io::Error::from_raw_os_error(errno),
+        };
+        assert!(not_found(&io(libc::ESRCH)));
+        assert!(not_found(&io(libc::EAFNOSUPPORT)), "IPv6 disabled");
+        assert!(!not_found(&io(libc::EPERM)));
     }
 
     #[test]

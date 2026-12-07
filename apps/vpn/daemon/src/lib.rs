@@ -3,6 +3,7 @@
 pub mod conf;
 pub mod dbus;
 pub mod dns;
+pub mod health;
 pub mod keys;
 pub mod kmod;
 pub mod netlink;
