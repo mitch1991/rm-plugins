@@ -131,6 +131,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rm-vpn"
+version = "0.1.0"
+dependencies = [
+ "rm-common",
+]
+
+[[package]]
 name = "rm-vpnd"
 version = "0.1.0"
 dependencies = [

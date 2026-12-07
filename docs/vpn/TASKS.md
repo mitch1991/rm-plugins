@@ -140,6 +140,8 @@ this boot); T12c2 home detection; T12c3 logind sleep/resume.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.
 The daemon's event loop calls `Watcher::set_tunnel` once `wg0` exists and runs `roam::on_network_change` on the
 watcher's own thread (a hostname lookup can block for the 10 s D-Bus deadline), retrying after a back-off on error.
+**T13 status:** the `rm-vpn` CLI (`apps/vpn/cli`, a socket client plus `repair`/`uninstall`), the hardened unit and the
+static aarch64 musl `musl-build` CI job are in. The daemon's `main` (socket server and event loop) is not: **T13b**.
 
 **T14 DEVICE: xovi and QML dump.** The maintainer installs xovi + qt-resource-rebuilder by following xovi's own
 instructions, and notes each step for the T20 guide. They then export xochitl's QML for the quick settings panel and the Settings page. This is required input

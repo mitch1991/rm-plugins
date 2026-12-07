@@ -1,0 +1,11 @@
+[package]
+name = "rm-vpn"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Command line client of the rm-vpnd daemon"
+
+# A thin socket client: no WireGuard, key or store code, so the static binary stays small.
+[dependencies]
+rm-common = { path = "../../../crates/rm-common", default-features = false }
