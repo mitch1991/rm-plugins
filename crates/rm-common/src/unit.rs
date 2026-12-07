@@ -60,7 +60,11 @@ impl std::error::Error for Error {
 /// never turns the VPN on by itself (DESIGN §7a). `Restart=always` (still not after `systemctl stop`) lets a
 /// restarted daemon undo a crashed or killed one's journal, including after a clean exit;
 /// `StartLimitIntervalSec=0` keeps systemd from giving up after a few quick crashes, which would leave the
-/// journalled routes and DNS in place until reboot.
+/// journalled routes and DNS in place until reboot. Hardening stops where the daemon's own work starts: it needs
+/// root netlink (`CAP_NET_ADMIN`), `finit_module` (`CAP_SYS_MODULE`, so no `ProtectKernelModules`), the key store
+/// in `/home` (no `ProtectHome`) and the system bus. `/home/root` stays writable (and may be missing: `-`) because
+/// the daemon creates its data directory there and deletes an imported `.conf` wherever the user put it; there is
+/// no `PrivateTmp`, so a `.conf` copied to `/tmp` can be imported. Without `CAP_DAC_OVERRIDE` root still owns its `0700` store.
 pub fn render(exec: &str) -> Result<String, Error> {
     let plain = exec.starts_with('/')
         && exec
@@ -86,6 +90,18 @@ Type=simple
 ExecStart={exec}
 Restart=always
 RestartSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_MODULE
+ProtectSystem=strict
+ReadWritePaths=-/home/root /run
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -161,6 +177,11 @@ mod tests {
         assert!(unit.contains("\nExecStart=/home/root/rm-plugins/vpn/bin/rm-vpnd\n"));
         assert!(unit.contains("\nWantedBy=multi-user.target\n"));
         assert!(unit.contains("\nStartLimitIntervalSec=0\n"));
+        assert!(unit.contains("\nNoNewPrivileges=yes\n"));
+        assert!(unit.contains("\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_MODULE\n"));
+        assert!(!unit.contains("ProtectKernelModules"));
+        assert!(unit.contains("\nReadWritePaths=-/home/root /run\n"));
+        assert!(!unit.contains("PrivateTmp"));
         for bad in [
             "rm-vpnd",
             "/a b",

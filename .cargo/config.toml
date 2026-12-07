@@ -1,0 +1,3 @@
+# The toolchain's own lld links the static device binaries, so no cross gcc is needed (CI and release builds).
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

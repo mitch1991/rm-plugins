@@ -94,7 +94,7 @@ jobs:
           if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
 
   # Device binaries are static aarch64 musl. `cargo check` needs no cross linker, so this catches
-  # target-specific compile errors early. The linked build is added with the first binary crate (T13).
+  # target-specific compile errors early. The linked build of the binaries is the musl-build job.
   musl-check:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -109,6 +109,31 @@ jobs:
             -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
               rustup target add aarch64-unknown-linux-musl &&
               cargo check --workspace --locked --target aarch64-unknown-linux-musl'
+      - name: cleanup
+        if: always()
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
+
+  # The device binary as it ships: static aarch64 musl, linked with the lld the toolchain carries, so no cross gcc
+  # is needed. readelf proves it is static (a dynamic executable has an INTERP header and would not start on a device
+  # without that loader).
+  musl-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: build rm-vpn for aarch64-unknown-linux-musl
+        run: |
+          docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
+            --user "$(id -u):$(id -g)" -e CARGO_HOME=/work/.cargo-home \
+            -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
+              rustup target add aarch64-unknown-linux-musl &&
+              cargo build --release --locked --target aarch64-unknown-linux-musl -p rm-vpn &&
+              bin=target/aarch64-unknown-linux-musl/release/rm-vpn &&
+              readelf -h "$bin" | grep -q AArch64 &&
+              ! readelf -lW "$bin" | grep -q INTERP'
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
