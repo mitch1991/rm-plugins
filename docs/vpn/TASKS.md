@@ -135,6 +135,8 @@ the stale-handshake error, plus the start-up rule that a crash restart keeps the
 
 **T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.
+The daemon's event loop calls `Watcher::set_tunnel` once `wg0` exists and runs `roam::on_network_change` on the
+watcher's own thread (a hostname lookup can block for the 10 s D-Bus deadline), retrying after a back-off on error.
 
 **T14 DEVICE: xovi and QML dump.** The maintainer installs xovi + qt-resource-rebuilder by following xovi's own
 instructions, and notes each step for the T20 guide. They then export xochitl's QML for the quick settings panel and the Settings page. This is required input
@@ -162,7 +164,10 @@ user data, unless `--purge` is given.
 
 **T21 DEVICE: end to end.** Fresh install from a release. Setup without SSH. Full tunnel from outside the home
 network. Wi-Fi change and sleep/resume. Home hint. Kill switch on and off. Reboot (VPN off). A software update
-followed by repair. Results go in `SPIKE.md` / release notes.
+followed by repair. Hostname endpoint lookup limits (DESIGN §8): check that resolved, asked on the uplink's
+ifindex, gets an answer from the Wi-Fi network's DNS servers, and that the lookup still works with the kill switch
+on when the DNS server is outside the Wi-Fi subnet. If not, add a host route to the uplink's DNS servers. Results
+go in `SPIKE.md` / release notes.
 
 ## Decisions taken while planning
 

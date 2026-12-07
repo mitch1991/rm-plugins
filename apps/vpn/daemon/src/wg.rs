@@ -43,6 +43,8 @@ const WGPEER_A_RX_BYTES: u16 = 7;
 const WGPEER_A_TX_BYTES: u16 = 8;
 const WGPEER_A_ALLOWEDIPS: u16 = 9;
 const WGPEER_F_REPLACE_ALLOWEDIPS: u32 = 2;
+/// Changes a peer that exists, never adds one.
+const WGPEER_F_UPDATE_ONLY: u32 = 4;
 const WGALLOWEDIP_A_FAMILY: u16 = 1;
 const WGALLOWEDIP_A_IPADDR: u16 = 2;
 const WGALLOWEDIP_A_CIDR_MASK: u16 = 3;
@@ -271,6 +273,26 @@ impl WireGuard {
         self.genl.request("configure wg0", &mut msg).map(drop)
     }
 
+    /// Points the configured peer at a new endpoint address (a hostname endpoint that changed its IP), leaving the
+    /// keys and everything else as they are. With `WGPEER_F_UPDATE_ONLY` the kernel skips a peer it does not have
+    /// and still reports success, so the peer is read back: a missing or different peer is an error.
+    pub fn set_endpoint(
+        &mut self,
+        peer: &PublicKey,
+        endpoint: SocketAddr,
+    ) -> Result<(), NetlinkError> {
+        const OP: &str = "set wg0 endpoint";
+        let mut msg = endpoint_message(self.family, peer, endpoint);
+        self.genl.request(OP, &mut msg)?;
+        match self.stats()? {
+            Some(stats) if stats.public_key == *peer => Ok(()),
+            _ => Err(NetlinkError::Unexpected {
+                op: OP,
+                reason: "the peer is not configured on wg0",
+            }),
+        }
+    }
+
     /// Handshake time and traffic of the peer; `None` if no peer is configured.
     pub fn stats(&mut self) -> Result<Option<PeerStats>, NetlinkError> {
         // The kernel serves WG_CMD_GET_DEVICE only as a dump.
@@ -313,6 +335,19 @@ fn configure_message(family: u16, key: &PrivateKey, peer: &Peer) -> Message {
             .end();
     }
     msg.end().end().end();
+    msg
+}
+
+/// The `WG_CMD_SET_DEVICE` request behind [`WireGuard::set_endpoint`]: no private key, no `REPLACE_PEERS`.
+fn endpoint_message(family: u16, peer: &PublicKey, endpoint: SocketAddr) -> Message {
+    let header = [WG_CMD_SET_DEVICE, WG_GENL_VERSION, 0, 0];
+    let mut msg = Message::new(family, 0, &header);
+    msg.attr(WGDEVICE_A_IFNAME, IFNAME.to_bytes_with_nul());
+    msg.begin(WGDEVICE_A_PEERS).begin(0);
+    msg.attr(WGPEER_A_PUBLIC_KEY, peer.as_bytes())
+        .attr(WGPEER_A_FLAGS, &WGPEER_F_UPDATE_ONLY.to_ne_bytes())
+        .attr(WGPEER_A_ENDPOINT, &sockaddr(endpoint));
+    msg.end().end();
     msg
 }
 
@@ -545,6 +580,31 @@ mod tests {
             .into_iter()
             .find(|(t, _)| *t == WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL);
         assert_eq!(keepalive.unwrap().1, &0u16.to_ne_bytes());
+    }
+
+    #[test]
+    fn endpoint_message_changes_only_the_endpoint_of_an_existing_peer() {
+        let server = PrivateKey::generate().unwrap().public_key();
+        let endpoint = "198.51.100.8:51820".parse().unwrap();
+        let bytes = endpoint_message(0x20, &server, endpoint).finish(1).to_vec();
+        let device = raw_types(&bytes[20..]);
+        let types: Vec<u16> = device.iter().map(|(t, _)| t & 0x3fff).collect();
+        assert_eq!(
+            types,
+            [WGDEVICE_A_IFNAME, WGDEVICE_A_PEERS],
+            "no key, no flags"
+        );
+        let peer = raw_types(device[1].1)[0].1.to_vec();
+        let attrs: Vec<(u16, Vec<u8>)> = raw_types(&peer)
+            .into_iter()
+            .map(|(t, v)| (t, v.to_vec()))
+            .collect();
+        let want = [
+            (WGPEER_A_PUBLIC_KEY, server.as_bytes().to_vec()),
+            (WGPEER_A_FLAGS, WGPEER_F_UPDATE_ONLY.to_ne_bytes().to_vec()),
+            (WGPEER_A_ENDPOINT, sockaddr(endpoint)),
+        ];
+        assert_eq!(attrs, want);
     }
 
     #[test]

@@ -326,7 +326,7 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::netlink::Socket;
     use crate::route::{full_tunnel, kill_switch, Uplink, PROTOCOL};
@@ -420,22 +420,26 @@ mod tests {
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
     }
 
-    /// A routing table: the uplink to answer, the routes in place, and route adds that fail with `EBUSY`.
+    /// A routing table: the uplink per family (`None`: no route, as `Routes::uplink` reports it), the routes in
+    /// place, and route adds that fail with `EBUSY`. Also used by the roaming tests.
     #[derive(Default)]
-    struct Table {
-        uplink: Option<Uplink>,
-        routes: Vec<Route>,
-        refuse: Vec<Route>,
+    pub(crate) struct Table {
+        pub(crate) uplink: Option<Uplink>,
+        pub(crate) uplink6: Option<Uplink>,
+        pub(crate) routes: Vec<Route>,
+        pub(crate) refuse: Vec<Route>,
     }
 
-    fn errno(e: i32) -> NetlinkError {
+    pub(crate) fn errno(e: i32) -> NetlinkError {
         let source = io::Error::from_raw_os_error(e);
         NetlinkError::Io { op: "t", source }
     }
 
     impl EndpointRoutes for Table {
-        fn uplink(&mut self, _: IpAddr, _: u32) -> Result<Uplink, NetlinkError> {
-            self.uplink.ok_or(errno(libc::ENETUNREACH))
+        fn uplink(&mut self, dst: IpAddr, _: u32) -> Result<Uplink, NetlinkError> {
+            let uplink = [self.uplink, self.uplink6][usize::from(dst.is_ipv6())];
+            let (op, reason) = ("t", "no route");
+            uplink.ok_or(NetlinkError::Unexpected { op, reason })
         }
         fn add(&mut self, route: &Route) -> Result<(), NetlinkError> {
             match (self.refuse.contains(route), self.routes.contains(route)) {
