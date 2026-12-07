@@ -1,10 +1,5 @@
 //! A minimal netlink client: request/reply over `AF_NETLINK` with attribute encoding and decoding, for rtnetlink
 //! and generic netlink. Buffers are wiped because WireGuard requests and replies carry the private key.
-// The `wg0` code (T10a) is the first user. `expect` turns into an error once it is, so this line cannot outlive it.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first used by the wg module (T10a)")
-)]
 
 use std::fmt;
 use std::io;

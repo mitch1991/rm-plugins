@@ -6,3 +6,4 @@ pub mod kmod;
 pub mod netlink;
 pub mod profile;
 pub mod store;
+pub mod wg;
