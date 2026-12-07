@@ -92,7 +92,7 @@ fn c_name(name: &OsStr) -> CString {
     CString::new(name.as_bytes()).expect("file name without NUL")
 }
 
-fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
+pub(crate) fn cvt(ret: libc::c_int) -> io::Result<libc::c_int> {
     (ret >= 0)
         .then_some(ret)
         .ok_or_else(io::Error::last_os_error)

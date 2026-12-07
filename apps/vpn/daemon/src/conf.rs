@@ -1,10 +1,13 @@
 //! Import of a standard WireGuard `.conf` (DESIGN §6): its values are moved into the [`Store`], then the file is
 //! deleted. Only what a full-tunnel client needs is accepted; `PostUp` and the like are errors, not ignored.
 
+use std::ffi::CString;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rm_common::ipc::{ProfileInput, Secret};
@@ -12,31 +15,15 @@ use zeroize::Zeroizing;
 
 use crate::keys::PrivateKey;
 use crate::profile::Profile;
-use crate::store::{Store, StoreError};
+use crate::store::{cvt, Store, StoreError};
 
 pub const MAX_CONF_SIZE: u64 = 64 * 1024;
+const ONE_EACH: &str = "exactly one [Interface] and one [Peer] section are required";
 
 /// Every key `wg` and `wg-quick` know. Errors name a key only through this list, never as typed: a line without a
 /// key, like a lone base64 key ending in `=`, would otherwise be echoed.
-const KNOWN_KEYS: [&str; 17] = [
-    "PrivateKey",
-    "ListenPort",
-    "FwMark",
-    "Address",
-    "DNS",
-    "MTU",
-    "Table",
-    "PreUp",
-    "PostUp",
-    "PreDown",
-    "PostDown",
-    "SaveConfig",
-    "PublicKey",
-    "PresharedKey",
-    "AllowedIPs",
-    "Endpoint",
-    "PersistentKeepalive",
-];
+const KNOWN_KEYS: &str = "PrivateKey ListenPort FwMark Address DNS MTU Table PreUp PostUp PreDown PostDown \
+                          SaveConfig PublicKey PresharedKey AllowedIPs Endpoint PersistentKeepalive";
 
 /// A parse or validation error: line (when known) and key, never the value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +58,11 @@ pub enum ImportError {
     },
     Conf(ConfError),
     Store(StoreError),
+    /// The private key was saved, the profile was not. `key_restored`: the previous key was put back.
+    ProfileNotSaved {
+        key_restored: bool,
+        source: StoreError,
+    },
     /// The import succeeded, but the file with the private key is still on disk.
     NotDeleted {
         path: PathBuf,
@@ -83,7 +75,7 @@ impl fmt::Display for ImportError {
         match self {
             ImportError::BadPath => f.write_str("import: give the absolute path of a .conf file"),
             ImportError::NotRegularFile(p) => {
-                write!(f, "import: {} is not a regular file (symlinks are refused)", p.display())
+                write!(f, "import: {} is not a regular file (a symlink as the file itself is refused)", p.display())
             }
             ImportError::TooLarge => write!(f, "import: file is larger than {MAX_CONF_SIZE} bytes"),
             ImportError::Io { op, path, source } => {
@@ -91,6 +83,12 @@ impl fmt::Display for ImportError {
             }
             ImportError::Conf(e) => write!(f, "import: {e}"),
             ImportError::Store(e) => write!(f, "import: {e}"),
+            ImportError::ProfileNotSaved { key_restored: true, source } => {
+                write!(f, "import: {source}; the previous private key was put back, nothing changed")
+            }
+            ImportError::ProfileNotSaved { source, .. } => {
+                write!(f, "import: {source}; the new private key WAS saved without its profile, import again")
+            }
             ImportError::NotDeleted { path, source } => write!(
                 f,
                 "import: the values were imported, but {} could not be deleted ({source}); it still holds the \
@@ -134,6 +132,8 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
     let (mut interfaces, mut peers) = (0, 0);
     // Value and line of each key seen; values borrow `text`, so no unwiped copies until the input is built.
     let mut seen: Vec<(&'static str, usize, &str)> = Vec::new();
+    // Some Windows editors and exporters start the file with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, raw) in (1..).zip(text.lines()) {
         let line = raw.split('#').next().unwrap_or("").trim();
         let at = Some(n);
@@ -151,11 +151,7 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
             };
             *count += 1;
             if *count > 1 {
-                return Err(err(
-                    at,
-                    None,
-                    "exactly one [Interface] and one [Peer] section are supported",
-                ));
+                return Err(err(at, None, ONE_EACH));
             }
             section = Some(next);
             continue;
@@ -164,7 +160,7 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
             .split_once('=')
             .ok_or_else(|| err(at, None, "expected Key = Value"))?;
         let key = KNOWN_KEYS
-            .into_iter()
+            .split(' ')
             .find(|k| k.eq_ignore_ascii_case(key.trim()))
             .ok_or_else(|| err(at, None, "unknown key"))?;
         let expected = match key {
@@ -182,17 +178,12 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
         if !repeats && seen.iter().any(|&(k, ..)| k == key) {
             return Err(err(at, Some(key), "given more than once"));
         }
-        // The tunnel is always full (DESIGN §7) and the client never listens on a fixed port.
-        if !matches!(key, "AllowedIPs" | "ListenPort") {
-            seen.push((key, n, value.trim()));
-        }
+        // Recorded for the duplicate check only: AllowedIPs and ListenPort are never read, because the tunnel is
+        // always full (DESIGN §7) and the client never listens on a fixed port.
+        seen.push((key, n, value.trim()));
     }
     if interfaces == 0 || peers == 0 {
-        return Err(err(
-            None,
-            None,
-            "exactly one [Interface] and one [Peer] section are required",
-        ));
+        return Err(err(None, None, ONE_EACH));
     }
 
     let line_of = |key| seen.iter().find(|&&(k, ..)| k == key).map(|&(_, n, _)| n);
@@ -229,18 +220,17 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
     };
     let profile = Profile::from_input(&input).map_err(|e| {
         let key = match e.field {
-            "endpoint" => "Endpoint",
-            "server_public_key" => "PublicKey",
-            "preshared_key" => "PresharedKey",
-            "addresses" => "Address",
-            "dns" => "DNS",
-            _ => "MTU",
+            "endpoint" => Some("Endpoint"),
+            "server_public_key" => Some("PublicKey"),
+            "preshared_key" => Some("PresharedKey"),
+            "addresses" => Some("Address"),
+            "dns" => Some("DNS"),
+            "mtu" => Some("MTU"),
+            "persistent_keepalive" => Some("PersistentKeepalive"),
+            // A field added later: better no key than a wrong one.
+            _ => None,
         };
-        ConfError {
-            line: line_of(key),
-            key: Some(key),
-            reason: e.reason,
-        }
+        err(key.and_then(line_of), key, &e.reason)
     })?;
     Ok(Imported {
         private_key,
@@ -248,12 +238,15 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
     })
 }
 
-/// Reads and parses `path`, stores its values, then deletes it.
+/// Reads and parses `path`, stores its values, then deletes it. Callers are root only
+/// (`rm_common::ipc::authorize_peer`), so the daemon reads and deletes nothing its caller could not.
 pub fn import(path: &str, store: &Store) -> Result<Imported, ImportError> {
     let path = Path::new(path);
-    if !path.is_absolute() || path.extension().is_none_or(|e| e != "conf") {
+    let conf = path.is_absolute() && path.extension().is_some_and(|e| e == "conf");
+    let (Some(parent), Some(name), true) = (path.parent(), path.file_name(), conf) else {
         return Err(ImportError::BadPath);
-    }
+    };
+    let name = CString::new(name.as_bytes()).map_err(|_| ImportError::BadPath)?;
     let io_err = |op| {
         move |source| ImportError::Io {
             op,
@@ -262,22 +255,24 @@ pub fn import(path: &str, store: &Store) -> Result<Imported, ImportError> {
         }
     };
     let not_regular = || ImportError::NotRegularFile(path.to_path_buf());
-    if !fs::symlink_metadata(path)
-        .map_err(io_err("stat"))?
-        .is_file()
-    {
-        return Err(not_regular());
-    }
-    // Checked again on the open descriptor, in case the path was swapped since; O_NONBLOCK so a FIFO put there
-    // cannot block the daemon.
-    let mut file = OpenOptions::new()
+    // The file is opened, checked and later deleted relative to this descriptor, so a directory swapped in the
+    // path after this point is never used.
+    let dir = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) => not_regular(),
-            _ => io_err("open")(e),
-        })?;
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent)
+        .map_err(io_err("open directory of"))?;
+    // O_NOFOLLOW refuses a symlink as the file itself; O_NONBLOCK so a FIFO put there cannot block the daemon.
+    let flags =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+    // SAFETY: a valid directory descriptor and a NUL-terminated name.
+    let opened = cvt(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) });
+    let fd = opened.map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) => not_regular(),
+        _ => io_err("open")(e),
+    })?;
+    // SAFETY: the descriptor was just opened and is owned by the File from here on.
+    let mut file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(io_err("stat"))?;
     if !meta.is_file() {
         return Err(not_regular());
@@ -296,16 +291,35 @@ pub fn import(path: &str, store: &Store) -> Result<Imported, ImportError> {
     let text = std::str::from_utf8(&data)
         .map_err(|_| ImportError::Conf(err(None, None, "file is not UTF-8 text")))?;
     let imported = parse(text).map_err(ImportError::Conf)?;
+    // Deliberately not an error: a corrupt old key is no use to restore, and the import replaces it anyway.
+    let previous = store.load_private_key().unwrap_or(None);
     store
         .save_private_key(&imported.private_key)
         .map_err(ImportError::Store)?;
-    store
-        .save_profile(&imported.profile)
-        .map_err(ImportError::Store)?;
-    fs::remove_file(path).map_err(|source| ImportError::NotDeleted {
+    // Two files cannot be replaced atomically together; a new key next to the old profile would not match the
+    // server, so the old key is put back.
+    if let Err(source) = store.save_profile(&imported.profile) {
+        let key_restored = previous.is_some_and(|old| store.save_private_key(&old).is_ok());
+        return Err(ImportError::ProfileNotSaved {
+            key_restored,
+            source,
+        });
+    }
+    let not_deleted = |source| ImportError::NotDeleted {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    // Only the file that was read is deleted, not one renamed over it since. Someone who can write to the
+    // directory could still swap it between this check and the unlink, but could delete that name anyway.
+    // SAFETY: zeroed is a valid `stat`; a valid directory descriptor and a NUL-terminated name.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let (dir, at) = (dir.as_raw_fd(), libc::AT_SYMLINK_NOFOLLOW);
+    cvt(unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, at) }).map_err(not_deleted)?;
+    if (st.st_dev, st.st_ino) != (meta.dev(), meta.ino()) {
+        return Err(not_deleted(io::Error::other("replaced after it was read")));
+    }
+    // SAFETY: a valid directory descriptor and a NUL-terminated name.
+    cvt(unsafe { libc::unlinkat(dir, name.as_ptr(), 0) }).map_err(not_deleted)?;
     Ok(imported)
 }
 
@@ -314,6 +328,7 @@ mod tests {
     use super::*;
     use crate::keys::PresharedKey;
     use crate::store::tests::TempDir;
+    use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn conf(private: &str) -> String {
@@ -331,7 +346,7 @@ mod tests {
     #[test]
     fn parses_a_standard_conf() {
         let key = PrivateKey::generate().unwrap();
-        let imported = parse(&conf(&key.to_base64())).unwrap();
+        let imported = parse(&format!("\u{feff}{}", conf(&key.to_base64()))).unwrap();
         assert_eq!(imported.private_key.public_key(), key.public_key());
         let summary = imported.profile.summary();
         assert_eq!(summary.addresses, ["10.8.0.2/24", "fd00:8::2/64"]);
@@ -428,22 +443,19 @@ mod tests {
         fs::write(&big, vec![b'#'; MAX_CONF_SIZE as usize + 1]).unwrap();
         fs::create_dir(tmp.0.join("dir.conf")).unwrap();
 
+        let bad = |name: &str| import(tmp.0.join(name).to_str().unwrap(), &store).unwrap_err();
         assert!(matches!(
             import("real.conf", &store),
             Err(ImportError::BadPath)
         ));
-        assert!(matches!(
-            import(tmp.0.join("x.txt").to_str().unwrap(), &store),
-            Err(ImportError::BadPath)
-        ));
+        assert!(matches!(bad("x.txt"), ImportError::BadPath));
         for name in ["link.conf", "dir.conf"] {
-            let r = import(tmp.0.join(name).to_str().unwrap(), &store);
-            assert!(matches!(r, Err(ImportError::NotRegularFile(_))), "{name}");
+            assert!(
+                matches!(bad(name), ImportError::NotRegularFile(_)),
+                "{name}"
+            );
         }
-        assert!(matches!(
-            import(big.to_str().unwrap(), &store),
-            Err(ImportError::TooLarge)
-        ));
+        assert!(matches!(bad("big.conf"), ImportError::TooLarge));
         assert!(real.exists() && store.load_private_key().unwrap().is_none());
     }
 
@@ -460,10 +472,16 @@ mod tests {
         fs::create_dir(&locked).unwrap();
         let path = locked.join("wg0.conf");
         fs::write(&path, conf(&PrivateKey::generate().unwrap().to_base64())).unwrap();
+        /// Makes the directory writable again even if the test panics, so TempDir can remove it.
+        struct Unlock<'a>(&'a Path);
+        impl Drop for Unlock<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
-        let result = import(path.to_str().unwrap(), &store);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        let e = result.unwrap_err();
+        let _unlock = Unlock(&locked);
+        let e = import(path.to_str().unwrap(), &store).unwrap_err();
         assert!(matches!(e, ImportError::NotDeleted { .. }), "{e:?}");
         assert!(e.to_string().contains("were imported"), "{e}");
         assert!(store.load_profile().unwrap().is_some());
