@@ -39,33 +39,24 @@ and the next steps, so any person or agent can pick the work up.
 - After opening a PR: watch CI and fix failures. Address each review comment one by one, and resolve each one
   after it is fixed.
 
-### 1.3 CI on self-hosted runners (public repository)
+### 1.3 CI on GitHub-hosted runners (public repository)
 
-A public repo on self-hosted runners lets anyone who opens a PR run code on the runner host, and access to the
-Docker socket is effectively root on that host. So:
+All workflows run on GitHub-hosted runners (`ubuntu-latest`): a fresh VM per job, no persistent host to
+compromise. Fork PRs still run their own edited copy of the workflow, so:
 
-- **The real controls** are repository and runner settings, not the workflow file, because a fork PR runs its
-  own edited copy of `ci.yml`:
-  - "Require approval for all outside collaborators" for fork PR workflows;
-  - the self-hosted runners sit in a runner group limited to this repository (and, where available, to workflows
-    from `refs/heads/main`), and are ephemeral or VM-isolated.
-  Until the approval setting is on, treat the self-hosted runners as exposed.
-- `ci.yml` adds routing and a guard step: a first `runner` job sends fork PRs to `ubuntu-latest`, and every job
-  starts with a step that fails on a self-hosted runner for a fork PR. This only stops honest PRs. It is defence in
-  depth, not a security boundary. Job names stay the same on both runner types, so required status checks work.
+- **The real control** is the repository setting "Require approval for all outside collaborators" for fork PR
+  workflows, not the workflow file.
 - Never use `pull_request_target` or `workflow_run` together with a checkout of PR code.
-- Repository setting: "Require approval for all outside collaborators" for fork PR workflows.
-- PRs from forks get lint/test only, on GitHub-hosted runners, with no secrets.
-- Prefer ephemeral runners (one job per runner, recreated afterwards) or runners in an isolated VM.
+- PRs from forks run with no secrets (read-only token).
 - `permissions:` is set to the minimum in every workflow (default `contents: read`).
 - Build containers use a pinned image (version and digest) and run as the runner user, so a cancelled job cannot
   leave root-owned files in the workspace.
 - **Cleanup:** every job that creates resources ends with an `if: always()` step that runs
   `tools/ci-cleanup.sh <job label>`. It removes the build tree and only the containers labelled
   `ci.job=<run_id>-<attempt>-<job>`. Containers also carry the run-wide label `ci.run=<run_id>-<attempt>`. Never run
-  a global `docker system prune`, because parallel jobs may still need their resources. Each workflow also ends
-  with an `if: always()` cleanup job that removes leftover containers of the run. Docker state is per host, so
-  that job only helps on the same host. Ephemeral runners cover the rest. New workflows follow the same pattern.
+  a global `docker system prune`, because parallel jobs may still need their resources. Every job
+  that creates resources ends with an `if: always()` cleanup step. A separate final cleanup job is only useful on
+  self-hosted or persistent runners (Docker state is per host), so hosted-runner workflows do not have one.
 
 ### 1.4 Design before code
 
@@ -87,7 +78,7 @@ maintainer before implementation.
 | Repository | Docs (`README.md`, this file, `docs/vpn/`), a Cargo workspace (`crates/rm-common`) and CI (`.github/workflows/ci.yml`, `tools/ci-cleanup.sh`). No plugin code yet. |
 | VPN design | Written: [docs/vpn/DESIGN.md](vpn/DESIGN.md). Direction approved. |
 | Task plan | [docs/vpn/TASKS.md](vpn/TASKS.md): one PR per task, device tasks marked **DEVICE** |
-| CI | Self-hosted runners `[self-hosted, local-hosted]` with Docker. Cleanup and runner security rules are in §1.3. |
+| CI | GitHub-hosted runners (`ubuntu-latest`) with Docker. Cleanup and runner security rules are in §1.3. |
 | Phase 0 spike | Not started |
 | xovi / AppLoad on the tablet | Not installed |
 | Server side (WireGuard on the home firewall) | Not configured yet |
