@@ -1,5 +1,5 @@
-//! The protected store (DESIGN §6): the private key and the profile, `0600` files in a `0700` directory under
-//! [`rm_common::paths::DATA_DIR`].
+//! The protected store (DESIGN §6): the private key, the profile and the home networks (DESIGN §7), `0600` files in
+//! a `0700` directory under [`rm_common::paths::DATA_DIR`].
 
 use std::ffi::{CString, OsStr};
 use std::fmt;
@@ -10,17 +10,20 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-use rm_common::ipc::ProfileInput;
+use rm_common::ipc::{HomeNetwork, ProfileInput};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::home::{Gateway, Home, HomeError, MAX_HOMES};
 use crate::keys::{KeyError, PrivateKey};
 use crate::profile::{Cidr, Profile, ProfileError};
 
 pub const PRIVATE_KEY_FILE: &str = "private.key";
 pub const PROFILE_FILE: &str = "profile.json";
-/// Both files are far smaller; a bigger one was not written by the daemon and is not read into memory.
+pub const HOMES_FILE: &str = "homes.json";
+/// All files are far smaller; a bigger one was not written by the daemon and is not read into memory.
 const MAX_FILE_SIZE: u64 = 64 * 1024;
 /// Fixed encoding buffer for the profile. The canonical profile, even with every list full, is under 2 KiB.
 const PROFILE_BUF: usize = 4 * 1024;
@@ -40,6 +43,8 @@ pub enum StoreError {
     Unsafe { path: PathBuf, reason: &'static str },
     /// A file exists but does not hold what the daemon wrote. Never includes the content.
     Corrupt { path: PathBuf, reason: String },
+    /// Already [`MAX_HOMES`] home networks.
+    TooManyHomes { path: PathBuf },
 }
 
 impl fmt::Display for StoreError {
@@ -54,6 +59,11 @@ impl fmt::Display for StoreError {
             StoreError::Corrupt { path, reason } => {
                 write!(f, "store: {} is invalid: {reason}", path.display())
             }
+            StoreError::TooManyHomes { path } => write!(
+                f,
+                "store: {} already holds {MAX_HOMES} home networks; remove one first",
+                path.display()
+            ),
         }
     }
 }
@@ -119,6 +129,8 @@ pub struct Store {
     /// Every file operation goes through this descriptor (`openat`, `renameat`, `unlinkat`), so replacing the
     /// directory path with a symlink after [`Store::open`] has no effect.
     fd: File,
+    /// Held across load, change and save of `homes.json`, so concurrent home changes cannot lose one another.
+    homes: Mutex<()>,
 }
 
 impl Store {
@@ -151,6 +163,7 @@ impl Store {
         let store = Store {
             dir: dir.to_path_buf(),
             fd,
+            homes: Mutex::new(()),
         };
         store.remove_leftovers()?;
         Ok(store)
@@ -161,7 +174,9 @@ impl Store {
         for entry in fs::read_dir(&self.dir).map_err(io_err("list", &self.dir))? {
             let name = entry.map_err(io_err("list", &self.dir))?.file_name();
             let text = name.to_string_lossy();
-            let ours = text.starts_with(PRIVATE_KEY_FILE) || text.starts_with(PROFILE_FILE);
+            let ours = [PRIVATE_KEY_FILE, PROFILE_FILE, HOMES_FILE]
+                .iter()
+                .any(|f| text.starts_with(f));
             match (ours && text.ends_with(TMP_SUFFIX)).then(|| self.unlinkat(&name)) {
                 Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(io_err("remove leftover", &self.dir.join(&name))(e))
@@ -249,6 +264,72 @@ impl Store {
         Profile::from_input(&input)
             .map(Some)
             .map_err(|e: ProfileError| self.corrupt(PROFILE_FILE, e.to_string()))
+    }
+
+    /// The home networks, oldest first; empty when none was marked yet. Every entry is validated again.
+    pub fn load_homes(&self) -> Result<Vec<Home>, StoreError> {
+        let Some(json) = self.read(HOMES_FILE)? else {
+            return Ok(Vec::new());
+        };
+        let networks: Vec<HomeNetwork> = serde_json::from_slice(&json).map_err(|e| {
+            let at = format!("not a home list (line {}, column {})", e.line(), e.column());
+            self.corrupt(HOMES_FILE, at)
+        })?;
+        let homes = networks.iter().map(Home::from_network);
+        homes
+            .collect::<Result<_, HomeError>>()
+            .map_err(|e| self.corrupt(HOMES_FILE, e.to_string()))
+    }
+
+    /// Adds `home`, or updates the SSID of the entry with the same gateway IP and MAC. `true` when it is new.
+    pub fn add_home(&self, home: Home) -> Result<bool, StoreError> {
+        // The lock guards no data, so a panic while it was held leaves nothing inconsistent.
+        let _guard = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut homes = self.load_homes()?;
+        let full = homes.len() >= MAX_HOMES;
+        let added = match homes.iter_mut().find(|h| h.gateway == home.gateway) {
+            // Nothing new: no write, which spares the flash.
+            Some(existing) if home.ssid.is_none() || home.ssid == existing.ssid => {
+                return Ok(false)
+            }
+            Some(existing) => {
+                existing.ssid = home.ssid;
+                false
+            }
+            None if full => {
+                let path = self.dir.join(HOMES_FILE);
+                return Err(StoreError::TooManyHomes { path });
+            }
+            None => {
+                homes.push(home);
+                true
+            }
+        };
+        self.save_homes(&homes)?;
+        Ok(added)
+    }
+
+    /// Removes the entry with this gateway IP and MAC; `false` when there is none.
+    pub fn remove_home(&self, gateway: &Gateway) -> Result<bool, StoreError> {
+        let _guard = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut homes = self.load_homes()?;
+        let before = homes.len();
+        homes.retain(|h| h.gateway != *gateway);
+        if homes.len() == before {
+            return Ok(false);
+        }
+        self.save_homes(&homes).map(|()| true)
+    }
+
+    fn save_homes(&self, homes: &[Home]) -> Result<(), StoreError> {
+        let networks: Vec<HomeNetwork> = homes.iter().map(Home::to_network).collect();
+        // No secrets here, so a growing Vec is fine; MAX_HOMES short entries stay far below MAX_FILE_SIZE.
+        let json = serde_json::to_vec(&networks).map_err(|e| StoreError::Io {
+            op: "encode",
+            path: self.dir.join(HOMES_FILE),
+            source: e.into(),
+        })?;
+        self.write(HOMES_FILE, &json)
     }
 
     fn corrupt(&self, name: &str, reason: String) -> StoreError {
@@ -458,6 +539,40 @@ pub(crate) mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let err = store.load_profile().unwrap_err();
         assert!(matches!(err, StoreError::Unsafe { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn homes_are_added_once_and_removed_by_ip_and_mac() {
+        use crate::home::tests::home;
+        let tmp = TempDir::new("store-homes");
+        let store = Store::open(&tmp.0).unwrap();
+        assert!(store.load_homes().unwrap().is_empty());
+        assert!(store.add_home(home(1, None)).unwrap());
+        assert_eq!(mode(&tmp.0.join(HOMES_FILE)), 0o600);
+        assert!(store.add_home(home(254, Some("Cabin"))).unwrap());
+        // Marking the same network again adds nothing; it fills in an SSID but never forgets one.
+        assert!(!store.add_home(home(1, Some("Home"))).unwrap());
+        assert!(!store.add_home(home(1, None)).unwrap());
+        let both = [home(1, Some("Home")), home(254, Some("Cabin"))];
+        assert_eq!(store.load_homes().unwrap(), both);
+        let mut other_router = home(1, None).gateway;
+        other_router.mac[5] ^= 1;
+        assert!(!store.remove_home(&other_router).unwrap());
+        assert!(store.remove_home(&home(1, None).gateway).unwrap());
+        assert_eq!(store.load_homes().unwrap(), [home(254, Some("Cabin"))]);
+        for last in 2..=MAX_HOMES as u8 {
+            store.add_home(home(last, None)).unwrap();
+        }
+        let err = store.add_home(home(200, None)).unwrap_err();
+        assert!(matches!(err, StoreError::TooManyHomes { .. }), "{err:?}");
+        // A file not written by the daemon is an error, never an empty or partial list.
+        let entry = r#"{"gateway_ipv4":"192.0.2.1","gateway_mac":"02:00:5e:00:53:01","ssid":null}"#;
+        let bad_mac = format!("[{}]", entry.replace("02:00", "zz:00"));
+        for json in ["{}".to_string(), bad_mac] {
+            fs::write(tmp.0.join(HOMES_FILE), json).unwrap();
+            let err = store.load_homes().unwrap_err();
+            assert!(matches!(err, StoreError::Corrupt { .. }), "{err:?}");
+        }
     }
 
     #[test]

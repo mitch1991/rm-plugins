@@ -21,6 +21,8 @@ const RTA_PRIORITY: u16 = 6;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_VIA: u16 = 18;
 pub(crate) const RTA_TABLE: u16 = 15;
+/// <linux/neighbour.h>
+pub(crate) const NDA_DST: u16 = 1;
 /// `rtm_flags` of a route whose next hop cannot be used: `RTNH_F_DEAD` and `RTNH_F_LINKDOWN`.
 const RTNH_F_UNUSABLE: u32 = 0x1 | 0x10;
 const RTN_UNICAST: u8 = 1;
@@ -309,6 +311,27 @@ fn pick_uplink(
     Ok(best.and_then(|(_, _, uplink)| uplink))
 }
 
+/// The IPv4 default gateway from a route dump: the default route [`pick_uplink`] picks among the default routes
+/// alone, so a more specific route that happens to cover `0.0.0.0` never counts. `None` without one, or when it has
+/// no gateway (an on-link default route).
+fn pick_default_gateway(
+    op: &'static str,
+    dump: &[impl AsRef<[u8]>],
+    skip: &[u32],
+) -> Result<Option<(u32, Ipv4Addr)>, NetlinkError> {
+    // A message shorter than rtmsg stays in, so pick_uplink reports it as malformed.
+    let defaults: Vec<&[u8]> = dump
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|r| r.len() < 12 || r[1] == 0)
+        .collect();
+    let uplink = pick_uplink(op, Ipv4Addr::UNSPECIFIED.into(), &defaults, skip)?;
+    Ok(uplink.and_then(|u| match u.gateway {
+        Some(IpAddr::V4(gw)) => Some((u.oif, gw)),
+        _ => None,
+    }))
+}
+
 /// The route is not there. `EAFNOSUPPORT`: IPv6 is disabled (`ipv6.disable=1`), so no IPv6 route can exist; start-up
 /// deletes the IPv6 kill switch routes on every kernel.
 fn not_found(e: &NetlinkError) -> bool {
@@ -362,6 +385,38 @@ impl Routes {
             op: OP,
             reason: "no usable route to the endpoint outside the tunnel (no network?)",
         })
+    }
+
+    /// The IPv4 default gateway and its link, outside the tunnel (`wg0`'s index, once it exists) and `usb0`, for home
+    /// detection (DESIGN §7). See [`pick_default_gateway`].
+    pub fn default_gateway(
+        &mut self,
+        tunnel: Option<u32>,
+    ) -> Result<Option<(u32, Ipv4Addr)>, NetlinkError> {
+        const OP: &str = "find the default gateway";
+        let header = rtmsg(libc::AF_INET as u8, 0, 0, 0, 0);
+        let mut msg = Message::new(libc::RTM_GETROUTE, libc::NLM_F_DUMP as u16, &header);
+        let dump = self.sock.request(OP, &mut msg)?;
+        // Index 0 is no link, so it never matches.
+        pick_default_gateway(OP, &dump, &[tunnel.unwrap_or(0), usb_index()])
+    }
+
+    /// The kernel's neighbour entry (`struct ndmsg` and its attributes) for IPv4 `ip` on link `oif`, read with a
+    /// targeted `RTM_GETNEIGH` (Linux 5.0+) instead of a dump. `None` when there is none, or the link is gone.
+    pub(crate) fn neighbour(
+        &mut self,
+        oif: u32,
+        ip: Ipv4Addr,
+    ) -> Result<Option<Vec<u8>>, NetlinkError> {
+        let mut header = [libc::AF_INET as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; // struct ndmsg
+        header[4..8].copy_from_slice(&oif.to_ne_bytes());
+        let mut msg = Message::new(libc::RTM_GETNEIGH, 0, &header);
+        msg.attr(NDA_DST, &ip.octets());
+        match self.sock.request("get neighbour", &mut msg) {
+            Ok(replies) => Ok(replies.first().map(|r| r.to_vec())),
+            Err(e) if not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Adds a route; fails with `EEXIST` if an identical one is already there. Record it in the journal first.
@@ -603,6 +658,21 @@ mod tests {
         assert_eq!(v6, None, "IPv4 routes never match an IPv6 endpoint");
         assert_eq!(pick(&[]), None);
         assert!(pick_uplink("t", ENDPOINT.into(), &[vec![0; 4]], &[]).is_err());
+    }
+
+    #[test]
+    fn default_gateway_is_the_best_default_route_only() {
+        let pick = |dump: &[Vec<u8>]| pick_default_gateway("t", dump, &[9]).unwrap();
+        let d = |oif, gw, metric| dumped(0, RTN_UNICAST, 0, 254, oif, gw, metric);
+        let mut covering = dumped(8, RTN_UNICAST, 0, 254, 4, 5, 0);
+        // RTA_DST 0.0.0.0/8: its value follows rtmsg, RTA_TABLE and its own attribute header.
+        covering[24..28].copy_from_slice(&[0; 4]);
+        let mut dump = vec![d(3, 1, 600), d(3, 2, 100), d(9, 3, 0), covering];
+        assert_eq!(pick(&dump), Some((3, Ipv4Addr::new(192, 0, 2, 2))));
+        let mut on_link = Message::new(0, 0, &rtmsg(2, 0, 3, 0, RTN_UNICAST));
+        on_link.attr(RTA_OIF, &4u32.to_ne_bytes());
+        dump.push(on_link.finish(1)[16..].to_vec());
+        assert_eq!(pick(&dump), None, "an on-link default route has no gateway");
     }
 
     #[test]
