@@ -245,28 +245,34 @@ fn contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
 }
 
 /// Picks the uplink for `dst` from a dump of the routing tables, as the kernel would without the daemon's routes:
-/// the longest matching prefix, then the lowest metric, among the main table's unicast routes with one usable next
-/// hop that are neither the daemon's own nor through `skip` (`wg0`, `usb0`). The kernel itself cannot be asked
-/// once the tunnel is up: it answers with `wg0` or a kill switch blackhole.
+/// the longest matching prefix, then the lowest metric, among the main table's routes of `dst`'s family that are
+/// not the daemon's own, not source- or TOS-specific, not on a dead link and not through `skip` (`wg0`, `usb0`).
+/// `None` when nothing matches, or when the winner cannot carry the handshake: someone else's blackhole,
+/// unreachable or prohibit route (a policy the daemon must not route around), or a route without one next hop of
+/// `dst`'s family. The kernel itself cannot be asked once the tunnel is up: it answers with `wg0` or a kill switch
+/// blackhole.
 fn pick_uplink(
     op: &'static str,
     dst: IpAddr,
     dump: &[impl AsRef<[u8]>],
     skip: &[u32],
 ) -> Result<Option<Uplink>, NetlinkError> {
-    let mut best: Option<(u8, u32, Uplink)> = None;
+    let mut best: Option<(u8, u32, Option<Uplink>)> = None;
     for reply in dump {
         let reply = reply.as_ref();
         let header = reply
             .get(..12)
             .ok_or_else(|| malformed(op, "short route message"))?;
         let flags = u32::from_ne_bytes(header[8..12].try_into().unwrap());
-        let other = header[0] != family(dst) || header[7] != RTN_UNICAST;
+        let specific = header[2] != 0 || header[3] != 0; // rtm_src_len, rtm_tos
+        let other = header[0] != family(dst) || specific;
         if other || header[5] == PROTOCOL || flags & RTNH_F_UNUSABLE != 0 {
             continue;
         }
         let (mut table, mut net, mut oif, mut gateway, mut metric) =
             (u32::from(header[4]), None, None, None, 0);
+        // Not a flag reset in the loop: the kernel sends `RTA_VIA` before `RTA_OIF`.
+        let mut usable = header[7] == RTN_UNICAST;
         for (ty, v) in attrs(op, &reply[12..])? {
             let bad = || malformed(op, "route attribute has the wrong size");
             let ip = |v: &[u8]| match v.len() {
@@ -282,7 +288,7 @@ fn pick_uplink(
                 RTA_GATEWAY => gateway = Some(ip(v)?),
                 RTA_PRIORITY => metric = u32_of(v)?,
                 // No single next hop of the endpoint's family: the handshake cannot be pointed at it.
-                RTA_VIA | RTA_MULTIPATH => oif = None,
+                RTA_VIA | RTA_MULTIPATH => usable = false,
                 _ => {}
             }
         }
@@ -290,16 +296,17 @@ fn pick_uplink(
             IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
             IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         });
-        let Some(oif) = oif.filter(|o| !skip.contains(o)) else {
+        if oif.is_some_and(|o| skip.contains(&o)) {
             continue;
-        };
+        }
+        let uplink = oif.filter(|_| usable).map(|oif| Uplink { oif, gateway });
         let prefix = header[1];
         let better = best.is_none_or(|(p, m, _)| prefix > p || (prefix == p && metric < m));
         if table == u32::from(RT_TABLE_MAIN) && contains(net, prefix, dst) && better {
-            best = Some((prefix, metric, Uplink { oif, gateway }));
+            best = Some((prefix, metric, uplink));
         }
     }
-    Ok(best.map(|(_, _, uplink)| uplink))
+    Ok(best.and_then(|(_, _, uplink)| uplink))
 }
 
 fn not_found(e: &NetlinkError) -> bool {
@@ -349,11 +356,9 @@ impl Routes {
         let header = rtmsg(family(dst), 0, 0, 0, 0);
         let mut msg = Message::new(libc::RTM_GETROUTE, libc::NLM_F_DUMP as u16, &header);
         let dump = self.sock.request(OP, &mut msg)?;
-        // SAFETY: a NUL-terminated name; 0 means no such interface.
-        let usb = unsafe { libc::if_nametoindex(USB_IFNAME.as_ptr()) };
-        pick_uplink(OP, dst, &dump, &[tunnel, usb])?.ok_or(NetlinkError::Unexpected {
+        pick_uplink(OP, dst, &dump, &[tunnel, usb_index()])?.ok_or(NetlinkError::Unexpected {
             op: OP,
-            reason: "no route to the endpoint outside the tunnel (no network?)",
+            reason: "no usable route to the endpoint outside the tunnel (no network?)",
         })
     }
 
@@ -377,10 +382,15 @@ impl Routes {
     }
 }
 
+/// `usb0`'s index, 0 when there is no `usb0`.
+fn usb_index() -> u32 {
+    // SAFETY: a NUL-terminated name; 0 means no such interface.
+    unsafe { libc::if_nametoindex(USB_IFNAME.as_ptr()) }
+}
+
 /// `usb0` carries USB SSH, the recovery path (DESIGN §9): the tunnel never routes over it.
 fn check_not_usb(op: &'static str, oif: u32) -> Result<(), NetlinkError> {
-    // SAFETY: a NUL-terminated name; 0 means no such interface.
-    let usb = unsafe { libc::if_nametoindex(USB_IFNAME.as_ptr()) };
+    let usb = usb_index();
     match usb != 0 && oif == usb {
         true => Err(NetlinkError::Unexpected {
             op,
@@ -546,17 +556,34 @@ mod tests {
             })
         };
         let default = |metric, gw| dumped(0, RTN_UNICAST, 0, 254, 3, gw, metric);
-        // The lowest metric among the defaults; the daemon's own, wg0, other tables and dead links never count.
+        // The lowest metric among the defaults; the daemon's own, wg0, other tables, dead links and source- or
+        // TOS-specific routes never count.
         let mut dump = vec![default(600, 1), default(100, 2), default(50, 3)];
         dump[2][5] = PROTOCOL;
         dump.push(dumped(24, RTN_UNICAST, 0, 254, 9, 4, 0));
         dump.push(dumped(24, RTN_UNICAST, 0, 100, 4, 5, 0));
         dump.push(dumped(24, RTN_UNICAST, 0x10, 254, 4, 6, 0));
-        dump.push(dumped(24, RTN_BLACKHOLE, 0, 254, 4, 7, 0));
+        for byte in [2, 3] {
+            let mut specific = dumped(24, RTN_UNICAST, 0, 254, 4, 7, 0);
+            specific[byte] = 8;
+            dump.push(specific);
+        }
         assert_eq!(pick(&dump), up(3, 2));
         // A longer prefix wins over any metric.
         dump.push(dumped(24, RTN_UNICAST, 0, 254, 4, 8, 900));
         assert_eq!(pick(&dump), up(4, 8));
+        // A winner that cannot carry the handshake is no route, not a fall back to a less specific one: someone
+        // else's blackhole, or a next hop of the other family (`RTA_VIA` comes before `RTA_OIF`, as the kernel
+        // sends it).
+        let mut via = Message::new(0, 0, &rtmsg(2, 24, 3, 0, RTN_UNICAST));
+        via.attr(RTA_TABLE, &254u32.to_ne_bytes())
+            .attr(RTA_DST, &[198, 51, 100, 0])
+            .attr(RTA_VIA, &[10, 0, 0, 0])
+            .attr(RTA_OIF, &4u32.to_ne_bytes());
+        let blackhole = dumped(25, RTN_BLACKHOLE, 0, 254, 4, 9, 0);
+        for refused in [via.finish(1)[16..].to_vec(), blackhole] {
+            assert_eq!(pick(&[&dump[..], &[refused]].concat()), None);
+        }
         let elsewhere = pick_uplink("t", [203, 0, 113, 9].into(), &dump, &[9]).unwrap();
         assert_eq!(elsewhere, up(3, 2));
         let v6 = pick_uplink("t", "2001:db8::1".parse().unwrap(), &dump, &[9]).unwrap();
