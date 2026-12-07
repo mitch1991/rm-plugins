@@ -135,6 +135,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "libc",
+ "rm-common",
  "x25519-dalek",
  "zeroize",
 ]
