@@ -2,6 +2,7 @@
 
 #[cfg(feature = "firmware")]
 pub mod firmware;
+pub mod ipc;
 pub mod journal;
 pub mod paths;
 
