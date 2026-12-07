@@ -11,6 +11,7 @@ pub mod netlink;
 pub mod profile;
 pub mod roam;
 pub mod route;
+pub mod sleep;
 pub mod store;
 pub mod teardown;
 #[cfg(test)]
