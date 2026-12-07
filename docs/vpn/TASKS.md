@@ -39,6 +39,8 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 | T10 | Daemon: WireGuard over generic netlink, `wg0` link and addresses | 1 | T8d, T9 |
 | T11 | Daemon: full-tunnel routes, DNS through systemd-resolved, teardown from journal | 1 | T10 |
 | T12 | Daemon: roaming and sleep/resume, home-network detection, leak protection | 1 | T11 |
+| T12b | Daemon: rtnetlink watcher and hostname endpoint lookup through the uplink (split from T12 for the PR size limit) | 1 | T12 |
+| T12c | Daemon: sleep/resume, home detection, stale-handshake error (split from T12 for the PR size limit) | 1 | T12b |
 | T13 | CLI `rm-vpn` and systemd unit, `repair` | 1 | T12 |
 | T14 | **DEVICE**: install xovi on 3.29.1.0 and dump xochitl's QML for patching | 2 | – |
 | T15 | xovi extension `rm-vpn.so` (QML type `RmVpn`) | 2 | T13 |
@@ -123,6 +125,11 @@ so a delete never removes someone else's route), T11b the journaled teardown, T1
 endpoint again through the uplink (DESIGN §8). Kill switch `blackhole` routes. logind sleep/resume: re-apply
 routes and DNS. Home detection compares the default gateway IPv4 + MAC with the stored pairs, for information only. Error state when the handshake is stale. The state never
 toggles by itself (DESIGN §7a).
+Split because of the PR size limit: T12 the kill switch routes (`blackhole`, higher metric, no device) and the
+journaled re-pointing of the endpoint route, which picks the uplink from a routing table dump because the kernel's
+own lookup answers with `wg0` or a blackhole once the tunnel is up; T12b the rtnetlink watcher (ignoring the
+daemon's own route events) and the hostname lookup through the uplink; T12c logind sleep/resume, home detection and
+the stale-handshake error, plus the start-up rule that a crash restart keeps the kill switch in place.
 
 **T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.

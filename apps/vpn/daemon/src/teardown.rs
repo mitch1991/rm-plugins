@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::dbus::DbusError;
 use crate::dns::Resolved;
 use crate::netlink::NetlinkError;
-use crate::route::{Route, Routes};
+use crate::route::{endpoint_route, Route, Routes, Uplink};
 use crate::wg::{Link, WireGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +206,77 @@ pub fn add_routes(journal: &mut Journal, routes: &mut Routes, plan: &[Route]) ->
     Ok(())
 }
 
+/// The route operations [`repoint_endpoint`] needs; [`Routes`] in the daemon, a fake in tests.
+pub trait EndpointRoutes {
+    fn uplink(&mut self, dst: IpAddr, tunnel: u32) -> Result<Uplink, NetlinkError>;
+    fn add(&mut self, route: &Route) -> Result<(), NetlinkError>;
+    fn delete(&mut self, route: &Route) -> Result<bool, NetlinkError>;
+}
+
+impl EndpointRoutes for Routes {
+    fn uplink(&mut self, dst: IpAddr, tunnel: u32) -> Result<Uplink, NetlinkError> {
+        Routes::uplink(self, dst, tunnel)
+    }
+    fn add(&mut self, route: &Route) -> Result<(), NetlinkError> {
+        Routes::add(self, route)
+    }
+    fn delete(&mut self, route: &Route) -> Result<bool, NetlinkError> {
+        Routes::delete(self, route)
+    }
+}
+
+/// Re-points the endpoint host route after a gateway or link change, or at a new `endpoint` address after a
+/// hostname lookup (DESIGN §8). `current` is the endpoint route the daemon put in place and is kept up to date.
+/// Returns whether the kernel's table changed. On any error the old route is still in place (or put back), except
+/// when the kernel itself dropped it, e.g. with Wi-Fi gone and no new uplink yet.
+///
+/// An unchanged route is added again anyway: IPv4 flushes it when its link goes down, so after the same network
+/// comes back it may be missing; `EEXIST` means it is there. A changed one replaces the old route, which is deleted
+/// first, because the kernel takes a route with the same destination and metric for the same one (`EEXIST`). In
+/// that short gap endpoint packets go into `wg0` (which drops them) or the kill switch, never past the tunnel.
+/// Each distinct route is journaled once, so roaming between a few networks does not grow the journal without
+/// bound; an entry for a route that is already gone is harmless on teardown.
+pub fn repoint_endpoint(
+    journal: &mut Journal,
+    routes: &mut impl EndpointRoutes,
+    current: &mut Option<Route>,
+    endpoint: IpAddr,
+    tunnel: u32,
+) -> Result<bool, Error> {
+    let new = endpoint_route(endpoint, routes.uplink(endpoint, tunnel)?);
+    if *current == Some(new) {
+        return match routes.add(&new) {
+            Ok(()) => Ok(true),
+            Err(e) if exists(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        };
+    }
+    if !journal
+        .read_for_undo::<Change>()?
+        .contains(&Change::Route(new))
+    {
+        journal.record(&Change::Route(new))?;
+    }
+    if let Some(old) = current {
+        routes.delete(old)?;
+    }
+    match routes.add(&new) {
+        Ok(()) => {
+            *current = Some(new);
+            Ok(true)
+        }
+        Err(e) => {
+            // Put the old route back. If even that fails, there is none: the next re-point adds one again.
+            if let Some(old) = current {
+                if routes.add(old).is_err_and(|e| !exists(&e)) {
+                    *current = None;
+                }
+            }
+            Err(e.into())
+        }
+    }
+}
+
 /// Points all DNS lookups at the profile's `servers` through `wg0` (`ifindex`), after journaling it. On an error
 /// the caller runs [`teardown`], which reverts the link whether or not resolved took part of it.
 pub fn set_dns(
@@ -258,7 +329,7 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
 mod tests {
     use super::*;
     use crate::netlink::Socket;
-    use crate::route::{full_tunnel, Uplink};
+    use crate::route::{full_tunnel, kill_switch, Uplink, PROTOCOL};
     use crate::store::tests::TempDir;
     use crate::test_util::{add_foreign, dummy, fib_match, in_network_namespace, netns_required};
     use std::io;
@@ -349,6 +420,91 @@ mod tests {
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
     }
 
+    /// A routing table: the uplink to answer, the routes in place, and route adds that fail with `EBUSY`.
+    #[derive(Default)]
+    struct Table {
+        uplink: Option<Uplink>,
+        routes: Vec<Route>,
+        refuse: Vec<Route>,
+    }
+
+    fn errno(e: i32) -> NetlinkError {
+        let source = io::Error::from_raw_os_error(e);
+        NetlinkError::Io { op: "t", source }
+    }
+
+    impl EndpointRoutes for Table {
+        fn uplink(&mut self, _: IpAddr, _: u32) -> Result<Uplink, NetlinkError> {
+            self.uplink.ok_or(errno(libc::ENETUNREACH))
+        }
+        fn add(&mut self, route: &Route) -> Result<(), NetlinkError> {
+            match (self.refuse.contains(route), self.routes.contains(route)) {
+                (true, _) => Err(errno(libc::EBUSY)),
+                (_, true) => Err(errno(libc::EEXIST)),
+                _ => {
+                    self.routes.push(*route);
+                    Ok(())
+                }
+            }
+        }
+        fn delete(&mut self, route: &Route) -> Result<bool, NetlinkError> {
+            let before = self.routes.len();
+            self.routes.retain(|r| r != route);
+            Ok(self.routes.len() < before)
+        }
+    }
+
+    #[test]
+    fn repoint_keeps_an_endpoint_route_in_place() {
+        let tmp = TempDir::new("repoint");
+        let mut journal = Journal::open(&tmp.0.join("journal")).unwrap();
+        let via = |oif| Uplink {
+            oif,
+            gateway: Some(Ipv4Addr::new(192, 0, 2, 1).into()),
+        };
+        let route = |oif| endpoint_route(ENDPOINT.into(), via(oif));
+        let mut table = Table {
+            uplink: Some(via(3)),
+            ..Table::default()
+        };
+        let mut current = None;
+        let mut repoint = |table: &mut Table, current: &mut Option<Route>| {
+            repoint_endpoint(&mut journal, table, current, ENDPOINT.into(), 9)
+        };
+        assert!(repoint(&mut table, &mut current).unwrap());
+        assert!(!repoint(&mut table, &mut current).unwrap(), "already there");
+        // The kernel flushed it with its link; the same uplink is back.
+        table.routes.clear();
+        assert!(repoint(&mut table, &mut current).unwrap());
+        assert_eq!(table.routes, [route(3)]);
+
+        // No uplink, or the new route cannot be added: the old route stays in place.
+        table.uplink = None;
+        assert!(repoint(&mut table, &mut current).is_err());
+        (table.uplink, table.refuse) = (Some(via(4)), vec![route(4)]);
+        assert!(repoint(&mut table, &mut current).is_err());
+        assert_eq!(
+            (table.routes.clone(), current),
+            (vec![route(3)], Some(route(3)))
+        );
+
+        table.refuse.clear();
+        assert!(repoint(&mut table, &mut current).unwrap());
+        table.uplink = Some(via(3));
+        assert!(repoint(&mut table, &mut current).unwrap());
+        assert_eq!(
+            (table.routes.clone(), current),
+            (vec![route(3)], Some(route(3)))
+        );
+        drop(repoint);
+        // Roaming back and forth journals each distinct route once.
+        let journaled = journal.read_for_undo::<Change>().unwrap();
+        assert_eq!(
+            journaled,
+            [Change::Route(route(4)), Change::Route(route(3))]
+        );
+    }
+
     #[test]
     fn a_link_entry_voided_by_link_existed_is_not_undone() {
         let tmp = TempDir::new("teardown-void");
@@ -407,10 +563,46 @@ mod tests {
         assert!(routes.lookup(elsewhere, None).is_err(), "routed into wg0");
         let again = create_link(&mut journal, &mut wg, 1420);
         assert!(matches!(again, Err(Error::LinkExists)), "{again:?}");
+
+        // Roaming: a more specific route through another uplink appears. The kernel can no longer be asked (it
+        // answers with wg0), but the endpoint route still follows the uplink, once.
+        let up1 = dummy(&mut sock, c"up1", [100, 64, 0, 2], 24);
+        add_foreign(&mut sock, [198, 51, 100, 0], 24, up1, [100, 64, 0, 1]);
+        let mut endpoint = Some(plan[0]);
+        let target = (ENDPOINT.into(), link.index);
+        let mut repoint = |routes: &mut Routes, current: &mut Option<Route>| {
+            repoint_endpoint(&mut journal, routes, current, target.0, target.1)
+        };
+        assert!(repoint(&mut routes, &mut endpoint).unwrap());
+        let gateway = Some(Ipv4Addr::new(100, 64, 0, 1).into());
+        let roamed = endpoint_route(ENDPOINT.into(), Uplink { oif: up1, gateway });
+        assert_eq!(endpoint, Some(roamed));
+        let same = repoint(&mut routes, &mut endpoint).unwrap();
+        assert!(!same, "same uplink, no change");
+        assert_eq!(fib_match(&mut sock, ENDPOINT.octets()), (32, PROTOCOL));
+        // As when the link went down and came back: the kernel flushed the route; the same uplink re-adds it.
+        assert!(routes.delete(&roamed).unwrap());
+        assert!(repoint(&mut routes, &mut endpoint).unwrap());
+        assert_eq!(fib_match(&mut sock, ENDPOINT.octets()), (32, PROTOCOL));
+
+        // The kill switch outlives wg0: traffic then hits a blackhole instead of the Wi-Fi default route.
+        add_routes(&mut journal, &mut routes, &kill_switch()).unwrap();
+        assert!(wg.delete().unwrap());
+        match routes.lookup(elsewhere, None) {
+            Err(NetlinkError::Io { source, .. }) if source.raw_os_error() == Some(libc::EINVAL) => {
+            }
+            Err(e) if e.to_string().contains("blackhole") => {}
+            other => panic!("kill switch not in place: {other:?}"),
+        }
+        assert_eq!(routes.uplink(elsewhere, link.index).unwrap(), wifi);
         // As after a reboot: the index the DNS entry names now belongs to another link, which keeps its DNS. The
         // bus is never contacted: it is a path with no bus, so contacting it would fail the teardown.
         journal.record(&Change::Dns { ifindex: up }).unwrap();
-        assert_eq!(journal.read_for_undo::<Change>().unwrap().len(), 7);
+        assert_eq!(
+            journal.read_for_undo::<Change>().unwrap().len(),
+            12,
+            "no duplicate entries"
+        );
 
         drop(journal);
         let mut journal = Journal::open(&path).unwrap();
