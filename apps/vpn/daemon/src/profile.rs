@@ -90,6 +90,12 @@ fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
     plain.then(|| text.parse().ok()).flatten()
 }
 
+/// An address a peer or DNS server can have: not `0.0.0.0`/`::`, multicast or the IPv4 broadcast address.
+fn is_unicast(ip: IpAddr) -> bool {
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    !ip.is_unspecified() && !ip.is_multicast() && !broadcast
+}
+
 /// RFC 1123 host name. An all-digit last label is refused so that a mistyped IPv4 address is not taken as a name.
 fn is_host_name(name: &str) -> bool {
     let label_ok = |l: &str| {
@@ -126,22 +132,27 @@ pub fn parse_endpoint(text: &str) -> Result<Endpoint, ProfileError> {
                 "put an IPv6 address in brackets: [2001:db8::1]:51820",
             ));
         }
+        // A fully qualified name may end in '.', as DNS tools print it; the dot does not change the name.
+        let name = host.strip_suffix('.').unwrap_or(host);
         let host = match host.parse::<Ipv4Addr>() {
             Ok(ip) => Host::Ip(IpAddr::V4(ip)),
-            Err(_) if is_host_name(host) => Host::Name(host.to_ascii_lowercase()),
+            Err(_) if is_host_name(name) => Host::Name(name.to_ascii_lowercase()),
             Err(_) => return Err(invalid(field, "invalid host name or IPv4 address")),
         };
         (host, port)
     };
+    if matches!(host, Host::Ip(ip) if !is_unicast(ip)) {
+        return Err(invalid(field, "must be a unicast address"));
+    }
     let port = digits::<u16>(port)
         .filter(|&p| p != 0)
         .ok_or_else(|| invalid(field, "port must be 1-65535"))?;
     Ok(Endpoint { host, port })
 }
 
-/// `addr/prefix`, or a bare address meaning a single host (`/32` or `/128`).
-pub fn parse_cidr(text: &str) -> Result<Cidr, ProfileError> {
-    let field = "addresses";
+/// `addr/prefix`, or a bare address meaning a single host (`/32` or `/128`). Prefix 0 is refused: on the tunnel
+/// interface it would add an on-link route for the whole address family, including the endpoint.
+fn parse_cidr(field: &'static str, text: &str) -> Result<Cidr, ProfileError> {
     let text = text.trim();
     let (addr, prefix) = match text.split_once('/') {
         Some((addr, prefix)) => (addr, Some(prefix)),
@@ -154,13 +165,15 @@ pub fn parse_cidr(text: &str) -> Result<Cidr, ProfileError> {
     let prefix = match prefix {
         None => max,
         Some(p) => digits::<u8>(p)
-            .filter(|&p| p <= max)
-            .ok_or_else(|| invalid(field, format!("prefix length must be 0-{max}")))?,
+            .filter(|&p| (1..=max).contains(&p))
+            .ok_or_else(|| invalid(field, format!("prefix length must be 1-{max}")))?,
     };
     Ok(Cidr { addr, prefix })
 }
 
-fn list<T>(
+/// Errors give the 1-based entry number (not secret, unlike the value). Duplicates are refused: `ip addr add` and
+/// the resolver configuration would fail on them later.
+fn list<T: PartialEq>(
     field: &'static str,
     items: &[String],
     parse: impl Fn(&str) -> Result<T, ProfileError>,
@@ -171,7 +184,15 @@ fn list<T>(
     if items.len() > MAX_ENTRIES {
         return Err(invalid(field, format!("at most {MAX_ENTRIES} entries")));
     }
-    items.iter().map(|item| parse(item)).collect()
+    let mut parsed: Vec<T> = Vec::with_capacity(items.len());
+    for (n, item) in (1..).zip(items) {
+        let value = parse(item).map_err(|e| invalid(field, format!("entry {n}: {}", e.reason)))?;
+        if parsed.contains(&value) {
+            return Err(invalid(field, format!("entry {n}: duplicate")));
+        }
+        parsed.push(value);
+    }
+    Ok(parsed)
 }
 
 impl Profile {
@@ -189,15 +210,21 @@ impl Profile {
             preshared_key: input
                 .preshared_key
                 .as_ref()
+                // A cleared field in the UI arrives as "": no pre-shared key, not an invalid one.
+                .filter(|psk| !psk.expose().trim().is_empty())
                 .map(|psk| PresharedKey::from_base64(psk.expose()))
                 .transpose()
                 .map_err(key_error("preshared_key"))?,
-            addresses: list("addresses", &input.addresses, parse_cidr)?,
+            addresses: list("addresses", &input.addresses, |s| {
+                parse_cidr("addresses", s)
+            })?,
             // Required: DNS is routed into the tunnel with `~.` (DESIGN §8); without a server lookups would fail.
             dns: list("dns", &input.dns, |s| {
                 s.trim()
                     .parse()
-                    .map_err(|_| invalid("dns", "must be IP addresses"))
+                    .ok()
+                    .filter(|&ip| is_unicast(ip))
+                    .ok_or_else(|| invalid("dns", "must be a unicast IP address"))
             })?,
             mtu,
             // 0 means off, as in `wg` and `.conf` files.
@@ -257,6 +284,7 @@ mod tests {
             ("203.0.113.5:51820", "203.0.113.5:51820"),
             ("[2001:db8::1]:443", "[2001:db8::1]:443"),
             ("host-1.example:1", "host-1.example:1"),
+            ("VPN.example.org.:51820", "vpn.example.org:51820"),
         ];
         for (text, want) in ok {
             assert_eq!(parse_endpoint(text).unwrap().to_string(), want);
@@ -274,6 +302,12 @@ mod tests {
             "a..b:1",
             "256.1.1.1:1",
             "ex ample.org:1",
+            "example.org..:1",
+            "0.0.0.0:1",
+            "255.255.255.255:1",
+            "224.0.0.1:1",
+            "[::]:1",
+            "[ff02::1]:1",
         ];
         for text in bad {
             assert_eq!(
@@ -286,9 +320,11 @@ mod tests {
 
     #[test]
     fn cidrs() {
-        assert_eq!(parse_cidr("10.0.0.2/0").unwrap().prefix, 0);
-        assert_eq!(parse_cidr("fd00::2/64").unwrap().prefix, 64);
+        assert_eq!(parse_cidr("addresses", "10.0.0.2/1").unwrap().prefix, 1);
+        assert_eq!(parse_cidr("addresses", "fd00::2/64").unwrap().prefix, 64);
         for text in [
+            "10.0.0.2/0",
+            "fd00::2/0",
             "10.0.0.2/33",
             "fd00::2/129",
             "10.0.0.2/",
@@ -296,14 +332,14 @@ mod tests {
             "10.0.0/24",
             "x/8",
         ] {
-            assert!(parse_cidr(text).is_err(), "{text:?}");
+            assert!(parse_cidr("addresses", text).is_err(), "{text:?}");
         }
     }
 
     #[test]
     fn rejects_each_invalid_field() {
         type Mutate = fn(&mut ProfileInput);
-        let cases: [(&str, Mutate); 8] = [
+        let cases: [(&str, Mutate); 11] = [
             ("server_public_key", |i| i.server_public_key.push('A')),
             ("preshared_key", |i| {
                 i.preshared_key = Some(Secret::new("short=".into()))
@@ -314,6 +350,11 @@ mod tests {
             }),
             ("dns", |i| i.dns.clear()),
             ("dns", |i| i.dns = vec!["dns.example".into()]),
+            ("dns", |i| i.dns = vec!["0.0.0.0".into()]),
+            ("dns", |i| {
+                i.dns = vec!["10.8.0.1".into(), " 10.8.0.1".into()]
+            }),
+            ("addresses", |i| i.addresses.push("fd00:8::2/128".into())),
             ("mtu", |i| i.mtu = Some(1279)),
             ("mtu", |i| i.mtu = Some(1421)),
         ];
@@ -325,18 +366,52 @@ mod tests {
     }
 
     #[test]
-    fn secrets_stay_out_of_debug_and_errors() {
+    fn list_errors_name_the_entry() {
+        let mut bad = input();
+        bad.dns = vec!["10.8.0.1".into(), "10.8.0.2".into(), "nope".into()];
+        let err = Profile::from_input(&bad).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "dns: entry 3: must be a unicast IP address"
+        );
+    }
+
+    #[test]
+    fn blank_preshared_key_means_none() {
         let mut typed = input();
+        typed.preshared_key = Some(Secret::new("  ".into()));
+        assert!(Profile::from_input(&typed).unwrap().preshared_key.is_none());
+    }
+
+    #[test]
+    fn secrets_stay_out_of_debug_and_errors() {
+        let typed = input();
         let private = PrivateKey::generate().unwrap().to_base64();
         let psk = typed.preshared_key.as_ref().unwrap().expose().to_string();
         let profile = Profile::from_input(&typed).unwrap();
         let shown = format!("{profile:?} {:?}", profile.summary());
         assert!(!shown.contains(&psk[..20]), "{shown}");
 
-        // A private key pasted into the wrong field, with one character too many, must not be echoed.
-        typed.server_public_key = format!("{}A", private.as_str());
-        typed.endpoint = format!("{}:1", private.as_str());
-        let err = Profile::from_input(&typed).unwrap_err();
-        assert!(!format!("{err} {err:?}").contains(&private[..20]));
+        // A private key pasted into a wrong field, with one character too many, must not be echoed. One field at a
+        // time, so each field's own parser produces the error.
+        let pasted = format!("{}A", private.as_str());
+        type Paste = fn(&mut ProfileInput, String);
+        let cases: [(&str, Paste); 3] = [
+            ("endpoint", |i, k| i.endpoint = format!("{k}:1")),
+            ("server_public_key", |i, k| i.server_public_key = k),
+            ("preshared_key", |i, k| {
+                i.preshared_key = Some(Secret::new(k))
+            }),
+        ];
+        for (field, paste) in cases {
+            let mut bad = input();
+            paste(&mut bad, pasted.clone());
+            let err = Profile::from_input(&bad).unwrap_err();
+            assert_eq!(err.field, field);
+            assert!(
+                !format!("{err} {err:?}").contains(&private[..20]),
+                "{field}"
+            );
+        }
     }
 }
