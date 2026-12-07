@@ -20,13 +20,17 @@ pub const JOURNAL_PATH: &str = "/run/rm-vpnd/journal";
 pub const UNIT_NAME: &str = "rm-vpnd.service";
 pub const UNIT_PATH: &str = "/etc/systemd/system/rm-vpnd.service";
 
-/// Module directory for a kernel release, or `None` when the release is not a single plain path component (it
-/// comes from `uname -r` and must not be able to point outside [`KMODS_DIR`]).
-pub fn kmods_dir_for(kernel_release: &str) -> Option<PathBuf> {
-    let plain = !kernel_release.is_empty()
+/// Whether a kernel release is a single plain path component. It comes from `uname -r` and must not be able to
+/// point outside [`KMODS_DIR`].
+pub fn is_plain_release(kernel_release: &str) -> bool {
+    !kernel_release.is_empty()
         && !kernel_release.starts_with('.')
-        && !kernel_release.contains(['/', '\\', '\0']);
-    plain.then(|| PathBuf::from(KMODS_DIR).join(kernel_release))
+        && !kernel_release.contains(['/', '\\', '\0'])
+}
+
+/// Module directory for a kernel release, or `None` when it is not [`is_plain_release`].
+pub fn kmods_dir_for(kernel_release: &str) -> Option<PathBuf> {
+    is_plain_release(kernel_release).then(|| PathBuf::from(KMODS_DIR).join(kernel_release))
 }
 
 #[cfg(test)]
