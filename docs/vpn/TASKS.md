@@ -31,9 +31,11 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 | T7 | `rm-common`: paths, state journal | 1 | T2 |
 | T7b | `rm-common`: IPC protocol (split from T7 for the PR size limit) | 1 | T7 |
 | T7c | `rm-common`: systemd unit helper (split from T7 for the PR size limit) | 1 | T7 |
-| T8 | Daemon: key generation, protected profile store, profile validation, `.conf` import | 1 | T7 |
+| T8 | Daemon: `rm-vpnd` crate, X25519 key generation, strict base64 key decoding | 1 | T7 |
+| T8b | Daemon: profile model and validation (split from T8 for the PR size limit) | 1 | T8 |
+| T8c | Daemon: protected profile store, `.conf` import (split from T8 for the PR size limit) | 1 | T8b |
 | T9 | Daemon: kernel module loader | 1 | T7, T6 |
-| T10 | Daemon: WireGuard over generic netlink, `wg0` link and addresses | 1 | T8, T9 |
+| T10 | Daemon: WireGuard over generic netlink, `wg0` link and addresses | 1 | T8c, T9 |
 | T11 | Daemon: full-tunnel routes, DNS through systemd-resolved, teardown from journal | 1 | T10 |
 | T12 | Daemon: roaming and sleep/resume, home-network detection, leak protection | 1 | T11 |
 | T13 | CLI `rm-vpn` and systemd unit, `repair` | 1 | T12 |
@@ -99,7 +101,8 @@ file. Both were split from T7 for the PR size limit.
 **T8 Keys and profile.** X25519 key generation. Store files are created `0600` inside a `0700` directory under
 `/home/root/.local/share/rm-plugins/vpn/`. The profile model is validated: base64 key length and alphabet,
 endpoint, CIDR, DNS, MTU range. Import of a standard `.conf` deletes the file after it is moved into the store.
-Tests check that no `Debug`/log output contains the private key.
+Tests check that no `Debug`/log output contains the private key. Split for the PR size limit: **T8** keys
+(the X25519 crates alone add about 120 lines to `Cargo.lock`), **T8b** profile validation, **T8c** store and import.
 
 **T9 Module loader.** Loads only from `kmods/<uname -r>/`, in dependency order, with `finit_module`. Stock
 dependencies come from `/lib/modules` (`.ko.zst` is decompressed in user space if the kernel can't). An unknown
