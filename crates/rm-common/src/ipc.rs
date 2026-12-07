@@ -1,0 +1,487 @@
+//! Versioned JSON protocol between `rm-vpnd` and its clients (CLI, `rm-vpn.so`) over [`crate::paths::SOCKET_PATH`].
+//!
+//! One message per line: compact JSON and `\n`, at most [`MAX_MESSAGE_SIZE`] bytes including the newline.
+//! Request `{"v":1,"cmd":{"type":"up"}}` or `{"v":1,"cmd":{"type":"set_kill_switch","args":{"enabled":true}}}`, response `{"v":1,"result":{"ok":{"type":"done"}}}` or
+//! `{"v":1,"result":{"error":{"code":"no_profile","message":"..."}}}`.
+//!
+//! No secrets in responses: [`Secret`] has no `Serialize` impl, so a response type holding one does not compile.
+//! A request field opts in explicitly with `serialize_with = "expose_secret"`.
+
+use std::fmt;
+use std::io::{self, BufRead, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+
+use serde::{Deserialize, Serialize, Serializer};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub v: u32,
+    pub cmd: Command,
+}
+
+// Adjacent tagging (`args`) because with internal tagging serde ignores unknown keys next to a unit variant.
+/// `ImportConf` takes the path of a WireGuard `.conf` the user copied to the tablet; the daemon moves its values
+/// into the store.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "type",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Command {
+    Status,
+    Up,
+    Down,
+    GenerateKeys,
+    SetProfile(ProfileInput),
+    ImportConf { path: String },
+    MarkHome,
+    ListHomes,
+    RemoveHome { index: usize },
+    SetKillSwitch { enabled: bool },
+}
+
+/// Profile as typed in Settings → VPN. Validated by the daemon, not here.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileInput {
+    pub endpoint: String,
+    pub server_public_key: String,
+    #[serde(
+        default,
+        serialize_with = "expose_secret",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub preshared_key: Option<Secret>,
+    pub addresses: Vec<String>,
+    pub dns: Vec<String>,
+    pub mtu: Option<u16>,
+    pub persistent_keepalive: Option<u16>,
+}
+
+/// A secret sent by a client. `Debug` is redacted and there is deliberately no `Serialize`.
+#[derive(Deserialize, PartialEq, Eq, Clone)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: String) -> Self {
+        Secret(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// For request fields only (see the module docs).
+pub fn expose_secret<S: Serializer>(value: &Option<Secret>, s: S) -> Result<S::Ok, S::Error> {
+    value.as_ref().map(Secret::expose).serialize(s)
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    pub v: u32,
+    pub result: Outcome,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Outcome {
+    Ok(Reply),
+    Error(ErrorReply),
+}
+
+impl Request {
+    pub fn new(cmd: Command) -> Self {
+        Request {
+            v: PROTOCOL_VERSION,
+            cmd,
+        }
+    }
+}
+
+impl Response {
+    pub fn ok(reply: Reply) -> Self {
+        Response {
+            v: PROTOCOL_VERSION,
+            result: Outcome::Ok(reply),
+        }
+    }
+
+    pub fn error(code: ErrorCode, message: impl Into<String>) -> Self {
+        Response {
+            v: PROTOCOL_VERSION,
+            result: Outcome::Error(ErrorReply {
+                code,
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(
+    tag = "type",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Reply {
+    Done,
+    Status { status: Status },
+    PublicKey { public_key: String },
+    Homes { homes: Vec<HomeNetwork> },
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Status {
+    pub state: VpnState,
+    /// Why the state is `error`, or why the VPN cannot be turned on (for example an unsupported software version).
+    pub reason: Option<String>,
+    pub profile: Option<ProfileSummary>,
+    pub public_key: Option<String>,
+    pub last_handshake_secs: Option<u64>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub home_network: bool,
+    pub kill_switch: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnState {
+    Off,
+    Connecting,
+    On,
+    Error,
+}
+
+/// The profile without secrets: the pre-shared key is reported as present or not.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSummary {
+    pub endpoint: String,
+    pub server_public_key: String,
+    pub has_preshared_key: bool,
+    pub addresses: Vec<String>,
+    pub dns: Vec<String>,
+    pub mtu: u16,
+    pub persistent_keepalive: Option<u16>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HomeNetwork {
+    pub gateway_ipv4: String,
+    pub gateway_mac: String,
+    pub ssid: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorReply {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    UnsupportedProtocol,
+    Forbidden,
+    NoProfile,
+    NoKey,
+    KernelNotSupported,
+    Busy,
+    Internal,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    TooLarge,
+    /// The peer closed the connection in the middle of a message.
+    Truncated,
+    /// Malformed JSON. Only the position is kept: serde's message can quote the offending value, which may be a
+    /// secret typed into the wrong field, and this error ends up in logs and responses.
+    Json {
+        line: usize,
+        column: usize,
+    },
+    UnsupportedVersion(u32),
+    NotRoot(u32),
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        match e.io_error_kind() {
+            Some(kind) => Error::Io(kind.into()),
+            None => Error::Json {
+                line: e.line(),
+                column: e.column(),
+            },
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "socket error: {e}"),
+            Error::TooLarge => write!(f, "message larger than {MAX_MESSAGE_SIZE} bytes"),
+            Error::Truncated => write!(f, "connection closed in the middle of a message"),
+            Error::Json { line, column } => write!(f, "invalid message at {line}:{column}"),
+            Error::UnsupportedVersion(v) => write!(
+                f,
+                "protocol version {v} is not supported (expected {PROTOCOL_VERSION})"
+            ),
+            Error::NotRoot(uid) => write!(f, "client uid {uid} is not root"),
+        }
+    }
+}
+
+// No `source()`: `Display` already includes the I/O error, and printing both would repeat it.
+impl std::error::Error for Error {}
+
+impl Error {
+    /// The response the daemon sends when a request fails before it reaches a handler.
+    pub fn to_response(&self) -> Response {
+        let code = match self {
+            Error::Io(_) => ErrorCode::Internal,
+            Error::TooLarge | Error::Truncated | Error::Json { .. } => ErrorCode::BadRequest,
+            Error::UnsupportedVersion(_) => ErrorCode::UnsupportedProtocol,
+            Error::NotRoot(_) => ErrorCode::Forbidden,
+        };
+        Response::error(code, self.to_string())
+    }
+}
+
+/// Reads one message without its newline. `Ok(None)` means the peer closed the connection between messages.
+pub fn read_message<R: BufRead>(r: &mut R) -> Result<Option<Vec<u8>>, Error> {
+    let mut buf = Vec::new();
+    let n = r
+        .by_ref()
+        .take(MAX_MESSAGE_SIZE as u64)
+        .read_until(b'\n', &mut buf)?;
+    match buf.pop() {
+        _ if n == 0 => Ok(None),
+        Some(b'\n') => Ok(Some(buf)),
+        _ if n == MAX_MESSAGE_SIZE => Err(Error::TooLarge),
+        _ => Err(Error::Truncated),
+    }
+}
+
+/// Writes one message. serde_json escapes newlines inside strings, so the output is always a single line.
+pub fn write_message<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), Error> {
+    let mut buf = serde_json::to_vec(msg)?;
+    buf.push(b'\n');
+    if buf.len() > MAX_MESSAGE_SIZE {
+        return Err(Error::TooLarge);
+    }
+    w.write_all(&buf)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Only `v`, read first so an old or new client gets "unsupported version" rather than "unknown command".
+#[derive(Deserialize)]
+struct Versioned {
+    v: u32,
+}
+
+/// Decodes a [`Request`] (daemon side) or a [`Response`] (client side).
+pub fn decode<'a, T: Deserialize<'a>>(msg: &'a [u8]) -> Result<T, Error> {
+    let Versioned { v } = serde_json::from_slice(msg)?;
+    if v != PROTOCOL_VERSION {
+        return Err(Error::UnsupportedVersion(v));
+    }
+    Ok(serde_json::from_slice(msg)?)
+}
+
+/// The socket is created by root but reachable by any local process, so the daemon checks the peer itself.
+pub fn authorize_peer(stream: &UnixStream) -> Result<(), Error> {
+    check_uid(peer_uid(stream)?)
+}
+
+fn check_uid(uid: u32) -> Result<(), Error> {
+    (uid == 0).then_some(()).ok_or(Error::NotRoot(uid))
+}
+
+/// `UnixStream::peer_cred` is still unstable, so this calls `getsockopt(SO_PEERCRED)` directly.
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the fd is open for the lifetime of `stream`, and `cred`/`len` are valid for writes of the size passed.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::other("short SO_PEERCRED result"));
+    }
+    Ok(cred.uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROFILE: &str = r#"{"endpoint":"vpn.example.org:51820","server_public_key":"k","preshared_key":"hunter2-psk","addresses":["10.0.0.2/32"],"dns":["10.0.0.1"],"mtu":null,"persistent_keepalive":25}"#;
+
+    fn profile() -> ProfileInput {
+        serde_json::from_str(PROFILE).unwrap()
+    }
+
+    fn line(msg: &impl Serialize) -> String {
+        let mut out = Vec::new();
+        write_message(&mut out, msg).unwrap();
+        assert_eq!(out.pop(), Some(b'\n'));
+        String::from_utf8(out).unwrap()
+    }
+
+    fn code(e: &Error) -> ErrorCode {
+        let Outcome::Error(reply) = e.to_response().result else {
+            panic!("{e:?} must map to an error response");
+        };
+        assert_eq!(reply.message, e.to_string());
+        reply.code
+    }
+
+    #[test]
+    fn messages_round_trip_with_stable_shape() {
+        let up = Request::new(Command::Up);
+        assert_eq!(line(&up), r#"{"v":1,"cmd":{"type":"up"}}"#);
+        let kill = Request::new(Command::SetKillSwitch { enabled: true });
+        let kill_json = r#"{"v":1,"cmd":{"type":"set_kill_switch","args":{"enabled":true}}}"#;
+        assert_eq!(line(&kill), kill_json);
+        let path = "/home/root/wg0.conf".into();
+        for cmd in [
+            Command::Status,
+            Command::Down,
+            Command::GenerateKeys,
+            Command::SetProfile(profile()),
+            Command::ImportConf { path },
+            Command::MarkHome,
+            Command::ListHomes,
+            Command::RemoveHome { index: 1 },
+        ] {
+            let req = Request::new(cmd);
+            assert_eq!(decode::<Request>(line(&req).as_bytes()).unwrap(), req);
+        }
+
+        let done = Response::ok(Reply::Done);
+        assert_eq!(line(&done), r#"{"v":1,"result":{"ok":{"type":"done"}}}"#);
+        let status = r#"{"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"error","reason":"no handshake","profile":null,"public_key":null,"last_handshake_secs":180,"rx_bytes":1,"tx_bytes":2,"home_network":false,"kill_switch":true}}}}}"#;
+        let decoded = decode::<Response>(status.as_bytes()).unwrap();
+        assert_eq!(line(&decoded), status);
+        let err = Response::error(ErrorCode::NoProfile, "set up a profile first");
+        let err_json = r#"{"v":1,"result":{"error":{"code":"no_profile","message":"set up a profile first"}}}"#;
+        assert_eq!(line(&err), err_json);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_commands_and_versions() {
+        for bad in [
+            r#"{"v":1,"cmd":{"type":"up"},"x":1}"#,
+            r#"{"v":1,"cmd":{"type":"up","force":true}}"#,
+            r#"{"v":1,"cmd":{"type":"up","args":{"force":true}}}"#,
+            r#"{"v":1,"cmd":{"type":"set_kill_switch","args":{"enabled":true,"x":1}}}"#,
+            r#"{"v":1,"cmd":{"type":"reboot"}}"#,
+            r#"{"cmd":{"type":"up"}}"#,
+            "not json",
+        ] {
+            let e = decode::<Request>(bad.as_bytes()).unwrap_err();
+            assert!(matches!(e, Error::Json { .. }), "{bad}: {e:?}");
+            assert_eq!(code(&e), ErrorCode::BadRequest);
+        }
+        // The version is checked first, so a newer client with a new command learns the real reason.
+        let e = decode::<Request>(br#"{"v":2,"cmd":{"type":"new_thing"}}"#).unwrap_err();
+        assert!(matches!(e, Error::UnsupportedVersion(2)), "{e:?}");
+        assert_eq!(code(&e), ErrorCode::UnsupportedProtocol);
+    }
+
+    #[test]
+    fn secrets_stay_out_of_debug_and_errors() {
+        let req = Request::new(Command::SetProfile(profile()));
+        assert!(!format!("{req:?}").contains("hunter2"));
+        // The request itself must carry the key to the daemon.
+        let set_json = format!(r#"{{"v":1,"cmd":{{"type":"set_profile","args":{PROFILE}}}}}"#);
+        assert_eq!(line(&req), set_json);
+        // A secret typed into the wrong field is not echoed back in the error.
+        let wrong = br#"{"v":1,"cmd":{"type":"set_profile","args":{"endpoint":"e","server_public_key":"k","addresses":[],"dns":[],"mtu":"hunter2","persistent_keepalive":null}}}"#;
+        let e = decode::<Request>(wrong).unwrap_err();
+        assert!(!format!("{e} {e:?}").contains("hunter2"));
+        assert!(!line(&e.to_response()).contains("hunter2"));
+    }
+
+    #[test]
+    fn framing_enforces_the_size_limit() {
+        let mut input = &b"{\"a\":1}\n{\"b\":2}\n"[..];
+        assert_eq!(read_message(&mut input).unwrap().unwrap(), b"{\"a\":1}");
+        assert_eq!(read_message(&mut input).unwrap().unwrap(), b"{\"b\":2}");
+        assert!(read_message(&mut input).unwrap().is_none());
+
+        let read = |bytes: &[u8]| read_message(&mut &bytes[..]);
+        let mut exact = vec![b' '; MAX_MESSAGE_SIZE - 1];
+        exact.push(b'\n');
+        assert_eq!(read(&exact).unwrap().unwrap().len(), MAX_MESSAGE_SIZE - 1);
+        assert!(matches!(read(&exact[..9]), Err(Error::Truncated)));
+        assert!(matches!(
+            read(&[b' '; MAX_MESSAGE_SIZE + 1]),
+            Err(Error::TooLarge)
+        ));
+
+        let big = "x".repeat(MAX_MESSAGE_SIZE);
+        assert!(matches!(
+            write_message(&mut Vec::new(), &big),
+            Err(Error::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn only_root_peers_are_authorized() {
+        let (a, b) = UnixStream::pair().unwrap();
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        assert_eq!(peer_uid(&a).unwrap(), me);
+        assert_eq!(authorize_peer(&b).is_ok(), me == 0);
+        assert!(check_uid(0).is_ok());
+        let e = check_uid(1000).unwrap_err();
+        assert!(matches!(e, Error::NotRoot(1000)));
+        assert_eq!(code(&e), ErrorCode::Forbidden);
+    }
+}
