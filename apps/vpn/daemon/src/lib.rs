@@ -7,4 +7,7 @@ pub mod netlink;
 pub mod profile;
 pub mod route;
 pub mod store;
+pub mod teardown;
+#[cfg(test)]
+pub(crate) mod test_util;
 pub mod wg;

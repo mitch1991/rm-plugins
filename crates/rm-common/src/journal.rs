@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -125,6 +125,15 @@ impl Journal {
         Ok(())
     }
 
+    /// [`read_for_undo`] through this handle, so the entries undone are those of the journal that is then cleared.
+    pub fn read_for_undo<T: DeserializeOwned>(&mut self) -> Result<Vec<T>, Error> {
+        // Appends always go to the end, so moving the read position does not affect `record`.
+        let mut data = Vec::new();
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.read_to_end(&mut data)?;
+        parse(&data)
+    }
+
     /// Empties the journal once every entry has been undone. It truncates through this handle rather than
     /// unlinking the path, so later records go to the file `read_for_undo` reads, and the lock stays valid.
     pub fn clear(&mut self) -> Result<(), Error> {
@@ -143,6 +152,10 @@ pub fn read_for_undo<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, Error> 
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
+    parse(&data)
+}
+
+fn parse<T: DeserializeOwned>(data: &[u8]) -> Result<Vec<T>, Error> {
     let complete = match data.iter().rposition(|&b| b == b'\n') {
         Some(end) => &data[..end],
         None => return Ok(Vec::new()),
@@ -187,18 +200,18 @@ mod tests {
         j.record(&route("128.0.0.0/1")).unwrap();
         drop(j);
         // A restarted daemon appends to what the previous one wrote.
-        Journal::open(&path)
-            .unwrap()
-            .record(&Change::Dns { ifindex: 5 })
-            .unwrap();
-        assert_eq!(
-            read_for_undo::<Change>(&path).unwrap(),
-            vec![
-                Change::Dns { ifindex: 5 },
-                route("128.0.0.0/1"),
-                route("0.0.0.0/1")
-            ]
-        );
+        let mut j = Journal::open(&path).unwrap();
+        j.record(&Change::Dns { ifindex: 5 }).unwrap();
+        let want = vec![
+            Change::Dns { ifindex: 5 },
+            route("128.0.0.0/1"),
+            route("0.0.0.0/1"),
+        ];
+        assert_eq!(read_for_undo::<Change>(&path).unwrap(), want);
+        assert_eq!(j.read_for_undo::<Change>().unwrap(), want);
+        // Reading moved the handle's position; the next record must still be appended.
+        j.record(&route("::/1")).unwrap();
+        assert_eq!(j.read_for_undo::<Change>().unwrap()[0], route("::/1"));
     }
 
     #[test]
