@@ -69,7 +69,7 @@ jobs:
           # Without pipefail, tee's status would hide the container's exit code.
           set -o pipefail
           # A container cannot load modules; the runner kernel ships both as modules. dummy is for the foreign-wg0
-          # check and the route test's stand-in links.
+          # check and the route and home tests' stand-in links.
           sudo modprobe wireguard
           sudo modprobe dummy
           # Some Docker versions disable IPv6 in containers; the test adds an IPv6 address to wg0.
@@ -82,9 +82,10 @@ jobs:
             wg::tests::wireguard_in_network_namespace route::tests::routes_in_network_namespace \
             teardown::tests::teardown_in_network_namespace \
             netlink::tests::datagrams_from_other_processes_are_dropped_and_wiped \
+            home::tests::gateway_in_network_namespace \
             2>&1 | tee "$RUNNER_TEMP/netlink-test.log"
-          # A renamed test matches nothing and cargo still exits 0: require that exactly these four ran.
-          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/netlink-test.log"
+          # A renamed test matches nothing and cargo still exits 0: require that exactly these five ran.
+          grep -q 'test result: ok. 5 passed' "$RUNNER_TEMP/netlink-test.log"
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
