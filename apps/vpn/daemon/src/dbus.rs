@@ -1,15 +1,19 @@
-//! D-Bus wire format (little-endian marshalling, method calls, reply parsing) for a minimal blocking system bus
-//! client, enough for systemd-resolved (DESIGN §8) without an async stack. The connection comes in T11d.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the bus connection in T11d")
-)]
+//! A minimal blocking D-Bus system bus client: SASL `EXTERNAL` auth, `Hello`, and method calls with little-endian
+//! marshalling. Enough for systemd-resolved (DESIGN §8) without an async stack; no signals, no fd passing.
 
 use std::fmt;
+use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
+pub const SYSTEM_BUS: &str = "/run/dbus/system_bus_socket";
+/// A hung bus or service must not hang the daemon's control path: the deadline for a whole call (or the auth).
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Far above any reply the daemon asks for; a larger message is an error, not a large allocation.
 const MAX_MESSAGE: usize = 1 << 20;
+const MAX_AUTH_LINE: usize = 512;
 
 const METHOD_CALL: u8 = 1;
 const METHOD_RETURN: u8 = 2;
@@ -26,20 +30,49 @@ const SENDER: u8 = 7;
 const SIGNATURE: u8 = 8;
 const UNIX_FDS: u8 = 9;
 
-/// The other errors (I/O, auth, the service's error reply) come with the bus connection in T11d.
 #[derive(Debug)]
 pub enum DbusError {
+    /// A failed socket operation, or a timeout waiting for the reply.
+    Io {
+        op: &'static str,
+        source: io::Error,
+    },
+    /// The bus did not accept `AUTH EXTERNAL`.
+    Auth,
     Malformed(&'static str),
+    /// A value the caller passed cannot be sent (nothing was sent, the connection is still good).
+    InvalidArgument(&'static str),
+    /// The called service answered with an error: its D-Bus error name and message.
+    Remote {
+        name: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for DbusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let DbusError::Malformed(reason) = self;
-        write!(f, "D-Bus: malformed message: {reason}")
+        match self {
+            DbusError::Io { op, source } => write!(f, "D-Bus: {op}: {source}"),
+            DbusError::Auth => write!(f, "D-Bus: the bus rejected authentication"),
+            DbusError::Malformed(reason) => write!(f, "D-Bus: malformed message: {reason}"),
+            DbusError::InvalidArgument(what) => write!(f, "D-Bus: invalid argument: {what}"),
+            DbusError::Remote { name, message } => write!(f, "D-Bus: {name}: {message}"),
+        }
     }
 }
 
-impl std::error::Error for DbusError {}
+impl std::error::Error for DbusError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DbusError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+fn io_err(op: &'static str) -> impl FnOnce(io::Error) -> DbusError {
+    move |source| DbusError::Io { op, source }
+}
 
 /// Marshals values. Alignment is relative to the buffer start, which is the message start for the header and the
 /// (8-aligned) body start for a body, as the spec requires. The caller writes the matching signature.
@@ -58,7 +91,7 @@ impl Writer {
 
     pub fn finish(self) -> Result<Vec<u8>, DbusError> {
         match self.nul {
-            true => Err(DbusError::Malformed("string with a NUL byte")),
+            true => Err(DbusError::InvalidArgument("string with a NUL byte")),
             false => Ok(self.buf),
         }
     }
@@ -339,6 +372,149 @@ fn parse(msg: &[u8]) -> Result<(Header, &[u8]), DbusError> {
     Ok((header, &msg[r.pos..]))
 }
 
+/// A method return's body and its signature.
+#[derive(Debug)]
+pub struct Reply {
+    pub signature: String,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn reader(&self) -> Reader<'_> {
+        Reader::new(&self.body)
+    }
+}
+
+pub struct Bus {
+    stream: UnixStream,
+    /// The serial of the next call.
+    serial: NonZeroU32,
+}
+
+impl Bus {
+    pub fn connect(path: &Path) -> Result<Bus, DbusError> {
+        Bus::open(UnixStream::connect(path).map_err(io_err("connect"))?)
+    }
+
+    /// Authenticates as this process's uid and says `Hello`, as every bus client must before its first call.
+    pub fn open(mut stream: UnixStream) -> Result<Bus, DbusError> {
+        stream
+            .set_write_timeout(Some(REPLY_TIMEOUT))
+            .map_err(io_err("set timeout"))?;
+        stream.write_all(&auth_line()).map_err(io_err("auth"))?;
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        if !read_line(&mut stream, deadline)?.starts_with(b"OK ") {
+            return Err(DbusError::Auth);
+        }
+        stream.write_all(b"BEGIN\r\n").map_err(io_err("auth"))?;
+        let mut bus = Bus {
+            stream,
+            serial: NonZeroU32::MIN,
+        };
+        let hello = Call {
+            destination: "org.freedesktop.DBus",
+            path: "/org/freedesktop/DBus",
+            interface: "org.freedesktop.DBus",
+            member: "Hello",
+        };
+        bus.call(&hello, "", |_| {})?;
+        Ok(bus)
+    }
+
+    /// Calls a method and waits for its return or error. Other messages (e.g. the bus's `NameAcquired` signal)
+    /// are skipped.
+    pub fn call(
+        &mut self,
+        call: &Call,
+        signature: &str,
+        body: impl FnOnce(&mut Writer),
+    ) -> Result<Reply, DbusError> {
+        let serial = self.serial;
+        self.serial = serial.checked_add(1).unwrap_or(NonZeroU32::MIN);
+        let mut w = Writer::default();
+        body(&mut w);
+        let msg = method_call(serial, call, signature, &w.finish()?)?;
+        self.stream.write_all(&msg).map_err(io_err("send"))?;
+        // One deadline for the whole call, so neither unrelated messages nor a trickle of bytes can extend it.
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        loop {
+            let msg = self.receive(deadline)?;
+            let (header, body) = parse(&msg)?;
+            if header.reply_serial != Some(serial.get()) {
+                continue;
+            }
+            let signature = header.signature;
+            match header.kind {
+                METHOD_RETURN => {
+                    let body = body.to_vec();
+                    return Ok(Reply { signature, body });
+                }
+                ERROR => {
+                    let name = header.error_name.expect("parse() requires an error name");
+                    // The name is what callers match on; an undecodable message must not hide it.
+                    let message = match signature.starts_with('s') {
+                        true => Reader::new(body).str().unwrap_or_default().to_owned(),
+                        false => String::new(),
+                    };
+                    return Err(DbusError::Remote { name, message });
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// One whole message, at most [`MAX_MESSAGE`] bytes.
+    fn receive(&mut self, deadline: Instant) -> Result<Vec<u8>, DbusError> {
+        let mut fixed = [0; 16];
+        read_until(&mut self.stream, &mut fixed, deadline).map_err(io_err("receive"))?;
+        let mut msg = vec![0; message_len(&fixed)?];
+        msg[..16].copy_from_slice(&fixed);
+        read_until(&mut self.stream, &mut msg[16..], deadline).map_err(io_err("receive"))?;
+        Ok(msg)
+    }
+}
+
+/// The leading NUL byte (the credentials byte) and `AUTH EXTERNAL` with the effective uid in hex-encoded ASCII,
+/// which the bus checks against the socket's peer credentials.
+fn auth_line() -> Vec<u8> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let hex: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("\0AUTH EXTERNAL {hex}\r\n").into_bytes()
+}
+
+/// One `\r\n`-terminated auth line, read byte by byte so nothing after it is consumed.
+fn read_line(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, DbusError> {
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") {
+        if line.len() == MAX_AUTH_LINE {
+            return Err(DbusError::Malformed("auth line too long"));
+        }
+        let mut byte = [0];
+        read_until(stream, &mut byte, deadline).map_err(io_err("auth"))?;
+        line.push(byte[0]);
+    }
+    Ok(line)
+}
+
+/// `read_exact` that gives up at `deadline`; the socket timeout alone restarts with every partial read.
+fn read_until(stream: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -373,6 +549,45 @@ pub(crate) mod tests {
         let mut body = Writer::default();
         body.str(message);
         reply(serial, Some(name), "s", &body.finish().unwrap())
+    }
+
+    pub(crate) fn ok_reply(serial: u32) -> Vec<u8> {
+        reply(serial, None, "", &[])
+    }
+
+    /// A fake bus on the other end of `stream`: checks the auth, then answers each call (member, body) with
+    /// `answer`, which gets the call's serial. Returns the members called.
+    pub(crate) fn fake_bus(
+        mut stream: UnixStream,
+        mut answer: impl FnMut(&str, u32, &[u8]) -> Vec<u8> + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut auth = vec![0; auth_line().len()];
+            stream.read_exact(&mut auth).unwrap();
+            assert_eq!(auth, auth_line());
+            stream.write_all(b"OK 0123456789abcdef\r\n").unwrap();
+            let mut begin = [0; 7];
+            stream.read_exact(&mut begin).unwrap();
+            assert_eq!(&begin, b"BEGIN\r\n");
+            let mut bus = Bus {
+                stream,
+                serial: NonZeroU32::MIN,
+            };
+            let mut members = Vec::new();
+            while let Ok(msg) = bus.receive(Instant::now() + REPLY_TIMEOUT) {
+                let (header, body) = parse(&msg).unwrap();
+                let member = header.member.unwrap();
+                let serial = u32::from_le_bytes(msg[8..12].try_into().unwrap());
+                let out = match member.as_str() {
+                    // A message for another serial first, as the real bus sends NameAcquired around Hello's return.
+                    "Hello" => [ok_reply(serial + 1), reply(serial, None, "s", &[])].concat(),
+                    m => answer(m, serial, body),
+                };
+                bus.stream.write_all(&out).unwrap();
+                members.push(member);
+            }
+            members
+        })
     }
     /// Checked against python-jeepney 0.9's `new_method_call(...).serialise(serial=1)`.
     #[test]
@@ -418,7 +633,7 @@ pub(crate) mod tests {
 
     fn reason<T: fmt::Debug>(result: Result<T, DbusError>) -> &'static str {
         match result {
-            Err(DbusError::Malformed(reason)) => reason,
+            Err(DbusError::Malformed(reason) | DbusError::InvalidArgument(reason)) => reason,
             other => panic!("{other:?}"),
         }
     }
@@ -491,5 +706,55 @@ pub(crate) mod tests {
         };
         let (header, _) = parse(&message(METHOD_RETURN, unknown, &[])).unwrap();
         assert_eq!(header.reply_serial, Some(3));
+    }
+
+    #[test]
+    fn call_returns_the_reply_or_the_remote_error() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let bus = fake_bus(server, |member, serial, _| match member {
+            "Fail" => error_reply(serial, "org.example.Nope", "not today"),
+            // An `s` body without its NUL: the error name still comes through.
+            "Garbled" => reply(serial, Some("org.example.Nope"), "s", &[1, 0, 0, 0, b'x']),
+            _ => [
+                ok_reply(serial + 9),
+                reply(serial, None, "u", &42u32.to_le_bytes()),
+            ]
+            .concat(),
+        });
+        let mut client = Bus::open(client).unwrap();
+        let call = |member| Call {
+            destination: "org.example",
+            path: "/org/example",
+            interface: "org.example.I",
+            member,
+        };
+        let reply = client.call(&call("Get"), "", |_| {}).unwrap();
+        assert_eq!(reply.signature, "u");
+        assert_eq!(reply.reader().u32().unwrap(), 42);
+        let err = client.call(&call("Fail"), "", |_| {}).unwrap_err();
+        assert_eq!(err.to_string(), "D-Bus: org.example.Nope: not today");
+        let err = client
+            .call(&call("Nul"), "s", |w| w.str("a\0b"))
+            .unwrap_err();
+        assert_eq!(reason(Err::<(), _>(err)), "string with a NUL byte");
+        let err = client.call(&call("Garbled"), "", |_| {}).unwrap_err();
+        let remote = matches!(&err, DbusError::Remote { name, message } if name.ends_with("Nope") && message.is_empty());
+        assert!(remote, "{err:?}");
+        drop(client);
+        assert_eq!(bus.join().unwrap(), ["Hello", "Get", "Fail", "Garbled"]);
+    }
+
+    #[test]
+    fn reads_stop_at_the_deadline() {
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        let err = read_until(&mut client, &mut [0], Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn rejected_auth_is_an_error() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"REJECTED EXTERNAL\r\n").unwrap();
+        assert!(matches!(Bus::open(client), Err(DbusError::Auth)));
     }
 }
