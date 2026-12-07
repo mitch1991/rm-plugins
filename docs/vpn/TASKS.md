@@ -73,8 +73,8 @@ and a vermagic that does not belong to `kernel_release`. Split from T2 because o
 Runs inside a Docker image (`apps/vpn/kmods/Dockerfile`) so local builds and CI builds match.
 
 **T4 CI kmods.** A workflow job matrix comes from `firmware.toml` and runs T3 in Docker. It caches the SDK and the
-tarball and uploads `kmods-<version>` artifacts. It triggers on changes under `apps/vpn/kmods/` and
-`firmware.toml`. Cleanup follows HANDOVER §1.3: an `always()` step in the build job removes the kernel tree and
+tarball and uploads `kmods-<version>` artifacts. It runs only when started by hand (`workflow_dispatch`), because
+a build takes about 24 minutes. The unit tests of the build checks run on every PR in `ci.yml`. Cleanup follows HANDOVER §1.3: an `always()` step in the build job removes the kernel tree and
 the run-labelled containers, images and volumes, and a final `always()` job removes anything left over.
 
 **T5 Spike kit.** `docs/vpn/SPIKE.md` with copy-paste steps. It also adds `tools/spike/collect-info.sh`, a
