@@ -1,9 +1,12 @@
 //! Helpers for the netlink tests in a network namespace of their own, through raw rtnetlink (no `ip` binary).
 
 use std::ffi::CStr;
+use std::io;
+use std::net::IpAddr;
 
-use crate::netlink::{Message, Socket};
-use crate::route::METRIC;
+use crate::netlink::{Message, NetlinkError, Socket};
+use crate::route::{Route, Uplink, METRIC};
+use crate::teardown::EndpointRoutes;
 
 // <linux/rtnetlink.h>
 const RTA_DST: u16 = 1;
@@ -78,4 +81,42 @@ pub(crate) fn fib_match(sock: &mut Socket, dst: [u8; 4]) -> (u8, u8) {
     msg.attr(RTA_DST, &dst);
     let reply = &sock.request("fib match", &mut msg).unwrap()[0];
     (reply[1], reply[5])
+}
+
+/// A routing table: the uplink per family (`None`: no route, as `Routes::uplink` reports it), the routes in
+/// place, and route adds that fail with `EBUSY`. Also used by the roaming tests.
+#[derive(Default)]
+pub(crate) struct Table {
+    pub(crate) uplink: Option<Uplink>,
+    pub(crate) uplink6: Option<Uplink>,
+    pub(crate) routes: Vec<Route>,
+    pub(crate) refuse: Vec<Route>,
+}
+
+pub(crate) fn errno(e: i32) -> NetlinkError {
+    let source = io::Error::from_raw_os_error(e);
+    NetlinkError::Io { op: "t", source }
+}
+
+impl EndpointRoutes for Table {
+    fn uplink(&mut self, dst: IpAddr, _: u32) -> Result<Uplink, NetlinkError> {
+        let uplink = [self.uplink, self.uplink6][usize::from(dst.is_ipv6())];
+        let (op, reason) = ("t", "no route");
+        uplink.ok_or(NetlinkError::Unexpected { op, reason })
+    }
+    fn add(&mut self, route: &Route) -> Result<(), NetlinkError> {
+        match (self.refuse.contains(route), self.routes.contains(route)) {
+            (true, _) => Err(errno(libc::EBUSY)),
+            (_, true) => Err(errno(libc::EEXIST)),
+            _ => {
+                self.routes.push(*route);
+                Ok(())
+            }
+        }
+    }
+    fn delete(&mut self, route: &Route) -> Result<bool, NetlinkError> {
+        let before = self.routes.len();
+        self.routes.retain(|r| r != route);
+        Ok(self.routes.len() < before)
+    }
 }

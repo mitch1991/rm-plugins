@@ -4,7 +4,7 @@
 use std::fmt;
 use std::io;
 use std::mem;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -235,27 +235,17 @@ pub(crate) struct Socket {
 impl Socket {
     /// `protocol` is `NETLINK_ROUTE` or `NETLINK_GENERIC`.
     pub(crate) fn open(protocol: libc::c_int) -> Result<Socket, NetlinkError> {
-        let io_err = |op| move |source| NetlinkError::Io { op, source };
-        let flags = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
-        // SAFETY: plain socket(2) call; the result is checked before it is owned.
-        let fd = retry(|| unsafe { libc::socket(libc::AF_NETLINK, flags, protocol) as isize })
-            .map_err(io_err("socket"))?;
-        // SAFETY: `fd` is a fresh descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        let fd = open_raw(protocol, 0, 0)?;
         let timeout = libc::timeval {
             tv_sec: REPLY_TIMEOUT_SECS,
             tv_usec: 0,
         };
-        let (opt, len) = (
-            (&timeout as *const libc::timeval).cast(),
-            mem::size_of_val(&timeout),
-        );
-        // SAFETY: `opt` points to a timeval of `len` bytes.
-        retry(|| unsafe {
-            let fd = fd.as_raw_fd();
-            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, opt, len as _) as isize
-        })
-        .map_err(io_err("set receive timeout"))?;
+        set_option(
+            fd.as_fd(),
+            libc::SO_RCVTIMEO,
+            &timeout,
+            "set receive timeout",
+        )?;
         Ok(Socket {
             fd,
             seq: 0,
@@ -278,34 +268,103 @@ impl Socket {
         retry(|| unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), 0) }).map_err(io_err)?;
         let mut replies = Vec::new();
         loop {
-            // SAFETY: zeroed sockaddr_nl is a valid value; the buffers are valid for the lengths passed.
-            let mut from: libc::sockaddr_nl = unsafe { mem::zeroed() };
-            let addr = (&mut from as *mut libc::sockaddr_nl).cast();
-            let (buf, cap) = (self.buf.as_mut_ptr().cast(), self.buf.len());
-            let n = retry(|| unsafe {
-                let mut from_len = mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-                libc::recvfrom(fd, buf, cap, libc::MSG_TRUNC, addr, &mut from_len)
-            })
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::WouldBlock => io_err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "no reply from the kernel",
-                )),
-                _ => io_err(e),
+            let cap = self.buf.len();
+            let n = recv_from_kernel(self.fd.as_fd(), &mut self.buf, 0).map_err(|e| {
+                match e.kind() {
+                    io::ErrorKind::WouldBlock => io_err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no reply from the kernel",
+                    )),
+                    _ => io_err(e),
+                }
             })?;
-            let received = n.min(cap);
-            // Another process may send to our port id; only the kernel (port 0) is trusted.
-            let done = match (n > cap, from.nl_pid) {
-                (true, _) => Err(malformed(op, "reply larger than the receive buffer")),
-                (false, 0) => parse_datagram(op, seq, &self.buf[..n], &mut replies),
-                (false, _) => Ok(false),
+            let Some(n) = n else { continue };
+            let done = match n > cap {
+                true => Err(malformed(op, "reply larger than the receive buffer")),
+                false => parse_datagram(op, seq, &self.buf[..n], &mut replies),
             };
-            self.buf[..received].zeroize();
+            self.buf[..n.min(cap)].zeroize();
             if done? {
                 return Ok(replies);
             }
         }
     }
+}
+
+/// A raw netlink socket of `protocol` with extra socket `flags` (e.g. `SOCK_NONBLOCK`), subscribed to the multicast
+/// `groups` (`nl_groups` bits; 0 for none, and then the kernel binds it on the first send).
+pub(crate) fn open_raw(
+    protocol: libc::c_int,
+    flags: libc::c_int,
+    groups: u32,
+) -> Result<OwnedFd, NetlinkError> {
+    let io_err = |op| move |source| NetlinkError::Io { op, source };
+    let flags = libc::SOCK_RAW | libc::SOCK_CLOEXEC | flags;
+    // SAFETY: plain socket(2) call; the result is checked before it is owned.
+    let fd = retry(|| unsafe { libc::socket(libc::AF_NETLINK, flags, protocol) as isize })
+        .map_err(io_err("socket"))?;
+    // SAFETY: `fd` is a fresh descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    if groups != 0 {
+        // SAFETY: zeroed sockaddr_nl is a valid value.
+        let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_groups = groups;
+        let (ptr, len) = (
+            (&addr as *const libc::sockaddr_nl).cast(),
+            mem::size_of_val(&addr),
+        );
+        // SAFETY: `ptr` points to a sockaddr_nl of `len` bytes.
+        retry(|| unsafe { libc::bind(fd.as_raw_fd(), ptr, len as _) as isize })
+            .map_err(io_err("subscribe"))?;
+    }
+    Ok(fd)
+}
+
+/// `setsockopt(SOL_SOCKET, name, value)`.
+pub(crate) fn set_option<T>(
+    fd: BorrowedFd,
+    name: libc::c_int,
+    value: &T,
+    op: &'static str,
+) -> Result<(), NetlinkError> {
+    let (ptr, len) = ((value as *const T).cast(), mem::size_of::<T>());
+    // SAFETY: `ptr` points to a `T` of `len` bytes.
+    retry(|| unsafe {
+        libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, name, ptr, len as _) as isize
+    })
+    .map(drop)
+    .map_err(|source| NetlinkError::Io { op, source })
+}
+
+/// Receives one datagram into `buf` and returns its full length, which is larger than `buf` when it was truncated
+/// (`MSG_TRUNC`). Only the kernel (port 0) is trusted: another process may send to our port id, and its datagram
+/// is wiped and comes back as `None`.
+pub(crate) fn recv_from_kernel(
+    fd: BorrowedFd,
+    buf: &mut [u8],
+    flags: libc::c_int,
+) -> io::Result<Option<usize>> {
+    // SAFETY: zeroed sockaddr_nl is a valid value; the buffers are valid for the lengths passed.
+    let mut from: libc::sockaddr_nl = unsafe { mem::zeroed() };
+    let addr = (&mut from as *mut libc::sockaddr_nl).cast();
+    let (ptr, cap) = (buf.as_mut_ptr().cast(), buf.len());
+    let n = retry(|| unsafe {
+        let mut from_len = mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        libc::recvfrom(
+            fd.as_raw_fd(),
+            ptr,
+            cap,
+            flags | libc::MSG_TRUNC,
+            addr,
+            &mut from_len,
+        )
+    })?;
+    if from.nl_pid != 0 {
+        buf[..n.min(cap)].zeroize();
+        return Ok(None);
+    }
+    Ok(Some(n))
 }
 
 #[cfg(test)]

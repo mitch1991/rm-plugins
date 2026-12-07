@@ -185,8 +185,8 @@ mod tests {
     use crate::keys::PrivateKey;
     use crate::route::{endpoint_route, Uplink};
     use crate::store::tests::TempDir;
-    use crate::teardown::tests::{errno, Table};
     use crate::teardown::Change;
+    use crate::test_util::{errno, Table};
 
     const OLD: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
     const NEW: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));

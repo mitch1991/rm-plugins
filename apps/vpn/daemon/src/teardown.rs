@@ -326,12 +326,14 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::netlink::Socket;
     use crate::route::{full_tunnel, kill_switch, Uplink, PROTOCOL};
     use crate::store::tests::TempDir;
-    use crate::test_util::{add_foreign, dummy, fib_match, in_network_namespace, netns_required};
+    use crate::test_util::{
+        add_foreign, dummy, fib_match, in_network_namespace, netns_required, Table,
+    };
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -418,44 +420,6 @@ pub(crate) mod tests {
         teardown(&mut journal, &mut fake).unwrap();
         assert_eq!(fake.undone, [Change::Link]);
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
-    }
-
-    /// A routing table: the uplink per family (`None`: no route, as `Routes::uplink` reports it), the routes in
-    /// place, and route adds that fail with `EBUSY`. Also used by the roaming tests.
-    #[derive(Default)]
-    pub(crate) struct Table {
-        pub(crate) uplink: Option<Uplink>,
-        pub(crate) uplink6: Option<Uplink>,
-        pub(crate) routes: Vec<Route>,
-        pub(crate) refuse: Vec<Route>,
-    }
-
-    pub(crate) fn errno(e: i32) -> NetlinkError {
-        let source = io::Error::from_raw_os_error(e);
-        NetlinkError::Io { op: "t", source }
-    }
-
-    impl EndpointRoutes for Table {
-        fn uplink(&mut self, dst: IpAddr, _: u32) -> Result<Uplink, NetlinkError> {
-            let uplink = [self.uplink, self.uplink6][usize::from(dst.is_ipv6())];
-            let (op, reason) = ("t", "no route");
-            uplink.ok_or(NetlinkError::Unexpected { op, reason })
-        }
-        fn add(&mut self, route: &Route) -> Result<(), NetlinkError> {
-            match (self.refuse.contains(route), self.routes.contains(route)) {
-                (true, _) => Err(errno(libc::EBUSY)),
-                (_, true) => Err(errno(libc::EEXIST)),
-                _ => {
-                    self.routes.push(*route);
-                    Ok(())
-                }
-            }
-        }
-        fn delete(&mut self, route: &Route) -> Result<bool, NetlinkError> {
-            let before = self.routes.len();
-            self.routes.retain(|r| r != route);
-            Ok(self.routes.len() < before)
-        }
     }
 
     #[test]
