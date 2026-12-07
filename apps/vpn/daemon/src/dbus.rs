@@ -19,6 +19,8 @@ const METHOD_CALL: u8 = 1;
 const METHOD_RETURN: u8 = 2;
 const ERROR: u8 = 3;
 const SIGNAL: u8 = 4;
+/// Header flag: do not D-Bus-activate the destination if it is not running.
+const NO_AUTO_START: u8 = 2;
 // Header field codes.
 const PATH: u8 = 1;
 const INTERFACE: u8 = 2;
@@ -246,6 +248,8 @@ pub struct Call<'a> {
     pub path: &'a str,
     pub interface: &'a str,
     pub member: &'a str,
+    /// Sets `NO_AUTO_START`: a call that only matters to a running service must not start it.
+    pub no_auto_start: bool,
 }
 
 /// One header field: code, signature and value, as a struct of a byte and a variant.
@@ -264,7 +268,8 @@ fn method_call(
     body: &[u8],
 ) -> Result<Vec<u8>, DbusError> {
     let mut w = Writer::default();
-    w.buf.extend([b'l', METHOD_CALL, 0, 1]);
+    let flags = if call.no_auto_start { NO_AUTO_START } else { 0 };
+    w.buf.extend([b'l', METHOD_CALL, flags, 1]);
     w.u32(len32(body.len()));
     w.u32(serial.get());
     w.array(8, |w| {
@@ -416,6 +421,7 @@ impl Bus {
             path: "/org/freedesktop/DBus",
             interface: "org.freedesktop.DBus",
             member: "Hello",
+            no_auto_start: false,
         };
         bus.call(&hello, "", |_| {})?;
         Ok(bus)
@@ -597,6 +603,7 @@ pub(crate) mod tests {
             path: "/org/freedesktop/resolve1",
             interface: "org.freedesktop.resolve1.Manager",
             member: "SetLinkDomains",
+            no_auto_start: false,
         };
         let mut body = Writer::default();
         body.i32(5);
@@ -625,6 +632,12 @@ pub(crate) mod tests {
         assert_eq!(domains.str().unwrap(), ".");
         assert!(domains.bool().unwrap());
         assert!(domains.is_empty() && r.is_empty());
+        let quiet = Call {
+            no_auto_start: true,
+            ..call
+        };
+        let msg = method_call(serial, &quiet, "ia(sb)", &[]).unwrap();
+        assert_eq!(msg[2], NO_AUTO_START);
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -727,6 +740,7 @@ pub(crate) mod tests {
             path: "/org/example",
             interface: "org.example.I",
             member,
+            no_auto_start: false,
         };
         let reply = client.call(&call("Get"), "", |_| {}).unwrap();
         assert_eq!(reply.signature, "u");

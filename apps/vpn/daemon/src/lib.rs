@@ -2,6 +2,7 @@
 
 pub mod conf;
 pub mod dbus;
+pub mod dns;
 pub mod keys;
 pub mod kmod;
 pub mod netlink;
