@@ -6,3 +6,7 @@ members = ["crates/rm-common", "apps/vpn/daemon"]
 edition = "2021"
 rust-version = "1.100"
 publish = false
+
+[workspace.dependencies]
+# `derive` is used by rm-common's `Secret`; one declaration keeps both crates on the same version.
+zeroize = { version = "1.9.2", features = ["derive"] }

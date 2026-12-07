@@ -15,7 +15,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 use serde::{Deserialize, Serialize, Serializer};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
@@ -63,7 +63,9 @@ pub struct ProfileInput {
 
 /// A secret sent by a client. `Debug` is redacted and there is deliberately no `Serialize`.
 // No `PartialEq` (not constant time, invites comparisons) and no `Clone` (fewer copies in memory).
-#[derive(Deserialize)]
+// Wiped on drop so a key does not linger in the long-running root daemon. The derive emits the `Drop` impl and the
+// marker together, so they cannot drift apart.
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -76,15 +78,6 @@ impl Secret {
         &self.0
     }
 }
-
-// Wipes the heap buffer before it is freed so a key does not linger in the long-running root daemon.
-impl Drop for Secret {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for Secret {}
 
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -286,10 +279,10 @@ impl Error {
     }
 }
 
-/// Reads one message without its newline. `Ok(None)` means the peer closed the connection between messages. After
+/// Reads one message without its newline. The buffer is wiped on drop because it may hold a pre-shared key. `Ok(None)` means the peer closed the connection between messages. After
 /// any `Err` (including a read timeout) the partial line is lost and framing is out of sync: close the connection.
-pub fn read_message<R: BufRead>(r: &mut R) -> Result<Option<Vec<u8>>, Error> {
-    let mut buf = Vec::new();
+pub fn read_message<R: BufRead>(r: &mut R) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+    let mut buf = Zeroizing::new(Vec::new());
     let n = r
         .by_ref()
         .take(MAX_MESSAGE_SIZE as u64)
@@ -304,7 +297,7 @@ pub fn read_message<R: BufRead>(r: &mut R) -> Result<Option<Vec<u8>>, Error> {
 
 /// Writes one message. serde_json escapes newlines inside strings, so the output is always a single line.
 pub fn write_message<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), Error> {
-    let mut buf = serde_json::to_vec(msg).map_err(|_| Error::Unsendable)?;
+    let mut buf = Zeroizing::new(serde_json::to_vec(msg).map_err(|_| Error::Unsendable)?);
     buf.push(b'\n');
     if buf.len() > MAX_MESSAGE_SIZE {
         return Err(Error::Unsendable);
@@ -370,16 +363,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secret_is_wiped_on_drop() {
-        // Compile-time check that the wipe is wired in; the `Drop` impl is the only thing that provides it.
-        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
-        assert_zeroize_on_drop::<Secret>();
-        assert!(std::mem::needs_drop::<Secret>());
-
-        // `Vec::zeroize` (used by `String::zeroize`) overwrites the bytes and then empties the buffer.
-        let mut value = String::from("hunter2-psk");
-        value.zeroize();
-        assert!(value.is_empty());
+    fn secret_zeroize_empties_the_value() {
+        let mut s = Secret::new("hunter2-psk".into());
+        s.zeroize();
+        assert!(s.expose().is_empty());
     }
 
     const PROFILE: &str = r#"{"endpoint":"vpn.example.org:51820","server_public_key":"k","preshared_key":"hunter2-psk","addresses":["10.0.0.2/32"],"dns":["10.0.0.1"],"mtu":null,"persistent_keepalive":25}"#;
@@ -480,8 +467,8 @@ mod tests {
     #[test]
     fn framing_enforces_the_size_limit() {
         let mut input = &b"{\"a\":1}\n{\"b\":2}\n"[..];
-        assert_eq!(read_message(&mut input).unwrap().unwrap(), b"{\"a\":1}");
-        assert_eq!(read_message(&mut input).unwrap().unwrap(), b"{\"b\":2}");
+        assert_eq!(&*read_message(&mut input).unwrap().unwrap(), b"{\"a\":1}");
+        assert_eq!(&*read_message(&mut input).unwrap().unwrap(), b"{\"b\":2}");
         assert!(read_message(&mut input).unwrap().is_none());
         let read = |bytes: &[u8]| read_message(&mut &bytes[..]);
         let mut exact = vec![b' '; MAX_MESSAGE_SIZE - 1];
