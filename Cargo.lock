@@ -136,6 +136,8 @@ dependencies = [
  "base64",
  "libc",
  "rm-common",
+ "serde",
+ "serde_json",
  "x25519-dalek",
  "zeroize",
 ]

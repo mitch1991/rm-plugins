@@ -250,21 +250,8 @@ impl Profile {
 mod tests {
     use super::*;
     use crate::keys::PrivateKey;
+    use crate::test_util::input;
     use rm_common::ipc::Secret;
-
-    fn input() -> ProfileInput {
-        ProfileInput {
-            endpoint: "VPN.Example.org:51820".into(),
-            server_public_key: PrivateKey::generate().unwrap().public_key().to_base64(),
-            preshared_key: Some(Secret::new(
-                PresharedKey::generate().unwrap().to_base64().to_string(),
-            )),
-            addresses: vec!["10.8.0.2/24".into(), "fd00:8::2".into()],
-            dns: vec!["10.8.0.1".into()],
-            mtu: None,
-            persistent_keepalive: Some(0),
-        }
-    }
 
     #[test]
     fn valid_input_and_summary() {
