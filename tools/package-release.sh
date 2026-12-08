@@ -19,7 +19,7 @@ case "$tag" in ''|*[!0-9A-Za-z._-]*|.*) echo "bad tag: $tag" >&2; exit 2 ;; esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
 qmd="$repo/apps/vpn/qmd/$fw"
 for f in "$bin/rm-vpnd" "$bin/rm-vpn" "$so" "$qmd/rm-vpn.qmd" "$qmd/VpnTile.qml" "$qmd/VpnSettings.qml" \
-         "$qmd/VpnValidate.js" "$qmd/VpnFormat.js"; do
+         "$qmd/VpnValidate.js" "$qmd/VpnFormat.js" "$qmd/vpn-network.svg"; do
   [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }
 done
 # At least one kernel directory, and in each every module its deps.txt lists as shipped (a partial build must not ship).
@@ -46,7 +46,7 @@ cp -R "$kmods"/. "$stage/plugin/kmods/"
 install -m 0644 "$so" "$stage/xovi/extensions.d/rm-vpn.so"
 install -m 0644 "$qmd/rm-vpn.qmd" "$stage/xovi/exthome/qt-resource-rebuilder/rm-vpn-$fw.qmd"
 install -m 0644 "$qmd/VpnTile.qml" "$qmd/VpnSettings.qml" "$qmd/VpnValidate.js" "$qmd/VpnFormat.js" \
-  "$stage/xovi/exthome/rm-vpn/$fw/"
+  "$qmd/vpn-network.svg" "$stage/xovi/exthome/rm-vpn/$fw/"
 printf '%s\n' "$fw" > "$stage/FIRMWARE"
 (cd "$stage" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
 # A fixed mtime, so building the same tag twice gives the same zip.
