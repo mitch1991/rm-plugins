@@ -72,6 +72,18 @@ private slots:
         QCOMPARE(spy.first().at(0).toString(), QStringLiteral("no_profile"));
     }
 
+    // The request of one type. Each request has its own connection, so a command and its follow-up refresh can
+    // arrive in either order.
+    QByteArray sent(const QByteArray &type)
+    {
+        for (const QByteArray &r : std::as_const(requests)) {
+            if (r.contains("\"type\":\"" + type + "\"")) {
+                return r;
+            }
+        }
+        return {};
+    }
+
     void setProfileSendsOnlyKnownFields()
     {
         reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
@@ -79,32 +91,71 @@ private slots:
         vpn.setSocketPath(server.fullServerName());
         vpn.setProfile({{"endpoint", "vpn.example.com:51820"}, {"server_public_key", "K"},
                         {"addresses", QStringList{"10.99.0.2/32"}}, {"dns", QStringList{"10.99.0.1"}},
-                        {"mtu", 1380}, {"junk", "x"}});
-        QTRY_VERIFY(!requests.isEmpty());
-        const QByteArray request = requests.first();
-        QVERIFY(request.contains("set_profile"));
+                        {"preshared_key", ""}, {"mtu", 1380}, {"junk", "x"}});
+        QTRY_VERIFY(!sent("set_profile").isEmpty());
+        const QByteArray request = sent("set_profile");
         QVERIFY(!request.contains("junk"));
         QVERIFY(!request.contains("preshared_key"));
+        QVERIFY(request.contains("\"addresses\":[\"10.99.0.2/32\"]"));
         QVERIFY(request.contains("\"mtu\":1380"));
     }
 
-    // An empty field means "daemon default"; text that is no whole number must reach the daemon as given so it is
-    // rejected there, not turned into 0 (keepalive 0 means "off").
+    // An empty field means "daemon default"; anything that is no whole number must reach the daemon as given so it
+    // is rejected there, not turned into 0 (keepalive 0 means "off"). Missing keys are left out, not sent as "".
+    void setProfileOptionalNumbers_data()
+    {
+        QTest::addColumn<QVariant>("mtu");
+        QTest::addColumn<QByteArray>("expected");
+        QTest::newRow("empty") << QVariant(QStringLiteral(" ")) << QByteArray();
+        QTest::newRow("numeric text") << QVariant(QStringLiteral(" 1380 ")) << QByteArray("\"mtu\":1380");
+        QTest::newRow("beyond int") << QVariant(QStringLiteral("99999999999")) << QByteArray("\"mtu\":99999999999");
+        QTest::newRow("not a number") << QVariant(QStringLiteral("abc")) << QByteArray("\"mtu\":\"abc\"");
+        QTest::newRow("fraction") << QVariant(1380.5) << QByteArray("\"mtu\":1380.5");
+        QTest::newRow("list") << QVariant(QVariantList{1}) << QByteArray("\"mtu\":[1]");
+    }
+
     void setProfileOptionalNumbers()
+    {
+        QFETCH(QVariant, mtu);
+        QFETCH(QByteArray, expected);
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        vpn.setProfile({{"endpoint", "e:1"}, {"mtu", mtu}});
+        QTRY_VERIFY(!sent("set_profile").isEmpty());
+        const QByteArray request = sent("set_profile");
+        QCOMPARE(request.contains("mtu"), !expected.isEmpty());
+        QVERIFY(expected.isEmpty() || request.contains(expected));
+        QVERIFY(!request.contains("server_public_key"));
+        QVERIFY(!request.contains("persistent_keepalive"));
+    }
+
+    void commandRequestShapes()
     {
         reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
         RmVpn vpn;
         vpn.setSocketPath(server.fullServerName());
-        vpn.setProfile({{"endpoint", "e:1"}, {"mtu", ""}, {"persistent_keepalive", "25"}});
-        QTRY_VERIFY(!requests.isEmpty());
-        QVERIFY(!requests.first().contains("mtu"));
-        QVERIFY(requests.first().contains("\"persistent_keepalive\":25"));
+        vpn.setKillSwitch(true);
+        QTRY_VERIFY(sent("set_kill_switch").contains("\"args\":{\"enabled\":true}"));
+        vpn.generateKeys();
+        QTRY_VERIFY(!sent("generate_keys").isEmpty());
+    }
+
+    // Both change the home list and possibly homeNetwork, so both reload the list and the status.
+    void homeCommandsReloadListAndStatus()
+    {
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        vpn.markHome();
+        QTRY_COMPARE(requests.size(), 3);
+        QVERIFY(!sent("mark_home").isEmpty() && !sent("status").isEmpty() && !sent("list_homes").isEmpty());
 
         requests.clear();
-        vpn.setProfile({{"endpoint", "e:1"}, {"mtu", "abc"}, {"persistent_keepalive", 1380.5}});
-        QTRY_VERIFY(!requests.isEmpty());
-        QVERIFY(requests.first().contains("\"mtu\":\"abc\""));
-        QVERIFY(requests.first().contains("\"persistent_keepalive\":1380.5"));
+        vpn.removeHome(QStringLiteral("192.168.1.1"), QStringLiteral("02:00:00:00:00:01"), QString());
+        QTRY_COMPARE(requests.size(), 3);
+        QVERIFY(sent("remove_home").contains("\"ssid\":null"));
+        QVERIFY(!sent("status").isEmpty() && !sent("list_homes").isEmpty());
     }
 
     void unreachableDaemonIsUnavailable()
@@ -186,8 +237,18 @@ private slots:
         QTest::qWait(50);
     }
 
+    void listHomesRejectsWrongReplyType_data()
+    {
+        QTest::addColumn<QByteArray>("bad");
+        QTest::newRow("wrong type") << QByteArray(R"({"v":1,"result":{"ok":{"type":"done"}}})" "\n");
+        QTest::newRow("no homes") << QByteArray(R"({"v":1,"result":{"ok":{"type":"homes","args":{}}}})" "\n");
+        QTest::newRow("homes not a list")
+            << QByteArray(R"({"v":1,"result":{"ok":{"type":"homes","args":{"homes":{}}}}})" "\n");
+    }
+
     void listHomesRejectsWrongReplyType()
     {
+        QFETCH(QByteArray, bad);
         reply = R"({"v":1,"result":{"ok":{"type":"homes","args":{"homes":[{"gateway_ipv4":"192.168.1.1"}]}}}})" "\n";
         RmVpn vpn;
         vpn.setSocketPath(server.fullServerName());
@@ -197,7 +258,7 @@ private slots:
         QVERIFY(homes.wait(2000));
         QCOMPARE(vpn.homes().size(), 1);
 
-        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        reply = bad;
         vpn.listHomes();
         QVERIFY(failed.wait(2000));
         QCOMPARE(failed.first().at(0).toString(), QStringLiteral("client:malformed"));

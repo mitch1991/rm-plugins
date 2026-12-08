@@ -81,26 +81,32 @@ void RmVpn::setKillSwitch(bool enabled)
 
 void RmVpn::setProfile(const QVariantMap &profile)
 {
-    QJsonObject args{
-        {QStringLiteral("endpoint"), profile.value(QStringLiteral("endpoint")).toString()},
-        {QStringLiteral("server_public_key"), profile.value(QStringLiteral("server_public_key")).toString()},
-        {QStringLiteral("addresses"), QJsonArray::fromStringList(profile.value(QStringLiteral("addresses")).toStringList())},
-        {QStringLiteral("dns"), QJsonArray::fromStringList(profile.value(QStringLiteral("dns")).toStringList())},
-    };
-    const QString psk = profile.value(QStringLiteral("preshared_key")).toString();
-    if (!psk.isEmpty()) {
-        args.insert(QStringLiteral("preshared_key"), psk);
+    // Keys the caller did not give are left out, and values go as given (no toString()/toStringList() coercion), so
+    // the daemon names the exact field and problem instead of seeing an empty string.
+    QJsonObject args;
+    for (const char *key : {"endpoint", "server_public_key", "addresses", "dns"}) {
+        const QVariant v = profile.value(QLatin1String(key));
+        if (v.isValid() && !v.isNull()) {
+            args.insert(QLatin1String(key), QJsonValue::fromVariant(v));
+        }
+    }
+    // An empty pre-shared key field means "none".
+    const QVariant psk = profile.value(QStringLiteral("preshared_key"));
+    if (psk.isValid() && !psk.isNull() && !(psk.typeId() == QMetaType::QString && psk.toString().isEmpty())) {
+        args.insert(QStringLiteral("preshared_key"), QJsonValue::fromVariant(psk));
     }
     for (const char *key : {"mtu", "persistent_keepalive"}) {
         const QVariant v = profile.value(QLatin1String(key));
-        // Unset or an empty field: leave it out (daemon default). A value that is no number goes as given, so the
-        // daemon rejects it instead of it silently becoming 0 (keepalive 0 means "off").
-        if (!v.isValid() || v.isNull() || v.toString().isEmpty()) {
+        // Unset or an empty text field: leave it out (daemon default). Anything else that is no whole number goes as
+        // given, so the daemon rejects it instead of it silently becoming 0 (keepalive 0 means "off").
+        const bool isString = v.typeId() == QMetaType::QString;
+        if (!v.isValid() || v.isNull() || (isString && v.toString().trimmed().isEmpty())) {
             continue;
         }
+        // Through the (trimmed) text so 1380.5 is not truncated; 64-bit so an out-of-range number still goes as a
+        // number and the daemon reports the range, not the type.
         bool ok = false;
-        // Through the string so a fractional number (1380.5) is not truncated into a valid-looking int.
-        const int n = v.toString().toInt(&ok);
+        const qlonglong n = v.toString().trimmed().toLongLong(&ok);
         args.insert(QLatin1String(key), ok ? QJsonValue(n) : QJsonValue::fromVariant(v));
     }
     command(QStringLiteral("set_profile"), args);
@@ -111,14 +117,29 @@ void RmVpn::importConf(const QString &path)
     command(QStringLiteral("import_conf"), {{QStringLiteral("path"), path}});
 }
 
+void RmVpn::markHome()
+{
+    send(QStringLiteral("mark_home"), QJsonObject(), [this](const RmVpnProtocol::Result &) {
+        refresh();
+        listHomes();
+    });
+}
+
 void RmVpn::listHomes()
 {
-    send(QStringLiteral("list_homes"), QJsonObject(), [this](const RmVpnProtocol::Result &r) {
-        if (r.type != QLatin1String("homes")) {
+    // Requests overlap (each has its own connection), so only the reply to the latest one may set the list;
+    // an older one arriving last would bring back a home that was just removed.
+    const quint64 seq = ++m_homesSeq;
+    send(QStringLiteral("list_homes"), QJsonObject(), [this, seq](const RmVpnProtocol::Result &r) {
+        if (seq != m_homesSeq) {
+            return;
+        }
+        const QJsonValue homes = r.args.value(QStringLiteral("homes"));
+        if (r.type != QLatin1String("homes") || !homes.isArray()) {
             fail(RmVpnProtocol::ClientError::Malformed, QStringLiteral("unexpected reply to list_homes"));
             return;
         }
-        m_homes = r.args.value(QStringLiteral("homes")).toArray().toVariantList();
+        m_homes = homes.toArray().toVariantList();
         emit homesChanged();
     });
 }
@@ -131,7 +152,11 @@ void RmVpn::removeHome(const QString &gatewayIpv4, const QString &gatewayMac, co
         {QStringLiteral("gateway_mac"), gatewayMac},
         {QStringLiteral("ssid"), ssid.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(ssid)},
     };
-    send(QStringLiteral("remove_home"), args, [this](const RmVpnProtocol::Result &) { listHomes(); });
+    // homeNetwork in the status can change with the list.
+    send(QStringLiteral("remove_home"), args, [this](const RmVpnProtocol::Result &) {
+        refresh();
+        listHomes();
+    });
 }
 
 void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std::function<void()> onFail)

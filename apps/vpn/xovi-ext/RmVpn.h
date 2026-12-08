@@ -59,10 +59,11 @@ public:
     Q_INVOKABLE void up() { command(QStringLiteral("up")); }
     Q_INVOKABLE void down() { command(QStringLiteral("down")); }
     Q_INVOKABLE void generateKeys() { command(QStringLiteral("generate_keys")); }
-    Q_INVOKABLE void markHome() { command(QStringLiteral("mark_home")); }
+    // Marks the current network as home, then reloads status and `homes`.
+    Q_INVOKABLE void markHome();
     Q_INVOKABLE void setKillSwitch(bool enabled);
     // Keys: endpoint, server_public_key, preshared_key (optional), addresses, dns (string lists), mtu and
-    // persistent_keepalive (optional). Other keys are dropped. The daemon validates everything.
+    // persistent_keepalive (optional). Other keys are dropped, missing ones left out. The daemon validates everything.
     Q_INVOKABLE void setProfile(const QVariantMap &profile);
     // Path of a WireGuard .conf the user copied to the tablet; the daemon imports and deletes it.
     Q_INVOKABLE void importConf(const QString &path);
@@ -103,4 +104,5 @@ private:
     int m_requestTimeoutMs = 10000;
     bool m_statusPending = false;
     bool m_refreshAgain = false;
+    quint64 m_homesSeq = 0;
 };
