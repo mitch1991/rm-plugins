@@ -18,9 +18,11 @@ unknown version loads no patches.
   `settingsRepeater` (the sidebar model is C++, so no model row can be added) and a `Loader` for the page after
   `payloadLoader`. The stock page `switch` returns `null` for unknown pages, so the VPN tab is page `1000`, a number
   `SettingsModel.SettingsPage` does not use; the tile's long press opens Settings with `{ index: 1000 }`.
-- `VpnSettings.qml`: the VPN tab. Status (state, server, handshake, traffic, home network) and key pair (generate on
-  the tablet, public key as text; replacing it needs a second tap). The profile form, test connection, home networks
-  and advanced settings follow (docs/vpn/TASKS.md T17).
+- `VpnSettings.qml`: the VPN tab. Status (state, server, handshake, traffic, home network), key pair (generate on the
+  tablet, public key as text; replacing it needs a second tap), server and tunnel fields with live validation
+  (`VpnValidate.js`, the daemon's rules from `profile.rs` and `keys.rs`) and Save. The pre-shared key is never shown;
+  the page warns that saving with an empty field removes a saved one. Test connection, home networks and advanced
+  settings follow (docs/vpn/TASKS.md T17c, T17d).
 
 Installed paths on the tablet (`tools/deploy.sh`, T18). The tile path carries the software version like the patch,
 because the tile uses that version's xochitl types; T18 installs each version's tile next to the others:
@@ -30,6 +32,7 @@ because the tile uses that version's xochitl types; T18 installs each version's 
 | `rm-vpn.qmd` | `/home/root/xovi/exthome/qt-resource-rebuilder/rm-vpn-3.29.1.0.qmd` |
 | `VpnTile.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml` |
 | `VpnSettings.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnSettings.qml` |
+| `VpnValidate.js` (used by the tab) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnValidate.js` |
 | `VpnFormat.js` (used by both) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnFormat.js` |
 
 The tile is loaded from disk instead of being inlined in the patch: if `VpnTile.qml` or `rm-vpn.so` is missing, the
@@ -41,7 +44,7 @@ while the tile, or the VPN tab, and its window are visible.
 
 ## Tests
 
-`tests/tst_vpntile.qml` and `tst_vpnsettings.qml` run the tile and the tab against test doubles of `RmVpn`, `QuickSettingsToggle` and `ark.controls` (`tests/stubs`), in CI job `qmd-test`:
+`tests/tst_vpntile.qml`, `tst_vpnsettings.qml` and `tst_vpnvalidate.qml` run the tile, the tab and the validation against test doubles of `RmVpn`, `QuickSettingsToggle` and `ark.controls` (`tests/stubs`), in CI job `qmd-test`:
 
     QT_QPA_PLATFORM=offscreen qmltestrunner -import tests/stubs -input tests
 

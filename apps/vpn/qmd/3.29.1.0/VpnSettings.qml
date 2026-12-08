@@ -1,11 +1,13 @@
-// Settings → VPN page (DESIGN §5.2), loaded by rm-vpn.qmd into xochitl's Settings view: status and key pair. The
-// page never shows the private key; the daemon only sends the public one.
+// Settings → VPN page (DESIGN §5.2), loaded by rm-vpn.qmd into xochitl's Settings view: status, key pair and the
+// server/tunnel profile. Secrets typed here only pass through RmVpn.setProfile to rm-vpnd; the page never shows the
+// private or pre-shared key (the daemon does not send them).
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Window
 import ark.controls as ArkControls
 import com.rmvpn 1.0
 import "VpnFormat.js" as Format
+import "VpnValidate.js" as Validate
 
 Flickable {
     id: page
@@ -17,6 +19,10 @@ Flickable {
     }
     // Message of the last failed command, shown until the next action.
     property string failure: ""
+    property string notice: ""
+    property bool savePending: false
+    // The form is filled from the saved profile once; later status updates must not overwrite what is being typed.
+    property bool formLoaded: false
     // Replacing a key pair locks the tablet out until the server's peer entry is updated, so it takes a second tap.
     // The first tap only arms it for a few seconds, and only for the key and page that were shown then.
     property bool confirmReplaceKeys: false
@@ -26,6 +32,8 @@ Flickable {
     readonly property string shownKey: vpn.publicKey
     onShownKeyChanged: confirmReplaceKeys = false
     onAvailableChanged: if (!available) confirmReplaceKeys = false
+    readonly property bool formValid: endpointField.error === "" && serverKeyField.error === ""
+        && pskField.error === "" && addressesField.error === "" && dnsField.error === "" && mtuField.error === ""
 
     function stateText() {
         switch (vpn.state) {
@@ -42,8 +50,21 @@ Flickable {
         }
     }
 
+    function loadForm() {
+        if (formLoaded || !vpn.hasProfile || !vpn.profile)
+            return;
+        const p = vpn.profile;
+        endpointField.text = p.endpoint ?? "";
+        serverKeyField.text = p.server_public_key ?? "";
+        addressesField.text = (p.addresses ?? []).join(", ");
+        dnsField.text = (p.dns ?? []).join(", ");
+        mtuField.text = p.mtu !== undefined ? String(p.mtu) : "";
+        formLoaded = true;
+    }
+
     function generateKeys() {
         failure = "";
+        notice = "";
         if (vpn.publicKey !== "" && !confirmReplaceKeys) {
             confirmReplaceKeys = true;
             disarmTimer.restart();
@@ -51,6 +72,24 @@ Flickable {
         }
         confirmReplaceKeys = false;
         vpn.generateKeys();
+    }
+
+    function save() {
+        failure = "";
+        notice = "";
+        if (!formValid)
+            return;
+        savePending = true;
+        vpn.setProfile({
+            endpoint: endpointField.text.trim(),
+            server_public_key: serverKeyField.text.trim(),
+            preshared_key: pskField.text.trim(),
+            addresses: Validate.splitList(addressesField.text),
+            dns: Validate.splitList(dnsField.text),
+            mtu: mtuField.text.trim()
+        });
+        // Not kept in the page after it went to the daemon.
+        pskField.text = "";
     }
 
     contentWidth: width
@@ -78,13 +117,57 @@ Flickable {
     Connections {
         target: page.vpn
         function onCommandFailed(code, message) {
+            page.savePending = false;
             page.failure = message !== "" ? message : code;
+        }
+        function onChanged() {
+            page.loadForm();
+            if (page.savePending) {
+                page.savePending = false;
+                page.notice = qsTr("Profile saved");
+            }
         }
     }
 
     component Section: ArkControls.Title {
         Layout.topMargin: ArkControls.Values.spacing.small * 3
         Layout.fillWidth: true
+    }
+
+    // Caption, input and the live validation message under it, as in xochitl's Wi-Fi editor.
+    component Field: ColumnLayout {
+        property alias label: caption.text
+        property alias text: input.text
+        property alias echoMode: input.echoMode
+        property alias hint: hintLabel.text
+        // Empty fields are not flagged while typing; `formValid` still needs every required one.
+        property var check: t => ""
+        readonly property string error: check(input.text)
+        Layout.fillWidth: true
+        spacing: 0
+        ArkControls.Label {
+            id: caption
+            Layout.fillWidth: true
+        }
+        ArkControls.InputField {
+            id: input
+            objectName: parent.objectName + "Input"
+            Layout.fillWidth: true
+            inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+        }
+        ArkControls.Label {
+            objectName: parent.objectName + "Error"
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: input.text !== "" && parent.error !== "" ? parent.error : ""
+            visible: text !== ""
+        }
+        ArkControls.Label {
+            id: hintLabel
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            visible: text !== ""
+        }
     }
 
     ColumnLayout {
@@ -103,7 +186,7 @@ Flickable {
             objectName: "rmVpnFailure"
             Layout.fillWidth: true
             wrapMode: Text.Wrap
-            text: page.failure
+            text: page.failure !== "" ? page.failure : page.notice
             visible: text !== ""
         }
 
@@ -166,6 +249,57 @@ Flickable {
             wrapMode: Text.Wrap
             visible: page.confirmReplaceKeys
             text: qsTr("The server will reject the tablet until its peer entry gets the new public key.")
+        }
+
+        Section { text: qsTr("Server") }
+        Field {
+            id: endpointField
+            objectName: "rmVpnEndpoint"
+            label: qsTr("Endpoint (host:port)")
+            check: Validate.endpoint
+        }
+        Field {
+            id: serverKeyField
+            objectName: "rmVpnServerKey"
+            label: qsTr("Server public key")
+            check: t => Validate.key(t, false)
+        }
+        Field {
+            id: pskField
+            objectName: "rmVpnPsk"
+            label: qsTr("Pre-shared key (optional)")
+            echoMode: TextInput.Password
+            check: t => Validate.key(t, true)
+            // The daemon never sends the saved key back, and an empty field on save means "none".
+            hint: page.vpn.profile?.has_preshared_key === true && text === ""
+                ? qsTr("A pre-shared key is saved. Type it again, or saving removes it.") : ""
+        }
+
+        Section { text: qsTr("Tunnel") }
+        Field {
+            id: addressesField
+            objectName: "rmVpnAddresses"
+            label: qsTr("Tablet address(es) in the tunnel, for example 10.99.0.2/32")
+            check: Validate.addresses
+        }
+        Field {
+            id: dnsField
+            objectName: "rmVpnDns"
+            label: qsTr("DNS server(s)")
+            check: Validate.dns
+        }
+        Field {
+            id: mtuField
+            objectName: "rmVpnMtu"
+            label: qsTr("MTU (empty for 1420)")
+            check: Validate.mtu
+        }
+
+        ArkControls.Button {
+            objectName: "rmVpnSave"
+            enabled: page.available && page.formValid && !page.savePending
+            text: page.savePending ? qsTr("Saving…") : qsTr("Save")
+            onClicked: page.save()
         }
     }
 }
