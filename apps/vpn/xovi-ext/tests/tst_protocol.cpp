@@ -46,16 +46,62 @@ private slots:
         QCOMPARE(r.errorMessage, QStringLiteral("no profile"));
     }
 
+    void requestRejectsEmptyTypeAndOversizedLine()
+    {
+        QVERIFY(request(QString()).isEmpty());
+        const qsizetype framing = request(QStringLiteral("x"), {{QStringLiteral("p"), QString()}}).size();
+        const QByteArray fits = request(QStringLiteral("x"), {{QStringLiteral("p"), QString(MaxMessageSize - framing, 'a')}});
+        QCOMPARE(fits.size(), MaxMessageSize);
+        QVERIFY(request(QStringLiteral("x"), {{QStringLiteral("p"), QString(MaxMessageSize - framing + 1, 'a')}}).isEmpty());
+    }
+
+    void responseLimitCountsTheNewline()
+    {
+        const QByteArray head = R"({"v":1,"result":{"ok":{"type":"done"}}})";
+        // Pad with trailing whitespace: valid JSON of exactly MaxMessageSize - 1 bytes (+ newline = the limit).
+        const QByteArray atLimit = head + QByteArray(MaxMessageSize - 1 - head.size(), ' ');
+        QVERIFY(parseResponse(atLimit).ok);
+        const Result over = parseResponse(atLimit + ' ');
+        QVERIFY(!over.ok);
+        QCOMPARE(over.errorCode, ClientError::TooLong);
+        QVERIFY(over.isClientError());
+    }
+
+    void daemonErrorIsNotAClientError()
+    {
+        const Result r = parseResponse(R"({"v":1,"result":{"error":{"code":"busy","message":"m"}}})");
+        QVERIFY(!r.isClientError());
+    }
+
+    void otherVersionIsDistinct()
+    {
+        const Result r = parseResponse(R"({"v":2,"result":{"ok":{"type":"done"}}})");
+        QCOMPARE(r.errorCode, ClientError::Version);
+    }
+
     void rejectsBadResponses_data()
     {
         QTest::addColumn<QByteArray>("line");
         QTest::newRow("not json") << QByteArray("hello");
         QTest::newRow("not an object") << QByteArray("[1]");
-        QTest::newRow("other version") << QByteArray(R"({"v":2,"result":{"ok":{"type":"done"}}})");
         QTest::newRow("no version") << QByteArray(R"({"result":{"ok":{"type":"done"}}})");
+        QTest::newRow("version as string") << QByteArray(R"({"v":"1","result":{"ok":{"type":"done"}}})");
+        QTest::newRow("fractional version") << QByteArray(R"({"v":1.5,"result":{"ok":{"type":"done"}}})");
+        QTest::newRow("unknown root key") << QByteArray(R"({"v":1,"x":1,"result":{"ok":{"type":"done"}}})");
         QTest::newRow("no result") << QByteArray(R"({"v":1})");
+        QTest::newRow("empty result") << QByteArray(R"({"v":1,"result":{}})");
+        QTest::newRow("ok and error") << QByteArray(
+            R"({"v":1,"result":{"ok":{"type":"done"},"error":{"code":"busy","message":"m"}}})");
+        QTest::newRow("ok not an object") << QByteArray(R"({"v":1,"result":{"ok":"done"}})");
         QTest::newRow("no reply type") << QByteArray(R"({"v":1,"result":{"ok":{}}})");
+        QTest::newRow("args not an object") << QByteArray(R"({"v":1,"result":{"ok":{"type":"done","args":5}}})");
+        QTest::newRow("unknown ok key") << QByteArray(R"({"v":1,"result":{"ok":{"type":"done","x":1}}})");
+        QTest::newRow("error not an object") << QByteArray(R"({"v":1,"result":{"error":"busy"}})");
         QTest::newRow("error without code") << QByteArray(R"({"v":1,"result":{"error":{"message":"x"}}})");
+        QTest::newRow("error without message") << QByteArray(R"({"v":1,"result":{"error":{"code":"busy"}}})");
+        QTest::newRow("error with empty message") << QByteArray(
+            R"({"v":1,"result":{"error":{"code":"busy","message":""}}})");
+        QTest::newRow("error code not a string") << QByteArray(R"({"v":1,"result":{"error":{"code":3,"message":"m"}}})");
     }
 
     void rejectsBadResponses()
@@ -63,14 +109,7 @@ private slots:
         QFETCH(QByteArray, line);
         const Result r = parseResponse(line);
         QVERIFY(!r.ok);
-        QCOMPARE(r.errorCode, QStringLiteral("client"));
-    }
-
-    void rejectsTooLongResponseWithoutEchoingIt()
-    {
-        const Result r = parseResponse(QByteArray(MaxMessageSize + 1, 'x'));
-        QVERIFY(!r.ok);
-        QVERIFY(!r.errorMessage.contains(QLatin1String("xxx")));
+        QCOMPARE(r.errorCode, ClientError::Malformed);
     }
 
     void invalidJsonErrorDoesNotEchoInput()
