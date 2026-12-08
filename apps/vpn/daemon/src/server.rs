@@ -6,10 +6,10 @@ use std::io::{self, BufReader};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rm_common::ipc::{self, Command, ErrorCode, HomeNetwork, Reply, Response, Status, VpnState};
 
@@ -17,6 +17,7 @@ use crate::conf::{self, ImportError};
 use crate::home::Home;
 use crate::keys::PrivateKey;
 use crate::store::{Store, UpdateProfileError};
+use crate::tunnel::{Failure, Net};
 
 /// A client idle this long is dropped, so a stuck one cannot hold a thread forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -24,13 +25,14 @@ const IDLE: [io::ErrorKind; 2] = [io::ErrorKind::WouldBlock, io::ErrorKind::Time
 /// More than the tile, the Settings page and a CLI need at once.
 const MAX_CLIENTS: usize = 8;
 
-/// What the daemon serves. The tunnel commands come with T13b2.
+/// What the daemon serves.
 pub struct Daemon {
     pub store: Store,
-    /// Set at start when the kill switch of a crashed daemon was kept (`teardown::recover`).
-    pub kill_switch_held: bool,
-    /// Why start-up recovery failed. Shown as the error state; the journal is kept for the next start.
-    pub fault: Option<String>,
+    net: Mutex<Net>,
+    /// Held for a whole up, down or kill switch change: a second one at the same time is answered `busy`.
+    change: Mutex<()>,
+    /// An up is running. It can take seconds (module loading, the endpoint lookup), and `status` must not wait.
+    connecting: AtomicBool,
     /// The public key and its QR matrix, `None` until loaded: the tile polls `status` every 5 s, so they are built
     /// once (T17f). The lock also serialises key changes (keygen, import), so clients never save different keys.
     key: Mutex<Option<KeyView>>,
@@ -39,11 +41,12 @@ pub struct Daemon {
 type KeyView = Option<(String, Vec<String>)>;
 
 impl Daemon {
-    pub fn new(store: Store, kill_switch_held: bool, fault: Option<String>) -> Self {
+    pub fn new(store: Store, net: Net) -> Self {
         Daemon {
             store,
-            kill_switch_held,
-            fault,
+            net: Mutex::new(net),
+            change: Mutex::new(()),
+            connecting: AtomicBool::new(false),
             key: Mutex::new(None),
         }
     }
@@ -172,9 +175,46 @@ pub fn handle(daemon: &Daemon, cmd: Command) -> Response {
             Err(e) => internal(e),
         },
         Command::RemoveHome(network) => remove_home(daemon, &network),
+        Command::Up => change(daemon, true, Net::up),
+        Command::Down => change(daemon, false, |net, _| net.down()),
+        Command::SetKillSwitch { enabled } => change(daemon, false, |net, store| {
+            net.set_kill_switch(store, enabled)
+        }),
         // Expected in this build, not a fault: the message tells the user what to do.
-        Command::Up | Command::Down | Command::SetKillSwitch { .. } | Command::MarkHome => {
-            bad("not available in this rm-vpnd version; install a newer release")
+        Command::MarkHome => bad("not available in this rm-vpnd version; install a newer release"),
+    }
+}
+
+/// Clears [`Daemon::connecting`] also when an up panics, so the status does not stay `connecting`.
+struct Connecting<'a>(&'a AtomicBool);
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Runs one network change, or answers `busy` while another runs. `up` marks an up for the status.
+fn change(
+    daemon: &Daemon,
+    up: bool,
+    op: impl FnOnce(&mut Net, &Store) -> Result<(), Failure>,
+) -> Response {
+    let _change = match daemon.change.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return Response::error(ErrorCode::Busy, "another VPN change is in progress")
+        }
+    };
+    daemon.connecting.store(up, Ordering::SeqCst);
+    let _connecting = Connecting(&daemon.connecting);
+    let mut net = daemon.net.lock().unwrap_or_else(PoisonError::into_inner);
+    match op(&mut net, &daemon.store) {
+        Ok(()) => Response::ok(Reply::Done),
+        Err(Failure { code, message }) => {
+            eprintln!("request failed: {message}");
+            Response::error(code, message)
         }
     }
 }
@@ -210,22 +250,39 @@ fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>>
         Some((key, qr)) => (Some(key), qr),
         None => (None, Vec::new()),
     };
-    let state = match daemon.fault {
-        Some(_) => VpnState::Error,
-        None => VpnState::Off,
+    let setting = daemon.store.load_settings()?.kill_switch;
+    let net = match daemon.net.try_lock() {
+        Ok(net) => Some(net),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        // An up holds the lock for seconds; anything else is quick, so waiting is fine.
+        Err(TryLockError::WouldBlock) if daemon.connecting.load(Ordering::SeqCst) => None,
+        Err(TryLockError::WouldBlock) => {
+            Some(daemon.net.lock().unwrap_or_else(PoisonError::into_inner))
+        }
     };
+    let (state, reason, stats, held) = match net {
+        Some(mut net) => {
+            let (state, reason, stats) = net.status();
+            (state, reason, stats, net.kill_switch())
+        }
+        None => (VpnState::Connecting, None, None, false),
+    };
+    let now = SystemTime::now();
     Ok(Status {
         state,
-        reason: daemon.fault.clone(),
+        reason,
         profile: daemon.store.load_profile()?.map(|p| p.summary()),
         public_key,
         public_key_qr,
-        last_handshake_secs: None,
-        rx_bytes: 0,
-        tx_bytes: 0,
+        last_handshake_secs: stats
+            .and_then(|s| s.handshake_age(now))
+            .map(|a| a.as_secs()),
+        rx_bytes: stats.map_or(0, |s| s.rx_bytes),
+        tx_bytes: stats.map_or(0, |s| s.tx_bytes),
         // Home detection comes with the watcher (T13b3), which already follows the gateway.
         home_network: false,
-        kill_switch: daemon.kill_switch_held,
+        // The setting, or routes still in place that the user has to turn off.
+        kill_switch: setting || held,
         version: crate::VERSION.into(),
     })
 }
@@ -286,12 +343,14 @@ mod tests {
     use crate::profile::tests::input;
     use crate::store::tests::TempDir;
     use rm_common::ipc::{Outcome, Request};
+    use rm_common::journal::Journal;
     use std::io::Write;
 
     fn daemon(name: &str) -> (TempDir, Daemon) {
         let dir = TempDir::new(name);
         let store = Store::open(&dir.0.join("data")).unwrap();
-        (dir, Daemon::new(store, false, None))
+        let net = Net::new(Journal::open(&dir.0.join("journal")).unwrap()).unwrap();
+        (dir, Daemon::new(store, net))
     }
 
     fn code(d: &Daemon, cmd: Command) -> ErrorCode {
@@ -347,13 +406,11 @@ mod tests {
             ssid: None,
         };
         let path = "relative.conf".into();
-        let kill = Command::SetKillSwitch { enabled: true };
-        let mut cmds = vec![
+        let cmds = [
             Command::ImportConf { path },
             Command::RemoveHome(network),
-            kill,
+            Command::MarkHome,
         ];
-        cmds.extend([Command::Up, Command::Down, Command::MarkHome]);
         for cmd in cmds {
             assert_eq!(code(&d, cmd), ErrorCode::BadRequest);
         }
@@ -364,15 +421,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_recovery_shows_as_the_error_state() {
-        let (_dir, mut d) = daemon("server-fault");
-        (d.kill_switch_held, d.fault) = (true, Some("undo failed".into()));
+    fn tunnel_changes_run_one_at_a_time_and_the_kill_switch_shows_its_setting() {
+        let (_dir, d) = daemon("server-tunnel");
+        assert_eq!(code(&d, Command::Up), ErrorCode::NoProfile);
+        let held = d.change.lock().unwrap();
+        assert_eq!(code(&d, Command::Down), ErrorCode::Busy);
+        drop(held);
+        let kill = Command::SetKillSwitch { enabled: true };
+        assert_eq!(handle(&d, kill), Response::ok(Reply::Done));
         let status = status_of(&d);
-        assert_eq!(
-            (status.state, status.reason.as_deref()),
-            (VpnState::Error, Some("undo failed"))
-        );
-        assert!(status.kill_switch);
+        assert_eq!((status.state, status.kill_switch), (VpnState::Off, true));
+        assert_eq!(handle(&d, Command::Down), Response::ok(Reply::Done));
     }
 
     #[test]

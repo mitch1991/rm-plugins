@@ -317,9 +317,14 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dbus::tests::{ok_reply, reply};
+    use crate::dns::tests::{addresses_body, resolved};
+    use crate::netlink::{Message, Socket};
     use crate::profile::tests::input;
+    use crate::route::{kill_switch, PROTOCOL};
     use crate::store::tests::TempDir;
     use crate::teardown::Change;
+    use crate::test_util::{add_foreign, dummy, fib_match, in_network_namespace, netns_required};
 
     /// A store with the test profile, a journal, and a bus that does not exist.
     fn setup(name: &str) -> (TempDir, Store, Net) {
@@ -373,5 +378,132 @@ mod tests {
             (state, reason.as_deref()),
             (VpnState::Error, Some("undo failed"))
         );
+    }
+
+    /// A resolved that answers every hostname with 198.51.100.7 and accepts every link setting.
+    fn bus() -> Resolved {
+        resolved(move |member, serial, _| match member {
+            "ResolveHostname" => {
+                let found = [(libc::AF_INET, &[198, 51, 100, 7][..])];
+                reply(serial, None, "a(iiay)st", &addresses_body(&found))
+            }
+            _ => ok_reply(serial),
+        })
+        .0
+    }
+
+    fn journaled_kill_switch(net: &mut Net) -> bool {
+        let entries = net.journal.read_for_undo::<Change>().unwrap();
+        entries.contains(&Change::Route(kill_switch()[0]))
+    }
+
+    /// Up with a hostname endpoint, the kill switch turned on and off while up, a failed down and the up that retries
+    /// it, a held kill switch (kept after a crash) through a successful and a failed up, and an up that fails at DNS,
+    /// against real links and routes in a network namespace of its own. Needs `CAP_SYS_ADMIN` and the `wireguard`
+    /// module (CI's netlink-test job).
+    #[test]
+    fn up_and_down_in_network_namespace() {
+        in_network_namespace("tunnel", up_and_down_in_this_namespace);
+    }
+
+    fn up_and_down_in_this_namespace() {
+        let (_dir, store, mut net) = setup("netns-tunnel");
+        if net.wg.is_none() {
+            assert!(!netns_required(), "the wireguard module is not loaded");
+            return eprintln!("SKIPPED tunnel netlink test: the wireguard module is not loaded");
+        }
+        let mut sock = Socket::open(libc::NETLINK_ROUTE).unwrap();
+        let up = dummy(&mut sock, c"up0", [192, 0, 2, 2], 24);
+        add_foreign(&mut sock, [0, 0, 0, 0], 0, up, [192, 0, 2, 1]);
+        store.update_profile(&input()).unwrap();
+        store
+            .save_private_key(&PrivateKey::generate().unwrap())
+            .unwrap();
+        net.resolved = bus();
+        let elsewhere = [203, 0, 113, 9];
+
+        net.up(&store).unwrap();
+        net.up(&store).unwrap();
+        let (state, _, stats) = net.status();
+        assert_eq!(state, VpnState::Connecting, "no handshake without a server");
+        assert!(stats.is_some());
+        assert_eq!(fib_match(&mut sock, elsewhere), (1, PROTOCOL), "into wg0");
+        assert_eq!(fib_match(&mut sock, [198, 51, 100, 7]), (32, PROTOCOL));
+
+        net.set_kill_switch(&store, true).unwrap();
+        assert!(net.kill_switch() && journaled_kill_switch(&mut net));
+        net.set_kill_switch(&store, false).unwrap();
+        assert!(
+            !net.routes.delete(&kill_switch()[0]).unwrap(),
+            "removed at once"
+        );
+        assert!(!net.kill_switch() && !store.load_settings().unwrap().kill_switch);
+        net.set_kill_switch(&store, true).unwrap();
+
+        net.down().unwrap();
+        assert!(net.wg.as_mut().unwrap().link().unwrap().is_none());
+        assert_eq!(
+            fib_match(&mut sock, elsewhere),
+            (0, 3),
+            "back on the Wi-Fi route"
+        );
+        assert!(net.journal.read_for_undo::<Change>().unwrap().is_empty());
+        assert_eq!(net.status().0, VpnState::Off);
+
+        // A `wg0` that is not WireGuard is never deleted, so the down fails and keeps the journal.
+        net.up(&store).unwrap();
+        net.wg.as_mut().unwrap().delete().unwrap();
+        let fake = dummy(&mut sock, c"wg0", [10, 99, 0, 1], 24);
+        assert_eq!(code(net.down()), ErrorCode::Internal);
+        assert_eq!(net.status().0, VpnState::Error);
+        let mut info = [0u8; 16]; // struct ifinfomsg: the index at 4..8
+        info[4..8].copy_from_slice(&fake.to_ne_bytes());
+        let mut msg = Message::new(libc::RTM_DELLINK, 0, &info);
+        sock.request("delete dummy", &mut msg).unwrap();
+        // The next up retries the undo, then connects.
+        net.up(&store).unwrap();
+        assert_eq!(net.status().0, VpnState::Connecting);
+        assert!(net.kill_switch());
+        net.down().unwrap();
+
+        // Kept after a crash, then turned off while that daemon was gone: the up removes it.
+        net.add_kill_switch().unwrap();
+        net.recover();
+        assert!(net.kill_switch(), "held by recovery");
+        store
+            .save_settings(&Settings { kill_switch: false })
+            .unwrap();
+        net.up(&store).unwrap();
+        assert!(!net.kill_switch() && !journaled_kill_switch(&mut net));
+        assert!(!net.routes.delete(&kill_switch()[0]).unwrap());
+        net.down().unwrap();
+
+        // Held, and resolved is gone: the failed up keeps the kill switch, and says why the lookup may fail.
+        net.add_kill_switch().unwrap();
+        net.recover();
+        net.resolved = Resolved::at("/nonexistent".into());
+        let e = net.up(&store).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Internal);
+        assert!(
+            e.message.contains("turn it off to connect"),
+            "{}",
+            e.message
+        );
+        assert!(net.kill_switch() && journaled_kill_switch(&mut net));
+        assert_eq!(fib_match(&mut sock, elsewhere), (1, PROTOCOL), "blackholed");
+        net.set_kill_switch(&store, false).unwrap();
+        assert!(!net.kill_switch());
+        assert_eq!(fib_match(&mut sock, elsewhere), (0, 3));
+
+        // An IP endpoint gets as far as DNS; the failure undoes everything, the kill switch included.
+        net.set_kill_switch(&store, true).unwrap();
+        let mut ip = input();
+        ip.endpoint = "198.51.100.7:51820".into();
+        store.update_profile(&ip).unwrap();
+        assert_eq!(code(net.up(&store)), ErrorCode::Internal);
+        assert!(net.wg.as_mut().unwrap().link().unwrap().is_none());
+        assert!(!net.kill_switch());
+        assert!(net.journal.read_for_undo::<Change>().unwrap().is_empty());
+        assert_eq!(fib_match(&mut sock, elsewhere), (0, 3));
     }
 }
