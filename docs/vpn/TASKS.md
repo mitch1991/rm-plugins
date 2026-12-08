@@ -163,6 +163,11 @@ added.
 opens Settings, disabled without a profile, home hint. Settings tab: status, setup (on-device keygen, public key as
 text + QR), server and tunnel fields with live validation, test connection, home networks, advanced (kill switch,
 keepalive, diagnostics, repair, uninstall). An unknown version loads no patches.
+**T16 status:** `apps/vpn/qmd/3.29.1.0/` has the patch and the tile (see its README). The patch was applied with
+qmldiff to the `QuickSettingsWindow.qml` carved from the 3.29.1.0 `xochitl`, and is dropped on other versions. The
+toggle grid is filled in C++, so the tile is a row below it, loaded from disk so a missing file or `rm-vpn.so` never
+breaks the panel. Long press opens Settings' first page until T17 passes the VPN tab's index. **T21:** the tile
+shows up and looks right, `QuickSettingsToggle` accepts `enabled`, and a `file://` QML load works inside xochitl.
 
 **T18 Releases.** The tag workflow builds the binaries, kmods and `rm-vpn.so`, then zips them per software version
 with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with `if: always()` cleanup steps.

@@ -54,6 +54,9 @@ stored without names, so files were identified by content. Do this per firmware 
 
 ## Open points for T16 / T17
 
-- Find where the quick settings widgets are registered (`grids` is passed in from the app).
+- Quick settings widgets are registered in C++ (`xofm::gui::WidgetAdder::addWidgetGroup` with
+  `QuickSettingsToggle`/`Grid`/`Column`/`Info`; resources `qml/quicksettings/ToggleGrid.qml`, a two-column
+  `GridLayout` over `toggles`, and `AirplaneToggle.qml`). In `QuickSettingsWindow.qml` the `grids` Repeater sits in
+  `BaseView > Item (contentItem) > Background > ColumnLayout#_layout > ColumnLayout#_toggleGrid`; T16 patches there.
 - Find the `SettingsModel` definition and whether a `.qmd` can add a row.
 - Neither tile nor tab was tested on the device yet: xovi only starts with the stock UI so far.

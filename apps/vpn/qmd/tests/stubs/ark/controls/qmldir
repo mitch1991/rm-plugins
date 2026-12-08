@@ -1,0 +1,3 @@
+module ark.controls
+Label 1.0 Label.qml
+singleton Values 1.0 Values.qml

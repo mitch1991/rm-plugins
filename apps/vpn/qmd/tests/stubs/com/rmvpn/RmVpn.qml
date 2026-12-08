@@ -1,0 +1,19 @@
+// Test double of rm-vpn.so's RmVpn (apps/vpn/xovi-ext/RmVpn.h): the same properties, records the commands.
+import QtQuick
+
+QtObject {
+    property string state: "off"
+    property string reason: ""
+    property bool hasProfile: true
+    property int lastHandshakeSecs: -1
+    property bool homeNetwork: false
+    property int pollIntervalMs: 0
+    property var calls: []
+
+    signal changed()
+    signal commandFailed(string code, string message)
+
+    function refresh() { calls.push("refresh"); }
+    function up() { calls.push("up"); }
+    function down() { calls.push("down"); }
+}

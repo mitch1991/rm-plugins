@@ -1,0 +1,24 @@
+VERSION 3.29.1.0
+
+; Quick settings VPN tile (DESIGN §5.1). qt-resource-rebuilder passes IMG_VERSION from /etc/os-release to
+; qmldiff, which drops every change of this file on any other software version (DESIGN §5.4).
+;
+; The tile itself is a separate file loaded from disk: when it or rm-vpn.so (com.rmvpn) is missing, the Loader
+; only logs an error and the stock panel keeps working. A patch that imported com.rmvpn here would break the
+; whole quick settings window instead.
+AFFECT /qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml
+    ; Below the stock toggle grid (airplane mode, screen share, orientation lock), above the brightness column.
+    TRAVERSE BaseView > Item > Background > ColumnLayout#_layout > ColumnLayout#_toggleGrid
+        LOCATE AFTER ALL
+        INSERT {
+            Loader {
+                id: _rmVpnTile
+                Layout.fillWidth: true
+                Layout.preferredHeight: item ? item.implicitHeight : 0
+                visible: status === Loader.Ready
+                source: "file:///home/root/xovi/exthome/rm-vpn/VpnTile.qml"
+                onLoaded: item.windowNavigator = root.windowNavigator
+            }
+        }
+    END TRAVERSE
+END AFFECT
