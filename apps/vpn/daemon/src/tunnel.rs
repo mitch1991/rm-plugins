@@ -2,17 +2,20 @@
 //! state journal ([`crate::teardown`]), so a failure half-way, or a crash, is undone like a normal `down`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Instant, SystemTime};
 
 use rm_common::ipc::{ErrorCode, VpnState};
 use rm_common::journal::Journal;
 
 use crate::dns::Resolved;
+use crate::health::{self, Monitor};
 use crate::keys::{PrivateKey, PublicKey};
 use crate::kmod::{self, KmodError, ModuleRoots, SystemKernel};
 use crate::netlink::NetlinkError;
 use crate::profile::{Host, Profile};
 use crate::roam::{self, Endpoint};
 use crate::route::{endpoint_route, full_tunnel, Routes};
+use crate::sleep::{self, Resumed};
 use crate::store::{Settings, Store};
 use crate::teardown::{self, System};
 use crate::wg::{Peer, PeerStats, WireGuard};
@@ -36,14 +39,13 @@ fn internal(e: impl std::fmt::Display) -> Failure {
 }
 
 /// `wg0` while the tunnel is up.
-#[expect(
-    dead_code,
-    reason = "what roaming needs; read by the event loop (T13b3)"
-)]
 struct Tunnel {
     index: u32,
     peer: PublicKey,
     endpoint: Endpoint,
+    /// The profile's DNS servers, set again after a resume.
+    dns: Vec<IpAddr>,
+    health: Monitor,
 }
 
 /// The daemon's network state. One change at a time: the server holds it behind a lock.
@@ -152,19 +154,66 @@ impl Net {
         self.kill_switch
     }
 
-    /// The state, its reason and the peer's counters. With `wg0` up: `Connecting` until the first handshake.
+    /// `wg0`'s index while the tunnel is up.
+    pub fn tunnel_index(&self) -> Option<u32> {
+        self.tunnel.as_ref().map(|t| t.index)
+    }
+
+    /// The state, its reason and the peer's counters. With `wg0` up, the handshake's [health](crate::health): a
+    /// failing tunnel is the error state and stays on (DESIGN §7a).
     pub fn status(&mut self) -> (VpnState, Option<String>, Option<PeerStats>) {
         if let Some(fault) = &self.fault {
             return (VpnState::Error, Some(fault.clone()), None);
         }
-        match (&self.tunnel, self.wg.as_mut()) {
-            (Some(_), Some(wg)) => match wg.stats() {
-                Ok(Some(s)) if s.last_handshake.is_some() => (VpnState::On, None, Some(s)),
-                Ok(stats) => (VpnState::Connecting, None, stats),
-                Err(e) => (VpnState::Error, Some(e.to_string()), None),
+        match (self.tunnel.as_mut(), self.wg.as_mut()) {
+            (Some(tunnel), Some(wg)) => match (wg.stats(), health::boottime()) {
+                (Ok(stats), Ok(boot)) => {
+                    let now = (SystemTime::now(), Instant::now());
+                    let health = tunnel.health.check(stats.as_ref(), now.0, now.1, boot);
+                    (health.state(), health.reason().map(String::from), stats)
+                }
+                (Err(e), _) => (VpnState::Error, Some(e.to_string()), None),
+                (_, Err(e)) => (VpnState::Error, Some(format!("boot clock: {e}")), None),
             },
             _ => (VpnState::Off, None, None),
         }
+    }
+
+    /// After a gateway or link change: the endpoint route follows the uplink and a hostname endpoint is looked up
+    /// again ([`roam::on_network_change`]). `Ok(None)` while down. Can block for the lookup's D-Bus deadline.
+    pub fn roam(&mut self) -> Result<Option<roam::Outcome>, teardown::Error> {
+        let (Some(t), Some(wg), Some(routes)) =
+            (self.tunnel.as_mut(), self.wg.as_mut(), self.routes.as_mut())
+        else {
+            return Ok(None);
+        };
+        let (journal, resolved) = (&mut self.journal, &mut self.resolved);
+        roam::on_network_change(
+            journal,
+            routes,
+            resolved,
+            wg,
+            &t.peer,
+            &mut t.endpoint,
+            t.index,
+        )
+        .map(Some)
+    }
+
+    /// After a resume: the endpoint route and the DNS servers again ([`sleep::on_resume`]). `None` while down.
+    pub fn resume(&mut self) -> Option<Resumed> {
+        let (Some(t), Some(routes)) = (self.tunnel.as_mut(), self.routes.as_mut()) else {
+            return None;
+        };
+        let (journal, resolved) = (&mut self.journal, &mut self.resolved);
+        Some(sleep::on_resume(
+            journal,
+            routes,
+            resolved,
+            &mut t.endpoint,
+            t.index,
+            &t.dns,
+        ))
     }
 
     /// Brings the tunnel up with the stored profile and key. Already up is success.
@@ -271,6 +320,8 @@ impl Net {
                 ip,
                 route: Some(endpoint_route(ip, uplink)),
             },
+            dns: profile.dns.clone(),
+            health: Monitor::default(),
         })
     }
 
@@ -470,6 +521,10 @@ mod tests {
         assert!(stats.is_some());
         assert_eq!(fib_match(&mut sock, elsewhere), (1, PROTOCOL), "into wg0");
         assert_eq!(fib_match(&mut sock, [198, 51, 100, 7]), (32, PROTOCOL));
+        let roamed = net.roam().unwrap().unwrap();
+        assert!(!roamed.route_changed && roamed.lookup.is_none());
+        let resumed = net.resume().unwrap();
+        assert!(resumed.route.is_ok() && resumed.dns.is_ok());
 
         net.set_kill_switch(&store, true).unwrap();
         assert!(net.kill_switch() && journaled_kill_switch(&mut net));
@@ -502,6 +557,7 @@ mod tests {
         );
         assert!(net.journal.read_for_undo::<Change>().unwrap().is_empty());
         assert_eq!(net.status().0, VpnState::Off);
+        assert!(net.roam().unwrap().is_none() && net.resume().is_none());
 
         // A `wg0` that is not WireGuard is never deleted, so the down fails and keeps the journal.
         net.up(&store).unwrap();

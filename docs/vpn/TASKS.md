@@ -141,7 +141,8 @@ this boot); T12c2 home detection; T12c3 logind sleep/resume.
 The daemon's event loop calls `Watcher::set_tunnel` once `wg0` exists and runs `roam::on_network_change` on the
 watcher's own thread (a hostname lookup can block for the 10 s D-Bus deadline), retrying after a back-off on error.
 **T13 status:** the `rm-vpn` CLI (`apps/vpn/cli`, a socket client plus `repair`/`uninstall`), the hardened unit and the
-static aarch64 musl `musl-build` CI job are in. The daemon's `main` (socket server and event loop) is not: **T13b**.
+static aarch64 musl `musl-build` CI job are in. T13b too: `rm-vpnd` serves the socket and runs the event loop
+(`events.rs`: roaming, resume, health every 10 s, gateway for `mark-home`, which stores no SSID). A roam answers `busy`.
 **T13b / T21 on-device checks for the unit:** a fresh `repair` starts the daemon (`ReadWritePaths=-/home/root`); an
 import from `/home/root` and from `/tmp` works and the `.conf` is deleted; nothing in the daemon writes `/proc/sys` or
 `/sys` (`ProtectKernelTunables`); `/run` is still fully writable (a `RuntimeDirectory` would need `SOCKET_PATH` and

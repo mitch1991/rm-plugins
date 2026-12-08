@@ -7,16 +7,16 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use rm_common::ipc::{self, Command, ErrorCode, HomeNetwork, Reply, Response, Status, VpnState};
 
 use crate::conf::{self, ImportError};
-use crate::home::Home;
+use crate::home::{self, GatewayState, Home};
 use crate::keys::PrivateKey;
-use crate::store::{Store, UpdateProfileError};
+use crate::store::{Store, StoreError, UpdateProfileError};
 use crate::tunnel::{Failure, Net};
 use crate::wg::PeerStats;
 
@@ -42,6 +42,9 @@ pub struct Daemon {
     /// The public key and its QR matrix, `None` until loaded: the tile polls `status` every 5 s, so they are built
     /// once (T17f). The lock also serialises key changes (keygen, import), so clients never save different keys.
     key: Mutex<Option<KeyView>>,
+    /// The default gateway as the [event loop](crate::events) last read it, `None` before its first read. Home
+    /// detection reads it, so a status poll costs no netlink dump.
+    gateway: Mutex<Option<GatewayState>>,
 }
 
 type KeyView = Option<(String, Vec<String>)>;
@@ -80,7 +83,50 @@ impl Daemon {
             connecting: AtomicBool::new(false),
             last: Mutex::new(last),
             key: Mutex::new(None),
+            gateway: Mutex::new(None),
         }
+    }
+
+    /// Takes the change lock and marks a change as running; `None` while another runs. The flags are cleared
+    /// before the lock is released (tuple fields drop in order), so the next change's flags are never cleared.
+    fn begin(&self, up: bool) -> Option<(Running<'_>, MutexGuard<'_, ()>)> {
+        let guard = match self.change.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        self.connecting.store(up, Ordering::SeqCst);
+        self.changing.store(true, Ordering::SeqCst);
+        Some((Running(self), guard))
+    }
+
+    /// Runs `op` for the event loop as a change, so a client's change answers `busy` meanwhile and `status` does not
+    /// wait for it. `None` while a client's change runs.
+    pub(crate) fn try_change<R>(&self, op: impl FnOnce(&mut Net) -> R) -> Option<R> {
+        let _running = self.begin(false)?;
+        let mut net = self.net.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = op(&mut net);
+        self.read(&mut net);
+        Some(result)
+    }
+
+    pub(crate) fn set_gateway(&self, gateway: Option<GatewayState>) {
+        *self.gateway.lock().unwrap_or_else(PoisonError::into_inner) = gateway;
+    }
+
+    /// Reads the status again (the handshake's health) unless a change holds the network; `wg0`'s index.
+    pub(crate) fn refresh(&self) -> Option<Option<u32>> {
+        let mut net = match self.net.try_lock() {
+            Ok(net) => net,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        self.read(&mut net);
+        Some(net.tunnel_index())
+    }
+
+    pub(crate) fn gateway(&self) -> Option<GatewayState> {
+        *self.gateway.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Reads the status from `net` and keeps it for the next change.
@@ -219,8 +265,7 @@ pub fn handle(daemon: &Daemon, cmd: Command) -> Response {
         Command::SetKillSwitch { enabled } => change(daemon, false, |net, store| {
             net.set_kill_switch(store, enabled)
         }),
-        // Expected in this build, not a fault: the message tells the user what to do.
-        Command::MarkHome => bad("not available in this rm-vpnd version; install a newer release"),
+        Command::MarkHome => mark_home(daemon),
     }
 }
 
@@ -240,16 +285,9 @@ fn change(
     up: bool,
     op: impl FnOnce(&mut Net, &Store) -> Result<(), Failure>,
 ) -> Response {
-    let _change = match daemon.change.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            return Response::error(ErrorCode::Busy, "another VPN change is in progress")
-        }
+    let Some(_running) = daemon.begin(up) else {
+        return Response::error(ErrorCode::Busy, "another VPN change is in progress");
     };
-    daemon.connecting.store(up, Ordering::SeqCst);
-    daemon.changing.store(true, Ordering::SeqCst);
-    let _running = Running(daemon);
     let mut net = daemon.net.lock().unwrap_or_else(PoisonError::into_inner);
     let result = op(&mut net, &daemon.store);
     daemon.read(&mut net);
@@ -323,6 +361,11 @@ fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>>
         reason,
         held,
     } = last;
+    // Only a hint: an unreadable homes file must not cost the tile its state.
+    let homes = daemon
+        .store
+        .load_homes()
+        .inspect_err(|e| eprintln!("status: {e}"));
     let now = SystemTime::now();
     Ok(Status {
         state,
@@ -335,8 +378,10 @@ fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>>
             .map(|a| a.as_secs()),
         rx_bytes: stats.map_or(0, |s| s.rx_bytes),
         tx_bytes: stats.map_or(0, |s| s.tx_bytes),
-        // Home detection comes with the watcher (T13b3), which already follows the gateway.
-        home_network: false,
+        home_network: match (daemon.gateway(), homes) {
+            (Some(gateway), Ok(homes)) => home::is_home(gateway, &homes).unwrap_or(false),
+            _ => false,
+        },
         // The setting, or routes still in place that the user has to turn off.
         kill_switch: setting || held,
         version: crate::VERSION.into(),
@@ -380,6 +425,22 @@ fn generate_keys(daemon: &Daemon) -> Response {
     Response::ok(Reply::PublicKey {
         public_key: key.public_key().to_base64(),
     })
+}
+
+/// Stores the current gateway (DESIGN §7). The SSID is optional and not read: the daemon has no Wi-Fi API.
+fn mark_home(daemon: &Daemon) -> Response {
+    // Unresolved is normal for a moment after joining a network, and unread right after the daemon started.
+    let Some(GatewayState::Known(gateway)) = daemon.gateway() else {
+        return bad("no gateway known yet: join a network, or try again in a moment");
+    };
+    match daemon.store.add_home(Home {
+        gateway,
+        ssid: None,
+    }) {
+        Ok(_) => Response::ok(Reply::Done),
+        Err(e @ StoreError::TooManyHomes { .. }) => bad(e),
+        Err(e) => internal(e),
+    }
 }
 
 /// Removing one that is already gone succeeds: another client may have removed it meanwhile.
@@ -465,6 +526,7 @@ mod tests {
         let cmds = [
             Command::ImportConf { path },
             Command::RemoveHome(network),
+            // The event loop has not read the gateway yet.
             Command::MarkHome,
         ];
         for cmd in cmds {
@@ -474,6 +536,31 @@ mod tests {
             handle(&d, Command::ListHomes),
             Response::ok(Reply::Homes { homes: vec![] })
         );
+    }
+
+    #[test]
+    fn mark_home_stores_the_gateway_the_event_loop_read_and_status_shows_it() {
+        let (_dir, d) = daemon("server-home");
+        let home = crate::home::tests::home(1, None);
+        d.set_gateway(Some(GatewayState::Unresolved(home.gateway.ip)));
+        assert_eq!(code(&d, Command::MarkHome), ErrorCode::BadRequest);
+        d.set_gateway(Some(GatewayState::Known(home.gateway)));
+        assert!(!status_of(&d).home_network);
+        assert_eq!(handle(&d, Command::MarkHome), Response::ok(Reply::Done));
+        assert!(status_of(&d).home_network);
+        assert_eq!(d.store.load_homes().unwrap(), vec![home]);
+        d.set_gateway(Some(GatewayState::None));
+        assert!(!status_of(&d).home_network);
+    }
+
+    #[test]
+    fn the_event_loop_waits_for_a_clients_change_and_never_blocks_it() {
+        let (_dir, d) = daemon("server-try-change");
+        let held = d.begin(true).unwrap();
+        assert!(d.try_change(|_| ()).is_none());
+        drop(held);
+        assert_eq!(d.try_change(|net| net.tunnel_index()), Some(None));
+        assert!(!d.changing.load(Ordering::SeqCst));
     }
 
     #[test]
