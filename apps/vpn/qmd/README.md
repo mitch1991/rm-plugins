@@ -9,11 +9,11 @@ unknown version loads no patches.
 
 - `rm-vpn.qmd`: adds a `Loader` for the VPN tile to `QuickSettingsWindow.qml`, inside `ColumnLayout#_toggleGrid`
   after the stock toggle grid (airplane mode, screen share, orientation lock) and above the brightness column.
-  The tile is a row (toggle + status text), not a cell of the two-column toggle grid, because a grid cell has no room
-  for the status and the grid is filled by the application in C++.
-- `VpnTile.qml`: the tile. Off / Connecting / On (handshake age) / Error, tap toggles (Error and Connecting turn the
-  VPN off), long press opens Settings, disabled with "Set up VPN in Settings" without a profile (then a tap on the
-  text opens Settings), "Home network" hint (information only). Uses `RmVpn` from `rm-vpn.so`.
+  The tile is a row below the grid, not a cell of the two-column toggle grid, because the grid is filled by the
+  application in C++.
+- `VpnTile.qml`: the tile. A single button with no text (globe icon `vpn-network.svg`, installed next to it): selected
+  for On / Connecting / Error, tap toggles (Error and Connecting turn the VPN off), long press opens Settings,
+  without a profile or daemon a tap or long press opens Settings. Status, errors and the home hint are in the Settings tab. Uses `RmVpn` from `rm-vpn.so`.
 - `rm-vpn.qmd` also patches the Settings view (`/qml/device/view/settings/Settings.qml`): a "VPN" `SidebarItem` after
   `settingsRepeater` (the sidebar model is C++, so no model row can be added) and a `Loader` for the page after
   `payloadLoader`. The stock page `switch` returns `null` for unknown pages, so the VPN tab is page `1000`, a number
@@ -37,7 +37,9 @@ because the tile uses that version's xochitl types; T18 installs each version's 
 | `VpnTile.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml` |
 | `VpnSettings.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnSettings.qml` |
 | `VpnValidate.js` (used by the tab) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnValidate.js` |
-| `VpnFormat.js` (used by both) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnFormat.js` |
+| `vpn-network.svg` (tile icon) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/vpn-network.svg` |
+| `vpn-network-error.svg` (tile icon, error / failed command) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/vpn-network-error.svg` |
+| `VpnFormat.js` (used by the tab) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnFormat.js` |
 
 The tile is loaded from disk instead of being inlined in the patch: if `VpnTile.qml` or `rm-vpn.so` is missing, the
 Loader only logs an error and the stock panel keeps working. Importing `com.rmvpn` in the patch would break the whole

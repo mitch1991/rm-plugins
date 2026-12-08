@@ -251,7 +251,7 @@ jobs:
                 qml6-module-qtquick-window qml6-module-qtqml-workerscript &&
               /usr/lib/qt6/bin/qmltestrunner -import tests/stubs -input tests' | tee "$RUNNER_TEMP/qmd-test.log"
           # Fails if the tests were not found or the count changed without updating this line.
-          grep -q 'Totals: 106 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
+          grep -q 'Totals: 103 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
