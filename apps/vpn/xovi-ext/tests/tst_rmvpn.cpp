@@ -135,10 +135,14 @@ private slots:
         reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
         RmVpn vpn;
         vpn.setSocketPath(server.fullServerName());
+        QSignalSpy succeeded(&vpn, &RmVpn::commandSucceeded);
         vpn.setKillSwitch(true);
         QTRY_VERIFY(sent("set_kill_switch").contains("\"args\":{\"enabled\":true}"));
         vpn.generateKeys();
         QTRY_VERIFY(!sent("generate_keys").isEmpty());
+        QTRY_COMPARE(succeeded.size(), 2);
+        QCOMPARE(QSet<QString>({succeeded.at(0).at(0).toString(), succeeded.at(1).at(0).toString()}),
+                 QSet<QString>({"set_kill_switch", "generate_keys"}));
     }
 
     // Both change the home list and possibly homeNetwork, so both reload the list and the status.
