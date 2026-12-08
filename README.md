@@ -13,7 +13,7 @@ Plugins and system extensions for the **reMarkable Paper Pro**, built and mainta
 | Plugin | What it does | Status |
 |---|---|---|
 | [`vpn`](docs/vpn/DESIGN.md) | WireGuard client. Routes all tablet traffic through a WireGuard server. Toggle in the swipe-down quick settings, configuration in its own Settings tab. | Design, Phase 0 next |
-| [`split`](docs/split/FEASIBILITY.md) | Split view: two documents side by side, each one readable and annotatable. | Feasibility done, spike kit (S2) next |
+| [`split`](docs/split/FEASIBILITY.md) | Split view: two documents side by side, each one readable and annotatable. | Feasibility done, spike kit ready, device spike next |
 
 More plugins will be added as separate folders under `apps/`, sharing code from `crates/`.
 
@@ -44,7 +44,8 @@ rm-plugins/
 │  ├─ vpn/DESIGN.md           # VPN plugin design
 │  ├─ vpn/TASKS.md            # VPN plugin task plan (one PR per task)
 │  ├─ split/FEASIBILITY.md    # split view feasibility report
-│  └─ split/TASKS.md          # split view task plan
+│  ├─ split/TASKS.md          # split view task plan
+│  └─ split/SPIKE.md          # split view device spike checklist
 └─ .github/workflows/         # CI: build, per-firmware kernel modules, releases
 ```
 
