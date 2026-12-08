@@ -28,7 +28,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("rm-vpnd {} starting", rm_vpnd::VERSION);
     let store = Store::open_default()?;
     // The journal is held (and locked) for the daemon's lifetime, so a second instance fails here instead of racing.
-    let mut net = Net::new(Journal::open(Path::new(JOURNAL_PATH))?)?;
+    let mut net = Net::new(Journal::open(Path::new(JOURNAL_PATH))?);
     net.recover();
     let listener = server::bind(Path::new(SOCKET_PATH))?;
     server::serve(listener, Arc::new(Daemon::new(store, net)))

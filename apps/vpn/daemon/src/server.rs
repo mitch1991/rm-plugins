@@ -18,6 +18,7 @@ use crate::home::Home;
 use crate::keys::PrivateKey;
 use crate::store::{Store, UpdateProfileError};
 use crate::tunnel::{Failure, Net};
+use crate::wg::PeerStats;
 
 /// A client idle this long is dropped, so a stuck one cannot hold a thread forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,8 +32,13 @@ pub struct Daemon {
     net: Mutex<Net>,
     /// Held for a whole up, down or kill switch change: a second one at the same time is answered `busy`.
     change: Mutex<()>,
-    /// An up is running. It can take seconds (module loading, the endpoint lookup), and `status` must not wait.
+    /// A change is running. It can take seconds (module loading, the endpoint lookup, resolved over D-Bus up to its
+    /// deadline), and `status` must not wait: it answers from `last` meanwhile.
+    changing: AtomicBool,
+    /// The running change is an up.
     connecting: AtomicBool,
+    /// What `status` last read from `net`.
+    last: Mutex<Snapshot>,
     /// The public key and its QR matrix, `None` until loaded: the tile polls `status` every 5 s, so they are built
     /// once (T17f). The lock also serialises key changes (keygen, import), so clients never save different keys.
     key: Mutex<Option<KeyView>>,
@@ -40,15 +46,48 @@ pub struct Daemon {
 
 type KeyView = Option<(String, Vec<String>)>;
 
+#[derive(Debug, Clone)]
+struct Snapshot {
+    state: VpnState,
+    reason: Option<String>,
+    /// Kill switch routes are in place.
+    held: bool,
+}
+
+impl Snapshot {
+    fn of(net: &mut Net) -> (Snapshot, Option<PeerStats>) {
+        let (state, reason, stats) = net.status();
+        let held = net.kill_switch();
+        (
+            Snapshot {
+                state,
+                reason,
+                held,
+            },
+            stats,
+        )
+    }
+}
+
 impl Daemon {
-    pub fn new(store: Store, net: Net) -> Self {
+    pub fn new(store: Store, mut net: Net) -> Self {
+        let (last, _) = Snapshot::of(&mut net);
         Daemon {
             store,
             net: Mutex::new(net),
             change: Mutex::new(()),
+            changing: AtomicBool::new(false),
             connecting: AtomicBool::new(false),
+            last: Mutex::new(last),
             key: Mutex::new(None),
         }
+    }
+
+    /// Reads the status from `net` and keeps it for the next change.
+    fn read(&self, net: &mut Net) -> (Snapshot, Option<PeerStats>) {
+        let (snapshot, stats) = Snapshot::of(net);
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = snapshot.clone();
+        (snapshot, stats)
     }
 }
 
@@ -185,12 +224,13 @@ pub fn handle(daemon: &Daemon, cmd: Command) -> Response {
     }
 }
 
-/// Clears [`Daemon::connecting`] also when an up panics, so the status does not stay `connecting`.
-struct Connecting<'a>(&'a AtomicBool);
+/// Clears the change flags also when a change panics, so the status does not keep answering from the snapshot.
+struct Running<'a>(&'a Daemon);
 
-impl Drop for Connecting<'_> {
+impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.changing.store(false, Ordering::SeqCst);
+        self.0.connecting.store(false, Ordering::SeqCst);
     }
 }
 
@@ -208,9 +248,12 @@ fn change(
         }
     };
     daemon.connecting.store(up, Ordering::SeqCst);
-    let _connecting = Connecting(&daemon.connecting);
+    daemon.changing.store(true, Ordering::SeqCst);
+    let _running = Running(daemon);
     let mut net = daemon.net.lock().unwrap_or_else(PoisonError::into_inner);
-    match op(&mut net, &daemon.store) {
+    let result = op(&mut net, &daemon.store);
+    daemon.read(&mut net);
+    match result {
         Ok(()) => Response::ok(Reply::Done),
         Err(Failure { code, message }) => {
             eprintln!("request failed: {message}");
@@ -254,19 +297,32 @@ fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>>
     let net = match daemon.net.try_lock() {
         Ok(net) => Some(net),
         Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        // An up holds the lock for seconds; anything else is quick, so waiting is fine.
-        Err(TryLockError::WouldBlock) if daemon.connecting.load(Ordering::SeqCst) => None,
+        Err(TryLockError::WouldBlock) if daemon.changing.load(Ordering::SeqCst) => None,
+        // Another status read: quick, so waiting is fine.
         Err(TryLockError::WouldBlock) => {
             Some(daemon.net.lock().unwrap_or_else(PoisonError::into_inner))
         }
     };
-    let (state, reason, stats, held) = match net {
-        Some(mut net) => {
-            let (state, reason, stats) = net.status();
-            (state, reason, stats, net.kill_switch())
+    let (last, stats) = match net {
+        Some(mut net) => daemon.read(&mut net),
+        None => {
+            let mut last = daemon
+                .last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            // An up of a tunnel that is not on yet; it retries a fault, so that is not shown meanwhile.
+            if daemon.connecting.load(Ordering::SeqCst) && last.state != VpnState::On {
+                (last.state, last.reason) = (VpnState::Connecting, None);
+            }
+            (last, None)
         }
-        None => (VpnState::Connecting, None, None, false),
     };
+    let Snapshot {
+        state,
+        reason,
+        held,
+    } = last;
     let now = SystemTime::now();
     Ok(Status {
         state,
@@ -349,7 +405,7 @@ mod tests {
     fn daemon(name: &str) -> (TempDir, Daemon) {
         let dir = TempDir::new(name);
         let store = Store::open(&dir.0.join("data")).unwrap();
-        let net = Net::new(Journal::open(&dir.0.join("journal")).unwrap()).unwrap();
+        let net = Net::new(Journal::open(&dir.0.join("journal")).unwrap());
         (dir, Daemon::new(store, net))
     }
 
@@ -418,6 +474,18 @@ mod tests {
             handle(&d, Command::ListHomes),
             Response::ok(Reply::Homes { homes: vec![] })
         );
+    }
+
+    #[test]
+    fn status_answers_from_the_last_read_while_a_change_holds_the_network() {
+        let (_dir, d) = daemon("server-changing");
+        let _net = d.net.lock().unwrap();
+        d.changing.store(true, Ordering::SeqCst);
+        d.last.lock().unwrap().held = true;
+        let status = status_of(&d);
+        assert_eq!((status.state, status.kill_switch), (VpnState::Off, true));
+        d.connecting.store(true, Ordering::SeqCst);
+        assert_eq!(status_of(&d).state, VpnState::Connecting);
     }
 
     #[test]

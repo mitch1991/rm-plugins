@@ -49,7 +49,8 @@ struct Tunnel {
 /// The daemon's network state. One change at a time: the server holds it behind a lock.
 pub struct Net {
     journal: Journal,
-    routes: Routes,
+    /// `None` until the routing socket opened: a start-up failure is the error state, and the next change retries.
+    routes: Option<Routes>,
     resolved: Resolved,
     /// `None` until the `wireguard` module is loaded.
     wg: Option<WireGuard>,
@@ -59,6 +60,13 @@ pub struct Net {
     /// Why undoing the journal failed. Shown as the error state; `up` and `down` try again.
     fault: Option<String>,
     load_modules: fn() -> Result<(), KmodError>,
+}
+
+/// The routing socket, which [`Net::open`] opened before any change.
+fn opened(routes: &mut Option<Routes>) -> Result<&mut Routes, Failure> {
+    routes
+        .as_mut()
+        .ok_or_else(|| internal("the routing socket is not open"))
 }
 
 fn load_modules() -> Result<(), KmodError> {
@@ -77,34 +85,59 @@ fn open_wg() -> Result<Option<WireGuard>, NetlinkError> {
 }
 
 impl Net {
-    /// The journal must have been opened (and locked) by this daemon. Run [`Net::recover`] before serving.
-    pub fn new(journal: Journal) -> Result<Net, NetlinkError> {
-        Ok(Net {
+    /// The journal must have been opened (and locked) by this daemon. Run [`Net::recover`] before serving. A socket
+    /// that cannot be opened is the error state, not a failed start: the daemon still serves, and the status says so.
+    pub fn new(journal: Journal) -> Net {
+        let mut net = Net {
             journal,
-            routes: Routes::open()?,
+            routes: None,
             resolved: Resolved::default(),
-            wg: open_wg()?,
+            wg: None,
             tunnel: None,
             kill_switch: false,
             fault: None,
             load_modules,
-        })
+        };
+        if let Err(e) = net.open() {
+            eprintln!("start-up: {}", e.message);
+            net.fault = Some(e.message);
+        }
+        net
+    }
+
+    /// Opens the netlink sockets that are not open yet. Without the `wireguard` module `wg` stays `None`.
+    fn open(&mut self) -> Result<(), Failure> {
+        if self.routes.is_none() {
+            self.routes = Some(Routes::open().map_err(internal)?);
+        }
+        if self.wg.is_none() {
+            self.wg = open_wg().map_err(internal)?;
+        }
+        Ok(())
     }
 
     /// The journal and the system it describes, borrowed together.
-    fn journaled(&mut self) -> (&mut Journal, System<'_>) {
+    fn journaled(&mut self) -> Result<(&mut Journal, System<'_>), Failure> {
+        self.open()?;
         let system = System {
             wg: self.wg.as_mut(),
-            routes: &mut self.routes,
+            routes: opened(&mut self.routes)?,
             resolved: &mut self.resolved,
         };
-        (&mut self.journal, system)
+        Ok((&mut self.journal, system))
     }
 
     /// Start-up: undoes what a crashed daemon left, except its kill switch ([`teardown::recover`]).
     pub fn recover(&mut self) {
-        let (journal, mut system) = self.journaled();
-        match teardown::recover(journal, &mut system) {
+        // Whatever it undoes, `wg0` is gone or half torn down: the next up connects instead of being "already up".
+        self.tunnel = None;
+        let recovered = match self.journaled() {
+            Ok((journal, mut system)) => {
+                teardown::recover(journal, &mut system).map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.message),
+        };
+        match recovered {
             Ok(held) => (self.kill_switch, self.fault) = (held, None),
             Err(e) => {
                 eprintln!("start-up recovery: {e}");
@@ -155,9 +188,7 @@ impl Net {
             KmodError::NotSupported { .. } => fail(ErrorCode::KernelNotSupported, e),
             e => internal(e),
         })?;
-        if self.wg.is_none() {
-            self.wg = open_wg().map_err(internal)?;
-        }
+        self.open()?;
         // A kill switch held from before (kept after a crash) is only removed by the user: kept, as recovery does.
         let held = self.kill_switch;
         let e = match self.connect(&profile, &key, settings) {
@@ -192,7 +223,7 @@ impl Net {
     ) -> Result<Tunnel, Failure> {
         let ip = self.endpoint_ip(&profile.endpoint.host)?;
         // `wg0` does not exist yet: index 0 is no link, so no route is skipped for it.
-        let uplink = self.routes.uplink(ip, 0).map_err(internal)?;
+        let uplink = opened(&mut self.routes)?.uplink(ip, 0).map_err(internal)?;
         let wg = self
             .wg
             .as_mut()
@@ -212,7 +243,8 @@ impl Net {
         wg.set_up(link.index).map_err(internal)?;
         let ipv6 = profile.addresses.iter().any(|c| c.addr.is_ipv6());
         let plan = full_tunnel(ip, uplink, link.index, ipv6);
-        teardown::add_routes(&mut self.journal, &mut self.routes, &plan).map_err(internal)?;
+        let routes = opened(&mut self.routes)?;
+        teardown::add_routes(&mut self.journal, routes, &plan).map_err(internal)?;
         // Held from before but turned off meanwhile (a removal that failed): the setting wins once wg0 routes are in.
         match (settings.kill_switch, self.kill_switch) {
             (true, false) => self.add_kill_switch()?,
@@ -249,29 +281,30 @@ impl Net {
             Host::Name(name) => name,
         };
         let v4 = IpAddr::from(Ipv4Addr::UNSPECIFIED);
-        let oif = match self.routes.uplink(v4, 0) {
-            Err(NetlinkError::Unexpected { .. }) => {
-                self.routes.uplink(Ipv6Addr::UNSPECIFIED.into(), 0)
-            }
+        let routes = opened(&mut self.routes)?;
+        let oif = match routes.uplink(v4, 0) {
+            Err(NetlinkError::Unexpected { .. }) => routes.uplink(Ipv6Addr::UNSPECIFIED.into(), 0),
             uplink => uplink,
         };
         let oif = oif.map_err(internal)?.oif;
         let found = self.resolved.resolve_hostname(oif, name);
         let found = found.map_err(|e| internal(format!("endpoint lookup: {e}")))?;
-        let picked = roam::pick(&mut self.routes, &found, v4, 0).map_err(internal)?;
+        let picked = roam::pick(opened(&mut self.routes)?, &found, v4, 0).map_err(internal)?;
         picked.ok_or_else(|| internal("endpoint lookup: no usable address"))
     }
 
     fn add_kill_switch(&mut self) -> Result<(), Failure> {
         // Set first: a partial kill switch is journaled and must be reported, and removed, like a whole one.
+        let routes = opened(&mut self.routes)?;
         self.kill_switch = true;
-        teardown::add_kill_switch(&mut self.journal, &mut self.routes).map_err(internal)
+        teardown::add_kill_switch(&mut self.journal, routes).map_err(internal)
     }
 
     /// Cleared first, like the journal's marker. A failed delete may leave blackholes: the error state until `down`.
     fn remove_kill_switch(&mut self) -> Result<(), Failure> {
+        let routes = opened(&mut self.routes)?;
         self.kill_switch = false;
-        let removed = teardown::remove_kill_switch(&mut self.journal, &mut self.routes);
+        let removed = teardown::remove_kill_switch(&mut self.journal, routes);
         removed.map_err(|e| {
             let message = format!("turning the kill switch off failed: {e}");
             self.fault = Some(message.clone());
@@ -281,7 +314,7 @@ impl Net {
 
     /// Undoes the whole journal, the kill switch included. Already down is success.
     pub fn down(&mut self) -> Result<(), Failure> {
-        let (journal, mut system) = self.journaled();
+        let (journal, mut system) = self.journaled()?;
         match teardown::teardown(journal, &mut system) {
             Ok(()) => {
                 (self.tunnel, self.kill_switch, self.fault) = (None, false, None);
@@ -331,7 +364,7 @@ mod tests {
         let dir = TempDir::new(name);
         let store = Store::open(&dir.0.join("data")).unwrap();
         let journal = Journal::open(&dir.0.join("journal")).unwrap();
-        let mut net = Net::new(journal).unwrap();
+        let mut net = Net::new(journal);
         net.resolved = Resolved::at(dir.0.join("no-bus"));
         net.load_modules = || Ok(());
         (dir, store, net)
@@ -367,6 +400,14 @@ mod tests {
         assert!(!net.kill_switch(), "nothing to protect while down");
         net.set_kill_switch(&store, false).unwrap();
         assert!(!store.load_settings().unwrap().kill_switch);
+    }
+
+    #[test]
+    fn a_socket_that_failed_to_open_is_opened_by_the_next_change() {
+        let (_dir, _store, mut net) = setup("tunnel-reopen");
+        net.routes = None;
+        net.down().unwrap();
+        assert!(net.routes.is_some());
     }
 
     #[test]
@@ -434,11 +475,23 @@ mod tests {
         assert!(net.kill_switch() && journaled_kill_switch(&mut net));
         net.set_kill_switch(&store, false).unwrap();
         assert!(
-            !net.routes.delete(&kill_switch()[0]).unwrap(),
+            !opened(&mut net.routes)
+                .unwrap()
+                .delete(&kill_switch()[0])
+                .unwrap(),
             "removed at once"
         );
         assert!(!net.kill_switch() && !store.load_settings().unwrap().kill_switch);
         net.set_kill_switch(&store, true).unwrap();
+
+        // The kill switch removal failed half-way while up (marker journaled, a delete refused), so the setting stays
+        // on: the next up undoes the journal and connects again instead of answering "already up" without wg0.
+        net.journal.record(&Change::KillSwitchOff).unwrap();
+        (net.kill_switch, net.fault) = (false, Some("turning the kill switch off failed".into()));
+        net.up(&store).unwrap();
+        assert!(net.wg.as_mut().unwrap().link().unwrap().is_some());
+        assert_eq!(net.status().0, VpnState::Connecting);
+        assert!(net.kill_switch() && journaled_kill_switch(&mut net));
 
         net.down().unwrap();
         assert!(net.wg.as_mut().unwrap().link().unwrap().is_none());
@@ -475,7 +528,10 @@ mod tests {
             .unwrap();
         net.up(&store).unwrap();
         assert!(!net.kill_switch() && !journaled_kill_switch(&mut net));
-        assert!(!net.routes.delete(&kill_switch()[0]).unwrap());
+        assert!(!opened(&mut net.routes)
+            .unwrap()
+            .delete(&kill_switch()[0])
+            .unwrap());
         net.down().unwrap();
 
         // Held, and resolved is gone: the failed up keeps the kill switch, and says why the lookup may fail.
