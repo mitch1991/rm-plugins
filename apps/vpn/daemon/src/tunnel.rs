@@ -12,7 +12,7 @@ use crate::kmod::{self, KmodError, ModuleRoots, SystemKernel};
 use crate::netlink::NetlinkError;
 use crate::profile::{Host, Profile};
 use crate::roam::{self, Endpoint};
-use crate::route::{full_tunnel, kill_switch, Routes};
+use crate::route::{endpoint_route, full_tunnel, Routes};
 use crate::store::{Settings, Store};
 use crate::teardown::{self, System};
 use crate::wg::{Peer, PeerStats, WireGuard};
@@ -136,14 +136,15 @@ impl Net {
 
     /// Brings the tunnel up with the stored profile and key. Already up is success.
     pub fn up(&mut self, store: &Store) -> Result<(), Failure> {
-        if self.tunnel.is_some() {
-            return Ok(());
-        }
+        // Checked first: after a failed undo the tunnel is gone or half torn down, never "already up".
         if self.fault.is_some() {
             self.recover();
             if let Some(fault) = &self.fault {
                 return Err(internal(fault));
             }
+        }
+        if self.tunnel.is_some() {
+            return Ok(());
         }
         let profile = store.load_profile().map_err(internal)?;
         let profile = profile.ok_or_else(|| fail(ErrorCode::NoProfile, "no profile set up"))?;
@@ -157,15 +158,29 @@ impl Net {
         if self.wg.is_none() {
             self.wg = open_wg().map_err(internal)?;
         }
-        match self.connect(&profile, &key, settings) {
+        // A kill switch held from before (kept after a crash) is only removed by the user: kept, as recovery does.
+        let held = self.kill_switch;
+        let e = match self.connect(&profile, &key, settings) {
             Ok(tunnel) => {
                 self.tunnel = Some(tunnel);
-                Ok(())
+                return Ok(());
             }
-            Err(e) => match self.down() {
-                Ok(()) => Err(e),
-                Err(undo) => Err(internal(format!("{}; then {}", e.message, undo.message))),
-            },
+            Err(e) if held && matches!(profile.endpoint.host, Host::Name(_)) => {
+                let hint = "the kill switch may block the endpoint lookup; turn it off to connect";
+                fail(e.code, format!("{}; {hint}", e.message))
+            }
+            Err(e) => e,
+        };
+        let undone = match held {
+            true => {
+                self.recover();
+                self.fault.as_ref().map(internal).map_or(Ok(()), Err)
+            }
+            false => self.down(),
+        };
+        match undone {
+            Ok(()) => Err(e),
+            Err(undo) => Err(internal(format!("{}; then {}", e.message, undo.message))),
         }
     }
 
@@ -198,8 +213,11 @@ impl Net {
         let ipv6 = profile.addresses.iter().any(|c| c.addr.is_ipv6());
         let plan = full_tunnel(ip, uplink, link.index, ipv6);
         teardown::add_routes(&mut self.journal, &mut self.routes, &plan).map_err(internal)?;
-        if settings.kill_switch && !self.kill_switch {
-            self.add_kill_switch()?;
+        // Held from before but turned off meanwhile (a removal that failed): the setting wins once wg0 routes are in.
+        match (settings.kill_switch, self.kill_switch) {
+            (true, false) => self.add_kill_switch()?,
+            (false, true) => self.remove_kill_switch()?,
+            _ => {}
         }
         teardown::set_dns(
             &mut self.journal,
@@ -219,7 +237,7 @@ impl Net {
                 name,
                 port: profile.endpoint.port,
                 ip,
-                route: Some(plan[0]),
+                route: Some(endpoint_route(ip, uplink)),
             },
         })
     }
@@ -247,7 +265,18 @@ impl Net {
     fn add_kill_switch(&mut self) -> Result<(), Failure> {
         // Set first: a partial kill switch is journaled and must be reported, and removed, like a whole one.
         self.kill_switch = true;
-        teardown::add_routes(&mut self.journal, &mut self.routes, &kill_switch()).map_err(internal)
+        teardown::add_kill_switch(&mut self.journal, &mut self.routes).map_err(internal)
+    }
+
+    /// Cleared first, like the journal's marker. A failed delete may leave blackholes: the error state until `down`.
+    fn remove_kill_switch(&mut self) -> Result<(), Failure> {
+        self.kill_switch = false;
+        let removed = teardown::remove_kill_switch(&mut self.journal, &mut self.routes);
+        removed.map_err(|e| {
+            let message = format!("turning the kill switch off failed: {e}");
+            self.fault = Some(message.clone());
+            internal(message)
+        })
     }
 
     /// Undoes the whole journal, the kill switch included. Already down is success.
@@ -259,6 +288,8 @@ impl Net {
                 Ok(())
             }
             Err(e) => {
+                // Not "up" any more: the next `up` retries the undo instead of reporting success.
+                self.tunnel = None;
                 let message = format!("turning the VPN off failed: {e}");
                 self.fault = Some(message.clone());
                 Err(internal(message))
@@ -266,24 +297,20 @@ impl Net {
         }
     }
 
-    /// Saves the preference and applies it at once: on while the tunnel is up, off whenever its routes are in place.
+    /// Applies the preference at once (on while the tunnel is up, off whenever its routes are in place), then saves
+    /// it, so a change that failed is not stored as the user's choice.
     pub fn set_kill_switch(&mut self, store: &Store, enabled: bool) -> Result<(), Failure> {
-        let settings = Settings {
-            kill_switch: enabled,
-        };
-        store.save_settings(&settings).map_err(internal)?;
         match (enabled, self.kill_switch, &self.tunnel) {
             (true, false, Some(_)) => self.add_kill_switch(),
             // Only the kill switch kept after a crash is in the journal: turning it off is turning the VPN off.
             (false, true, None) => self.down(),
-            (false, true, Some(_)) => {
-                teardown::remove_kill_switch(&mut self.journal, &mut self.routes)
-                    .map_err(internal)?;
-                self.kill_switch = false;
-                Ok(())
-            }
+            (false, true, Some(_)) => self.remove_kill_switch(),
             _ => Ok(()),
-        }
+        }?;
+        let settings = Settings {
+            kill_switch: enabled,
+        };
+        store.save_settings(&settings).map_err(internal)
     }
 }
 
@@ -335,7 +362,6 @@ mod tests {
         assert!(!net.kill_switch(), "nothing to protect while down");
         net.set_kill_switch(&store, false).unwrap();
         assert!(!store.load_settings().unwrap().kill_switch);
-        net.down().unwrap();
     }
 
     #[test]

@@ -148,10 +148,10 @@ struct StoredProfile<'a> {
     persistent_keepalive: Option<u16>,
 }
 
-/// The user's choices that are not part of the profile. A missing field takes its default, so a file written by an
-/// older daemon still loads.
+/// The user's choices that are not part of the profile. A missing field takes its default and an unknown one is
+/// ignored, so a file written by an older or a newer daemon (after a downgrade) still loads.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     pub kill_switch: bool,
 }
@@ -729,8 +729,8 @@ pub(crate) mod tests {
         store.save_settings(&on).unwrap();
         assert_eq!(store.load_settings().unwrap(), on);
         assert_eq!(mode(&tmp.0.join(SETTINGS_FILE)), 0o600);
-        // An older file without the field loads; a garbled one is an error, not the default.
-        fs::write(tmp.0.join(SETTINGS_FILE), "{}").unwrap();
+        // An older or newer file loads; a garbled one is an error, not the default.
+        fs::write(tmp.0.join(SETTINGS_FILE), "{\"x\":1}").unwrap();
         assert_eq!(store.load_settings().unwrap(), Settings::default());
         fs::write(tmp.0.join(SETTINGS_FILE), "{\"kill_switch\":1}").unwrap();
         let err = store.load_settings().unwrap_err();

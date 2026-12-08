@@ -301,9 +301,28 @@ impl LinkDns for Resolved {
     }
 }
 
+/// Adds the kill switch routes after journaling them. Routes journaled before (turned off and on while up) are not
+/// recorded again, except the first: one entry newer than `KillSwitchOff` tells [`recover`] it is on.
+pub fn add_kill_switch(
+    journal: &mut Journal,
+    routes: &mut impl EndpointRoutes,
+) -> Result<(), Error> {
+    let entries = journal.read_for_undo::<Change>()?;
+    for (i, route) in kill_switch().iter().enumerate() {
+        if i == 0 || !entries.contains(&Change::Route(*route)) {
+            journal.record(&Change::Route(*route))?;
+        }
+        routes.add(route)?;
+    }
+    Ok(())
+}
+
 /// Takes the kill switch away while the tunnel stays up. The marker is recorded first, so [`recover`] after a crash
 /// never brings back a kill switch the user turned off. Its route entries stay: deleting a gone route is harmless.
-pub fn remove_kill_switch(journal: &mut Journal, routes: &mut Routes) -> Result<(), Error> {
+pub fn remove_kill_switch(
+    journal: &mut Journal,
+    routes: &mut impl EndpointRoutes,
+) -> Result<(), Error> {
     journal.record(&Change::KillSwitchOff)?;
     for route in kill_switch() {
         routes.delete(&route)?;
@@ -645,21 +664,28 @@ mod tests {
     }
 
     #[test]
-    fn a_kill_switch_turned_off_while_up_stays_off_after_a_crash() {
+    fn a_kill_switch_toggled_while_up_is_journaled_once_and_recovered_as_last_set() {
         let tmp = TempDir::new("recover-off");
         let mut journal = Journal::open(&tmp.0.join("journal")).unwrap();
-        let kill = kill_switch().map(Change::Route);
-        for change in kill.iter().chain([&Change::KillSwitchOff]) {
-            journal.record(change).unwrap();
-        }
+        let mut table = Table::default();
+        let kill = kill_switch();
+        add_kill_switch(&mut journal, &mut table).unwrap();
+        assert_eq!(table.routes, kill);
+        remove_kill_switch(&mut journal, &mut table).unwrap();
+        assert!(table.routes.is_empty(), "removed at once");
+        add_kill_switch(&mut journal, &mut table).unwrap();
+        assert_eq!(table.routes, kill);
+        let entries = journal.read_for_undo::<Change>().unwrap();
+        assert_eq!(entries.len(), 6, "a second on adds one entry: {entries:?}");
+        assert!(recover(&mut journal, &mut Fake::default()).unwrap());
+        // recover journaled the kill switch again; turned off, a crash restart leaves it off and deletes it.
+        remove_kill_switch(&mut journal, &mut table).unwrap();
         let mut fake = Fake::default();
         assert!(!recover(&mut journal, &mut fake).unwrap());
-        assert!(kill.iter().all(|c| fake.undone.contains(c)), "deleted");
+        assert!(kill
+            .iter()
+            .all(|r| fake.undone.contains(&Change::Route(*r))));
         assert!(fake.added.is_empty());
-        // Turned on again after the marker: the newer entries win.
-        journal.record(&Change::KillSwitchOff).unwrap();
-        kill.iter().for_each(|c| journal.record(c).unwrap());
-        assert!(recover(&mut journal, &mut Fake::default()).unwrap());
     }
 
     #[test]
