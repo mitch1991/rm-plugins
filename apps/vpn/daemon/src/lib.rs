@@ -12,6 +12,7 @@ pub mod profile;
 pub mod qr;
 pub mod roam;
 pub mod route;
+pub mod server;
 pub mod sleep;
 pub mod store;
 pub mod teardown;

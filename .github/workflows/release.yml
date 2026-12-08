@@ -49,7 +49,7 @@ jobs:
               for b in rm-vpn rm-vpnd; do
                 bin=target/aarch64-unknown-linux-musl/release/$b
                 readelf -h "$bin" | grep -q AArch64
-                ! readelf -lW "$bin" | grep -q INTERP
+                if readelf -lW "$bin" | grep -q INTERP; then echo "$b is not static" >&2; exit 1; fi
                 cp "$bin" out/bin/
               done'
       - uses: actions/upload-artifact@v4
