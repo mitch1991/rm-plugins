@@ -16,8 +16,15 @@ AFFECT /qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml
                 Layout.fillWidth: true
                 Layout.preferredHeight: item ? item.implicitHeight : 0
                 visible: status === Loader.Ready
-                source: "file:///home/root/xovi/exthome/rm-vpn/VpnTile.qml"
-                onLoaded: item.windowNavigator = root.windowNavigator
+                // Versioned like this patch: the tile uses this version's xochitl QML types.
+                source: "file:///home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml"
+            }
+            // `root` is the window's BaseView (id: root, property windowNavigator), checked in the carved QML.
+            Binding {
+                target: _rmVpnTile.item
+                property: "windowNavigator"
+                value: root.windowNavigator
+                when: _rmVpnTile.status === Loader.Ready
             }
         }
     END TRAVERSE

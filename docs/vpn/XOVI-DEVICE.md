@@ -58,5 +58,9 @@ stored without names, so files were identified by content. Do this per firmware 
   `QuickSettingsToggle`/`Grid`/`Column`/`Info`; resources `qml/quicksettings/ToggleGrid.qml`, a two-column
   `GridLayout` over `toggles`, and `AirplaneToggle.qml`). In `QuickSettingsWindow.qml` the `grids` Repeater sits in
   `BaseView > Item (contentItem) > Background > ColumnLayout#_layout > ColumnLayout#_toggleGrid`; T16 patches there.
+  The `BaseView` has `id: root` and a `windowNavigator` (`open(path[, args])`, `close([path])`).
+- API the T16 tile uses, each seen in stock QML: `QuickSettingsToggle` `iconSource`, `selected`, `enabled`,
+  `onClicked`, `onPressAndHold` (orientation lock toggle); `ArkControls.Label` `accessibility`, `elide` (Wi-Fi info);
+  `ArkControls.Values.spacing.small` (`ToggleGrid.qml`); icon `qrc:/ark/icons/padlock`.
 - Find the `SettingsModel` definition and whether a `.qmd` can add a row.
 - Neither tile nor tab was tested on the device yet: xovi only starts with the stock UI so far.

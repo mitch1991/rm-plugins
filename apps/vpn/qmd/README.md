@@ -15,18 +15,21 @@ unknown version loads no patches.
   VPN off), long press opens Settings, disabled with "Set up VPN in Settings" without a profile (then a tap on the
   text opens Settings), "Home network" hint (information only). Uses `RmVpn` from `rm-vpn.so`.
 
-Installed paths on the tablet (`tools/deploy.sh`, T18):
+Installed paths on the tablet (`tools/deploy.sh`, T18). The tile path carries the software version like the patch,
+because the tile uses that version's xochitl types; T18 installs each version's tile next to the others:
 
 | File | Path |
 |---|---|
-| `rm-vpn.qmd` | `/home/root/xovi/exthome/qt-resource-rebuilder/rm-vpn.qmd` |
-| `VpnTile.qml` | `/home/root/xovi/exthome/rm-vpn/VpnTile.qml` |
+| `rm-vpn.qmd` | `/home/root/xovi/exthome/qt-resource-rebuilder/rm-vpn-3.29.1.0.qmd` |
+| `VpnTile.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml` |
 
 The tile is loaded from disk instead of being inlined in the patch: if `VpnTile.qml` or `rm-vpn.so` is missing, the
 Loader only logs an error and the stock panel keeps working. Importing `com.rmvpn` in the patch would break the whole
 quick settings window instead.
 
-Long press opens `settings/window/main` for now; T17 adds the VPN tab and passes its page index.
+The patch binds `windowNavigator` of the window's `BaseView` (`id: root`) to the tile. Polling (5 s) runs only
+while the tile and its window are visible. Long press opens `settings/window/main` for now; T17 adds the VPN tab
+and passes its page index.
 
 ## Tests
 

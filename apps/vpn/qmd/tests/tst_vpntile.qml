@@ -37,6 +37,12 @@ TestCase {
         return tile;
     }
 
+    function longPress(item) {
+        mousePress(item);
+        wait(1000);
+        mouseRelease(item);
+    }
+
     function toggleOf(tile) { return findChild(tile, "rmVpnToggle"); }
     function statusOf(tile) { return findChild(tile, "rmVpnStatus").text; }
 
@@ -46,6 +52,14 @@ TestCase {
         compare(tile.vpn.pollIntervalMs, 5000);
         tile.visible = false;
         compare(tile.vpn.pollIntervalMs, 0);
+        tile.visible = true;
+        compare(tile.vpn.calls, ["refresh", "refresh"]);
+        // A hidden window stops the polling although the tile itself stays visible.
+        testCase.Window.window.visible = false;
+        verify(tile.visible);
+        compare(tile.vpn.pollIntervalMs, 0);
+        testCase.Window.window.visible = true;
+        compare(tile.vpn.pollIntervalMs, 5000);
     }
 
     function test_states_data() {
@@ -67,14 +81,14 @@ TestCase {
         compare(statusOf(tile), data.text);
         compare(toggleOf(tile).selected, data.selected);
         verify(toggleOf(tile).enabled);
-        toggleOf(tile).clicked();
+        mouseClick(toggleOf(tile));
         compare(tile.vpn.calls, [data.command]);
     }
 
     function test_disabled_without_profile_or_daemon_data() {
         return [
             { tag: "no profile", state: "off", hasProfile: false, text: "Set up VPN in Settings" },
-            { tag: "unavailable", state: "unavailable", hasProfile: false, text: "VPN service not running" },
+            { tag: "unavailable", state: "unavailable", hasProfile: true, text: "VPN service not running" },
         ];
     }
 
@@ -82,8 +96,9 @@ TestCase {
         const tile = makeTile({ state: data.state, hasProfile: data.hasProfile });
         compare(statusOf(tile), data.text);
         verify(!toggleOf(tile).enabled);
-        tile.toggle();
+        mouseClick(toggleOf(tile));
         compare(tile.vpn.calls, []);
+        compare(navigator.opened, []);
         // A tap on the text leads to Settings instead.
         mouseClick(findChild(tile, "rmVpnStatus"));
         compare(navigator.opened, ["settings/window/main"]);
@@ -91,7 +106,7 @@ TestCase {
 
     function test_long_press_opens_settings() {
         const tile = makeTile({ state: "on" });
-        toggleOf(tile).pressAndHold();
+        longPress(toggleOf(tile));
         compare(navigator.opened, ["settings/window/main"]);
         compare(navigator.closed, ["settings/window/quicksettings"]);
         compare(tile.vpn.calls, []);
@@ -117,7 +132,24 @@ TestCase {
         compare(statusOf(tile), "VPN connecting…");
         tile.vpn.commandFailed("client:unreachable", "");
         compare(statusOf(tile), "client:unreachable");
-        toggleOf(tile).clicked();
+        mouseClick(toggleOf(tile));
         compare(statusOf(tile), "VPN connecting…");
+    }
+
+    function test_failure_cleared_when_text_opens_settings() {
+        const tile = makeTile({ state: "unavailable" });
+        tile.vpn.commandFailed("client:unreachable", "");
+        compare(statusOf(tile), "client:unreachable");
+        mouseClick(findChild(tile, "rmVpnStatus"));
+        compare(statusOf(tile), "VPN service not running");
+        compare(navigator.opened, ["settings/window/main"]);
+    }
+
+    function test_missing_navigator_warns() {
+        const tile = makeTile({ state: "off", hasProfile: false });
+        tile.windowNavigator = null;
+        ignoreWarning(/rm-vpn: no window navigator/);
+        mouseClick(findChild(tile, "rmVpnStatus"));
+        compare(navigator.opened, []);
     }
 }

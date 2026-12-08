@@ -2,6 +2,7 @@
 // control only: the state comes from rm-vpnd through RmVpn, and the tile never changes it by itself.
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Window
 import xofm.libs.settings // QuickSettingsToggle
 import ark.controls as ArkControls
 import com.rmvpn 1.0
@@ -9,11 +10,13 @@ import com.rmvpn 1.0
 RowLayout {
     id: tile
 
-    // Set by the Loader in rm-vpn.qmd.
+    // Bound by rm-vpn.qmd to the quick settings window's navigator.
     property var windowNavigator: null
+    // Item.visible does not follow the window, so a hidden window that is kept alive must stop the polling too.
+    readonly property bool shown: visible && Window.window !== null && Window.window.visible
     property RmVpn vpn: RmVpn {
         // Handshake age and state stay fresh while the panel is shown; no polling while it is hidden.
-        pollIntervalMs: tile.visible ? 5000 : 0
+        pollIntervalMs: tile.shown ? 5000 : 0
     }
     // Message of the last failed command, shown until the next tap or state change.
     property string failure: ""
@@ -64,17 +67,24 @@ RowLayout {
     }
 
     function openSettings() {
-        if (!windowNavigator)
+        failure = "";
+        if (!windowNavigator) {
+            console.warn("rm-vpn: no window navigator, cannot open Settings");
             return;
+        }
         // T17 adds the VPN tab and passes its page index here.
         windowNavigator.open("settings/window/main");
         windowNavigator.close("settings/window/quicksettings");
     }
 
     spacing: ArkControls.Values.spacing.small * 2
-    onVisibleChanged: if (visible) vpn.refresh()
+    // Refresh whenever the panel opens; the guard keeps the window being set during creation from adding a second
+    // request to the one in onCompleted.
+    property bool completed: false
+    onShownChanged: if (shown && completed) vpn.refresh()
     Component.onCompleted: {
         shownState = vpn.state;
+        completed = true;
         vpn.refresh();
     }
 
