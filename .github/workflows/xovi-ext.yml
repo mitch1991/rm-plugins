@@ -1,0 +1,100 @@
+name: xovi-ext
+
+# Cross-builds rm-vpn.so (apps/vpn/xovi-ext/cross-build.sh) with the reMarkable SDK of every firmware.toml entry.
+# Same security model as ci.yml, see docs/HANDOVER.md section 1.3: no pull_request_target, everything runs on
+# GitHub-hosted runners (fresh VM per job).
+# Manual runs only (Actions → xovi-ext → Run workflow), like kmods.yml: the SDK is a 400 MB download and a 1.8 GB
+# install. The Qt unit tests of the extension run on every PR in ci.yml (xovi-ext-test). Run this by hand before
+# merging or releasing changes to apps/vpn/xovi-ext/, apps/vpn/kmods/sdk.sh, firmware.toml or this file.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xovi-ext-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The repository uses SHA-256 object IDs, see kmods.yml.
+  GIT_DEFAULT_HASH: sha256
+  RUN_LABEL: ci.run=${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  # Reads the matrix from firmware.toml, same checks as kmods.yml.
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.list.outputs.include }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          include=$(python3 -I - <<'PY'
+          import json, re, tomllib
+          with open("firmware.toml", "rb") as f:
+              entries = tomllib.load(f)["firmware"]
+          versions = [e["version"] for e in entries]
+          assert versions and len(set(versions)) == len(versions), versions
+          assert len(versions) <= 4, f"too many [[firmware]] entries: {len(versions)}"
+          assert all(re.fullmatch(r"[0-9][0-9.]*", v) for v in versions), versions
+          print(json.dumps([{"version": e["version"], "cachekey": e["sdk_sha256"][:16]} for e in entries]))
+          PY
+          )
+          echo "include=$include" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
+    env:
+      JOB_LABEL: ci.job=${{ github.run_id }}-${{ github.run_attempt }}-xovi-ext-${{ matrix.version }}
+      IMAGE: rm-xovi-ext:ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.version }}
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The installer, the installed SDK and the build tree need about 3 GB. Remove preinstalled toolchains this job
+      # never uses anyway (the VM is discarded afterwards), so the headroom does not depend on the runner image, and
+      # fail early with a clear message instead of a full disk inside the SDK installer.
+      - name: free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+          avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          [ "$avail_gb" -ge 8 ] || { echo "only ${avail_gb} GB free, the xovi-ext build needs 8 GB" >&2; exit 1; }
+      # Only the installer is cached (the installed SDK is rebuilt from it), keyed on its checksum. sdk.sh verifies
+      # it again.
+      - uses: actions/cache@v4
+        with:
+          path: out/cache/*.sh
+          key: xovi-ext-sdk-${{ matrix.version }}-${{ matrix.cachekey }}
+      # The kmods image has every host tool the SDK installer and cross-build.sh need (curl, file, python3, make).
+      - name: build image
+        run: docker build --label "$RUN_LABEL" --label "$JOB_LABEL" -t "$IMAGE" apps/vpn/kmods
+      - name: cross-build rm-vpn.so
+        run: |
+          mkdir -p out
+          docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" --entrypoint apps/vpn/xovi-ext/cross-build.sh \
+            --user "$(id -u):$(id -g)" -v "$PWD:/work" -w /work "$IMAGE" "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rm-vpn-${{ matrix.version }}
+          # One directory, out/xovi-ext/<version>-<device>/: each leg runs on its own VM.
+          path: out/xovi-ext/
+          if-no-files-found: error
+      # Removes the installed SDK (out/cache/sdk-*), the build tree (out/xovi-work) and the labelled image.
+      - name: cleanup
+        if: always()
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
