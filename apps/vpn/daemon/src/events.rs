@@ -1,11 +1,7 @@
-//! The event loop (DESIGN §7a, §8), on a thread of its own. While the tunnel is up it keeps it working: the endpoint
-//! route follows gateway and link changes ([`Net::roam`](crate::tunnel::Net::roam)), routes and DNS are put back
-//! after a resume, and the handshake's health is read now and then so a failing tunnel shows as the error state. It
-//! never turns the VPN on or off. Whether up or not, it follows the default gateway for home detection.
-//!
-//! A roam can block for the endpoint lookup's D-Bus deadline, so it runs here and never on a client's thread; a
-//! client's up or down meanwhile answers `busy`. A change the loop cannot make while a client's change runs is
-//! retried shortly after.
+//! The event loop (DESIGN §7a, §8). While up it keeps the tunnel working, never turning it on or off: roaming,
+//! routes and DNS after a resume, and the handshake's health. It also follows the default gateway for home detection.
+//! A roam can block for the lookup's D-Bus deadline, so it runs here, never on a client's thread; a client's change
+//! meanwhile answers `busy`, and a change the loop cannot make during a client's is retried shortly after.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
@@ -35,7 +31,23 @@ const REOPEN: Duration = Duration::from_secs(30);
 /// Starts the event loop for good.
 pub fn spawn(daemon: Arc<Daemon>) -> io::Result<()> {
     let spawned = thread::Builder::new().name("events".into());
-    spawned.spawn(move || Loop::new(&daemon).run()).map(drop)
+    spawned
+        .spawn(move || {
+            let _abort = AbortOnPanic;
+            Loop::new(&daemon).run()
+        })
+        .map(drop)
+}
+
+/// Without the loop the tunnel is not kept working: a panic ends the daemon, systemd restarts it and recovery runs.
+struct AbortOnPanic;
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            std::process::abort();
+        }
+    }
 }
 
 struct Loop<'a> {
@@ -50,7 +62,8 @@ struct Loop<'a> {
     /// A roam is due at this time.
     roam_at: Option<Instant>,
     backoff: Duration,
-    resume: bool,
+    /// Logind reported a resume; routes and DNS are put back at this time.
+    resume_at: Option<Instant>,
     tick_at: Instant,
 }
 
@@ -66,7 +79,7 @@ impl<'a> Loop<'a> {
             tunnel: None,
             roam_at: None,
             backoff: MIN_BACKOFF,
-            resume: false,
+            resume_at: None,
             tick_at: now,
         }
     }
@@ -105,9 +118,13 @@ impl<'a> Loop<'a> {
 
     /// Sleeps until an event, the next tick or a due retry; tells which sockets are readable.
     fn wait(&mut self) -> (bool, bool) {
-        let timeout = self
-            .next_wakeup()
-            .map(|at| at.saturating_duration_since(Instant::now()));
+        // Ticks also while down: that is how a client's up or down shows here even when the watcher is closed.
+        let next = [self.roam_at, self.reopen_at, self.resume_at]
+            .into_iter()
+            .flatten();
+        let timeout = next
+            .fold(self.tick_at, Instant::min)
+            .saturating_duration_since(Instant::now());
         let fd = |f: Option<BorrowedFd<'_>>| f.map_or(-1, |f| f.as_raw_fd());
         let mut fds = [
             fd(self.watcher.as_ref().map(AsFd::as_fd)),
@@ -130,23 +147,6 @@ impl<'a> Loop<'a> {
         (fds[0].revents != 0, fds[1].revents != 0)
     }
 
-    fn next_wakeup(&self) -> Option<Instant> {
-        let tick = (self.tunnel.is_some() || self.gateway_pending()).then_some(self.tick_at);
-        [tick, self.roam_at, self.reopen_at]
-            .into_iter()
-            .flatten()
-            .chain(self.resume.then(Instant::now))
-            .min()
-    }
-
-    /// The gateway is unknown, or its MAC not resolved yet: the watcher reports no neighbour changes.
-    fn gateway_pending(&self) -> bool {
-        matches!(
-            self.daemon.gateway(),
-            None | Some(GatewayState::Unresolved(_))
-        )
-    }
-
     fn network_changed(&mut self) {
         match self.watcher.as_mut().map(Watcher::drain) {
             None | Some(Ok(false)) => return,
@@ -163,7 +163,7 @@ impl<'a> Loop<'a> {
 
     fn receive_sleep(&mut self) {
         match self.sleep.as_mut().map(SleepWatch::receive) {
-            Some(Ok(Some(false))) => self.resume = true,
+            Some(Ok(Some(false))) => self.resume_at = Some(Instant::now()),
             Some(Err(e)) => {
                 log("watch sleep and resume", e);
                 self.sleep = None;
@@ -190,18 +190,24 @@ impl<'a> Loop<'a> {
     fn work(&mut self) {
         let now = Instant::now();
         let roam = self.roam_at.is_some_and(|at| at <= now);
-        if roam || self.resume {
-            let resume = self.resume;
+        let resume = self.resume_at.is_some_and(|at| at <= now);
+        if roam || resume {
             let done = self.daemon.try_change(|net| {
                 let resumed = resume.then(|| net.resume()).flatten();
                 let roamed = roam.then(|| net.roam());
                 (net.tunnel_index(), resumed, roamed)
             });
             let Some((tunnel, resumed, roamed)) = done else {
-                self.roam_at = Some(now + BUSY_RETRY);
+                // Only what was due moves: a roam's back-off deadline is kept, and no roam is made up.
+                if roam {
+                    self.roam_at = Some(now + BUSY_RETRY);
+                }
+                if resume {
+                    self.resume_at = Some(now + BUSY_RETRY);
+                }
                 return;
             };
-            self.resume = false;
+            self.resume_at = self.resume_at.filter(|_| !resume);
             self.set_tunnel(tunnel);
             if let Some(resumed) = resumed {
                 // A route that cannot be added yet (Wi-Fi not back) is put in place by the next network change.
@@ -232,7 +238,11 @@ impl<'a> Loop<'a> {
             if let Some(tunnel) = self.daemon.refresh() {
                 self.set_tunnel(tunnel);
             }
-            if self.gateway_pending() {
+            // The watcher reports no neighbour changes, so a MAC that is not resolved yet is read again here.
+            if matches!(
+                self.daemon.gateway(),
+                None | Some(GatewayState::Unresolved(_))
+            ) {
                 self.read_gateway();
             }
         }
@@ -265,12 +275,9 @@ fn open<T, E: std::fmt::Display>(
     slot.is_none()
 }
 
-/// poll(2)'s timeout: rounded up, so a due time is never missed by a busy loop of zero timeouts; `-1` is none.
-fn poll_ms(timeout: Option<Duration>) -> libc::c_int {
-    timeout.map_or(-1, |t| {
-        let ms = t.as_micros().div_ceil(1000);
-        libc::c_int::try_from(ms).unwrap_or(libc::c_int::MAX)
-    })
+/// poll(2)'s timeout: rounded up, so a due time is never missed by a busy loop of zero timeouts.
+fn poll_ms(timeout: Duration) -> libc::c_int {
+    libc::c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX)
 }
 
 #[cfg(test)]
@@ -278,14 +285,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn poll_timeout_rounds_up_and_none_waits_forever() {
-        assert_eq!(poll_ms(None), -1);
-        assert_eq!(poll_ms(Some(Duration::ZERO)), 0);
-        assert_eq!(poll_ms(Some(Duration::from_micros(1))), 1);
-        assert_eq!(poll_ms(Some(TICK)), 10_000);
-        assert_eq!(
-            poll_ms(Some(Duration::from_secs(u64::MAX))),
-            libc::c_int::MAX
-        );
+    fn poll_timeout_rounds_up() {
+        assert_eq!(poll_ms(Duration::ZERO), 0);
+        assert_eq!(poll_ms(Duration::from_micros(1)), 1);
+        assert_eq!(poll_ms(TICK), 10_000);
+        assert_eq!(poll_ms(Duration::MAX), libc::c_int::MAX);
     }
 }

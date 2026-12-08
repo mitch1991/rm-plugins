@@ -361,6 +361,11 @@ fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>>
         reason,
         held,
     } = last;
+    // Only a hint: an unreadable homes file must not cost the tile its state.
+    let homes = daemon
+        .store
+        .load_homes()
+        .inspect_err(|e| eprintln!("status: {e}"));
     let now = SystemTime::now();
     Ok(Status {
         state,
@@ -373,9 +378,9 @@ fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>>
             .map(|a| a.as_secs()),
         rx_bytes: stats.map_or(0, |s| s.rx_bytes),
         tx_bytes: stats.map_or(0, |s| s.tx_bytes),
-        home_network: match daemon.gateway() {
-            Some(gateway) => home::is_home(gateway, &daemon.store.load_homes()?).unwrap_or(false),
-            None => false,
+        home_network: match (daemon.gateway(), homes) {
+            (Some(gateway), Ok(homes)) => home::is_home(gateway, &homes).unwrap_or(false),
+            _ => false,
         },
         // The setting, or routes still in place that the user has to turn off.
         kill_switch: setting || held,
@@ -424,20 +429,17 @@ fn generate_keys(daemon: &Daemon) -> Response {
 
 /// Stores the current gateway (DESIGN §7). The SSID is optional and not read: the daemon has no Wi-Fi API.
 fn mark_home(daemon: &Daemon) -> Response {
-    match daemon.gateway() {
-        Some(GatewayState::Known(gateway)) => match daemon.store.add_home(Home {
-            gateway,
-            ssid: None,
-        }) {
-            Ok(_) => Response::ok(Reply::Done),
-            Err(e @ StoreError::TooManyHomes { .. }) => bad(e),
-            Err(e) => internal(e),
-        },
-        Some(GatewayState::None) => bad("no network with a default gateway"),
-        // Normal for a moment after joining a network, or right after the daemon started.
-        Some(GatewayState::Unresolved(_)) | None => {
-            bad("the gateway's address is not known yet; try again in a moment")
-        }
+    // Unresolved is normal for a moment after joining a network, and unread right after the daemon started.
+    let Some(GatewayState::Known(gateway)) = daemon.gateway() else {
+        return bad("no gateway known yet: join a network, or try again in a moment");
+    };
+    match daemon.store.add_home(Home {
+        gateway,
+        ssid: None,
+    }) {
+        Ok(_) => Response::ok(Reply::Done),
+        Err(e @ StoreError::TooManyHomes { .. }) => bad(e),
+        Err(e) => internal(e),
     }
 }
 
