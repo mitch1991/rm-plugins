@@ -62,8 +62,9 @@ public:
     // Marks the current network as home, then reloads status and `homes`.
     Q_INVOKABLE void markHome();
     Q_INVOKABLE void setKillSwitch(bool enabled);
-    // Keys: endpoint, server_public_key, preshared_key (optional), addresses, dns (string lists), mtu and
-    // persistent_keepalive (optional). Other keys are dropped, missing ones left out. The daemon validates everything.
+    // Keys: endpoint, server_public_key, preshared_key (optional; empty keeps the saved one), remove_preshared_key
+    // (bool), addresses, dns (string lists), mtu and persistent_keepalive (optional). Other keys are dropped, missing
+    // ones left out. The daemon validates everything.
     Q_INVOKABLE void setProfile(const QVariantMap &profile);
     // Path of a WireGuard .conf the user copied to the tablet; the daemon imports and deletes it.
     Q_INVOKABLE void importConf(const QString &path);

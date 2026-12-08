@@ -232,6 +232,24 @@ impl Profile {
         })
     }
 
+    /// The profile `set_profile` stores, given the one saved now. Clients never get the pre-shared key back, so one
+    /// that is absent (or blank) keeps the saved key; only `remove_preshared_key` removes it. A `.conf` import
+    /// replaces the whole profile instead and uses [`Profile::from_input`].
+    pub fn update(input: &ProfileInput, saved: Option<Profile>) -> Result<Profile, ProfileError> {
+        let mut profile = Profile::from_input(input)?;
+        match (input.remove_preshared_key, &profile.preshared_key) {
+            (true, Some(_)) => {
+                return Err(invalid(
+                    "preshared_key",
+                    "cannot be set and removed at once",
+                ))
+            }
+            (false, None) => profile.preshared_key = saved.and_then(|s| s.preshared_key),
+            _ => {}
+        }
+        Ok(profile)
+    }
+
     /// What the UI and CLI may see (DESIGN §6): the pre-shared key only as present or not.
     pub fn summary(&self) -> ProfileSummary {
         ProfileSummary {
@@ -260,6 +278,7 @@ pub(crate) mod tests {
             preshared_key: Some(Secret::new(
                 PresharedKey::generate().unwrap().to_base64().to_string(),
             )),
+            remove_preshared_key: false,
             addresses: vec!["10.8.0.2/24".into(), "fd00:8::2".into()],
             dns: vec!["10.8.0.1".into()],
             mtu: None,
@@ -378,10 +397,66 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn blank_preshared_key_means_none() {
+    fn blank_preshared_key_means_none_in_a_full_profile() {
         let mut typed = input();
         typed.preshared_key = Some(Secret::new("  ".into()));
         assert!(Profile::from_input(&typed).unwrap().preshared_key.is_none());
+    }
+
+    fn psk(profile: &Profile) -> Option<String> {
+        let key = profile.preshared_key.as_ref()?;
+        Some(key.to_base64().to_string())
+    }
+
+    #[test]
+    fn update_keeps_the_saved_preshared_key_unless_removed() {
+        // `input()` makes new keys on each call, so the saved profile is built from one fixed input.
+        let stored = input();
+        let saved = || Some(Profile::from_input(&stored).unwrap());
+        let saved_psk = psk(&saved().unwrap());
+        // Changing the DNS without typing the key again, with the field left out or left empty.
+        for blank in [None, Some("")] {
+            let mut typed = input();
+            typed.preshared_key = blank.map(|b| Secret::new(b.into()));
+            typed.dns = vec!["10.8.0.53".into()];
+            let updated = Profile::update(&typed, saved()).unwrap();
+            assert_eq!(psk(&updated), saved_psk, "{blank:?}");
+            assert_eq!(updated.summary().dns, ["10.8.0.53"]);
+        }
+        // A newly typed key replaces it.
+        let typed = input();
+        let new_psk = typed.preshared_key.as_ref().unwrap().expose().to_string();
+        assert_eq!(
+            psk(&Profile::update(&typed, saved()).unwrap()),
+            Some(new_psk)
+        );
+        // Only the explicit removal drops it.
+        let mut removal = input();
+        removal.preshared_key = None;
+        removal.remove_preshared_key = true;
+        assert_eq!(psk(&Profile::update(&removal, saved()).unwrap()), None);
+        // Nothing saved yet: no key, and removal is harmless.
+        assert_eq!(psk(&Profile::update(&removal, None).unwrap()), None);
+        removal.remove_preshared_key = false;
+        assert_eq!(psk(&Profile::update(&removal, None).unwrap()), None);
+    }
+
+    #[test]
+    fn update_rejects_a_key_with_its_removal() {
+        let mut typed = input();
+        typed.remove_preshared_key = true;
+        let err = Profile::update(&typed, None).unwrap_err();
+        assert_eq!(err.field, "preshared_key");
+        // A blank field with the removal is a plain removal.
+        typed.preshared_key = Some(Secret::new(" ".into()));
+        assert!(Profile::update(&typed, None)
+            .unwrap()
+            .preshared_key
+            .is_none());
+        // An invalid profile is reported as such, and the saved key does not hide it.
+        typed.mtu = Some(1);
+        let saved = Some(Profile::from_input(&input()).unwrap());
+        assert_eq!(Profile::update(&typed, saved).unwrap_err().field, "mtu");
     }
 
     #[test]

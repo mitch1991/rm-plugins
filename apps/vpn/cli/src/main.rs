@@ -19,8 +19,9 @@ const USAGE: &str = "usage: rm-vpn <command>
   keygen                       generate the device key pair (keeps an existing one)
   show-pubkey                  print the public key to enter on the server
   setup --endpoint HOST:PORT --server-key KEY --address CIDR... --dns IP...
-        [--mtu N] [--keepalive SECS] [--psk-stdin]
-                               store the profile (a pre-shared key is read from stdin, never from arguments)
+        [--mtu N] [--keepalive SECS] [--psk-stdin | --remove-psk]
+                               store the profile (a pre-shared key is read from stdin, never from arguments;
+                               without either option a saved one is kept)
   import FILE.conf             import a WireGuard .conf (the file is deleted afterwards)
   up | down | status
   mark-home                    treat the current network as home (no tunnel needed there)
@@ -89,10 +90,15 @@ fn parse_setup(
     let mut addresses = Vec::new();
     let mut dns = Vec::new();
     let (mut mtu, mut persistent_keepalive, mut psk) = (None, None, false);
+    let mut remove_preshared_key = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         if flag == "--psk-stdin" {
             psk = true;
+            continue;
+        }
+        if flag == "--remove-psk" {
+            remove_preshared_key = true;
             continue;
         }
         let value = it.next().ok_or(format!("{flag} needs a value"))?;
@@ -113,6 +119,9 @@ fn parse_setup(
     // Checked before stdin is read, so a mistyped command does not wait for input.
     let endpoint = endpoint.ok_or("setup: --endpoint is required")?;
     let server_public_key = server_public_key.ok_or("setup: --server-key is required")?;
+    if psk && remove_preshared_key {
+        return Err("setup: --psk-stdin and --remove-psk cannot be used together".into());
+    }
     let preshared_key = if psk {
         let key = read_psk().map_err(|e| format!("reading the pre-shared key: {e}"))?;
         Some(Secret::new(key.trim().to_owned()))
@@ -123,6 +132,7 @@ fn parse_setup(
         endpoint,
         server_public_key,
         preshared_key,
+        remove_preshared_key,
         addresses,
         dns,
         mtu,
@@ -388,6 +398,22 @@ mod tests {
         assert_eq!(p.dns, ["10.0.0.1"]);
         assert_eq!((p.mtu, p.persistent_keepalive), (Some(1380), Some(25)));
         assert_eq!(p.preshared_key.unwrap().expose(), "secret");
+        assert!(!p.remove_preshared_key);
+    }
+
+    #[test]
+    fn setup_keeps_or_removes_the_saved_psk() {
+        let setup = |extra| {
+            let line = format!("setup --endpoint E --server-key K{extra}");
+            match parse(&args(&line), no_stdin) {
+                Ok(Action::Ask(Command::SetProfile(p))) => p,
+                other => panic!("not a profile: {other:?}"),
+            }
+        };
+        let keep = setup("");
+        assert!(keep.preshared_key.is_none() && !keep.remove_preshared_key);
+        let remove = setup(" --remove-psk");
+        assert!(remove.preshared_key.is_none() && remove.remove_preshared_key);
     }
 
     #[test]
@@ -398,6 +424,7 @@ mod tests {
             "setup --endpoint E --server-key K --mtu big",
             "setup --endpoint E --server-key K --dns",
             "setup --endpoint E --server-key K --preshared-key abc",
+            "setup --endpoint E --server-key K --psk-stdin --remove-psk",
         ] {
             assert!(parse(&args(bad), no_stdin).is_err(), "{bad}");
         }

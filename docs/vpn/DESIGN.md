@@ -99,7 +99,9 @@ A new tab in Settings with these sections:
 2. **Setup / Profile** (on-device credential entry, see 6):
    - *Generate key pair on this tablet* (default). The private key never leaves the device. Shows the **public key**
      on screen, as text and as a QR code, to add as a peer on the server.
-   - *Server*: endpoint host/IP and port, server public key, optional pre-shared key.
+   - *Server*: endpoint host/IP and port, server public key, optional pre-shared key. The saved key is never shown
+     and an empty field keeps it; *Remove pre-shared key* removes it on save (`remove_preshared_key` in
+     `set_profile`).
    - *Tunnel*: tablet address(es) inside the tunnel, DNS server(s), MTU (default 1420).
    - *Test connection* (brings the tunnel up once, reports handshake and DNS).
 3. **Home network** (on-device identification, see 7): "Mark the current network as home", list and remove home

@@ -87,13 +87,13 @@ void RmVpn::setProfile(const QVariantMap &profile)
     // Keys the caller did not give are left out, and values go as given (no toString()/toStringList() coercion), so
     // the daemon names the exact field and problem instead of seeing an empty string.
     QJsonObject args;
-    for (const char *key : {"endpoint", "server_public_key", "addresses", "dns"}) {
+    for (const char *key : {"endpoint", "server_public_key", "remove_preshared_key", "addresses", "dns"}) {
         const QVariant v = profile.value(QLatin1String(key));
         if (v.isValid() && !v.isNull()) {
             args.insert(QLatin1String(key), QJsonValue::fromVariant(v));
         }
     }
-    // An empty pre-shared key field means "none".
+    // An empty pre-shared key field is left out, which keeps the saved key; only remove_preshared_key removes it.
     const QVariant psk = profile.value(QStringLiteral("preshared_key"));
     if (psk.isValid() && !psk.isNull() && !(psk.typeId() == QMetaType::QString && psk.toString().isEmpty())) {
         args.insert(QStringLiteral("preshared_key"), QJsonValue::fromVariant(psk));

@@ -98,6 +98,20 @@ private slots:
         QVERIFY(!request.contains("preshared_key"));
         QVERIFY(request.contains("\"addresses\":[\"10.99.0.2/32\"]"));
         QVERIFY(request.contains("\"mtu\":1380"));
+        // Left out, so the daemon keeps a saved key.
+        QVERIFY(!request.contains("remove_preshared_key"));
+    }
+
+    void setProfilePassesThePresharedKeyRemoval()
+    {
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        vpn.setProfile({{"endpoint", "e:1"}, {"preshared_key", ""}, {"remove_preshared_key", true}});
+        QTRY_VERIFY(!sent("set_profile").isEmpty());
+        const QByteArray request = sent("set_profile");
+        QVERIFY(request.contains("\"remove_preshared_key\":true"));
+        QVERIFY(!request.contains("\"preshared_key\""));
     }
 
     // An empty field means "daemon default"; anything that is no whole number must reach the daemon as given so it
