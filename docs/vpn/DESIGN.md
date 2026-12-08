@@ -228,7 +228,7 @@ the cloud-sync proxy only (no full tunnel).
 
 A WireGuard server with a peer for the tablet (its public key comes from the tablet's Settings → VPN screen), UDP port
 forward, firewall and outbound NAT for the tunnel subnet, and the server's DNS resolver allowed for the tunnel subnet.
-An OPNsense walkthrough will be added with placeholders only.
+OPNsense walkthrough: [guides/SERVER.md](guides/SERVER.md). Install and user guides: [XOVI](guides/XOVI.md), [USER](guides/USER.md).
 
 ## 13. Risks
 
