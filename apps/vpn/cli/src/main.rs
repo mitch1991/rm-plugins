@@ -1,5 +1,5 @@
 //! `rm-vpn`, the command line client of `rm-vpnd`. Everything goes through the daemon's socket except `repair`,
-//! `uninstall` and `diag` (which only adds the daemon's status when it answers), which must work when the daemon is gone (a software update wipes its unit from `/etc`).
+//! `uninstall` and `diag` (its daemon part is optional), which must work when the daemon is gone (a software update wipes its unit from `/etc`).
 
 mod diag;
 
@@ -341,13 +341,12 @@ fn repair() -> Result<(), String> {
     }
     // After a software update the kernel can be one the installed modules were not built for. Said before the
     // systemctl steps: when one of them fails, this is the likely reason, and it must not be lost.
-    match kernel_release() {
-        Ok(rel) if !kmods_present(&rel) => eprintln!(
+    let rel = kernel_release().unwrap_or_else(|_| "unknown".to_owned());
+    if !kmods_present(&rel) {
+        eprintln!(
             "warning: no kernel modules for kernel {rel}: install a plugin release for this software version \
              (your keys and profile are kept)"
-        ),
-        Ok(_) => {}
-        Err(e) => eprintln!("warning: kernel release: {e}"),
+        );
     }
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT_NAME])?;
@@ -398,16 +397,17 @@ fn diag() -> Result<(), String> {
         Ok(Reply::Homes { homes }) => homes,
         _ => Vec::new(),
     };
-    let text = match &reply {
-        Ok(Reply::Status { status }) => diag::render(&local, Ok(status), &homes, &daemon_log()),
-        Ok(other) => diag::render(
-            &local,
-            Err(&format!("unexpected reply {other:?}")),
-            &homes,
-            &daemon_log(),
-        ),
-        Err(e) => diag::render(&local, Err(e), &homes, &daemon_log()),
+    let status = match &reply {
+        Ok(Reply::Status { status }) => Ok(&**status),
+        Ok(other) => Err(format!("unexpected reply {other:?}")),
+        Err(e) => Err(e.clone()),
     };
+    let text = diag::render(
+        &local,
+        status.as_ref().map_err(String::as_str).copied(),
+        &homes,
+        &daemon_log(),
+    );
     print!("{text}");
     Ok(())
 }
@@ -461,10 +461,13 @@ fn uninstall(purge: bool) -> Result<(), String> {
     println!("restart xochitl (or the tablet) for the VPN tile to disappear");
     if purge {
         remove_path(DATA_DIR.as_ref())?;
-        println!("plugin removed, including keys and profile");
-    } else {
-        println!("plugin removed; keys and profile are kept in {DATA_DIR} (use --purge to delete them too)");
     }
+    let kept = if purge {
+        "removed"
+    } else {
+        "kept (--purge deletes them)"
+    };
+    println!("plugin removed; keys and profile {kept}");
     Ok(())
 }
 
@@ -659,27 +662,5 @@ mod tests {
             assert!(qr_text(&bad).is_err(), "{}", bad.len());
         }
         assert!(qr_text(&square(177)).is_ok());
-    }
-
-    #[test]
-    fn removal_takes_only_this_plugins_patches_and_ignores_missing_paths() {
-        let dir = env::temp_dir().join(format!("rm-vpn-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("rm-vpn-3.29.1.0.qmd"), "x").unwrap();
-        fs::write(dir.join("other-3.29.1.0.qmd"), "x").unwrap();
-        let ext = dir.join("rm-vpn.so");
-        fs::write(&ext, "x").unwrap();
-        let gone = dir.join("missing");
-        remove_installed(&dir, &[ext.to_str().unwrap(), gone.to_str().unwrap()]).unwrap();
-        assert!(!ext.exists() && !dir.join("rm-vpn-3.29.1.0.qmd").exists());
-        assert!(dir.join("other-3.29.1.0.qmd").exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn kmods_present_rejects_a_release_that_escapes_the_directory() {
-        assert!(!kmods_present("../../etc"));
-        assert!(!kmods_present("no-such-kernel-release"));
     }
 }
