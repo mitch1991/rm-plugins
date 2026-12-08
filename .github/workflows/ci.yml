@@ -142,6 +142,21 @@ jobs:
         # Skipped when checkout failed: then nothing was started and the script is not there.
         run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
 
+  # Tests of the release packaging and the argument checks of the deploy script (tools/test-release.sh).
+  release-tools-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: package-release.sh and deploy.sh
+        run: sh tools/test-release.sh
+      - name: cleanup
+        if: always()
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
+
   # Unit tests of the kernel module build checks (config diff guard, vermagic, load order, symbol CRCs). The build
   # itself needs the SDK and runs in its own workflow (T4).
   kmods-test:
