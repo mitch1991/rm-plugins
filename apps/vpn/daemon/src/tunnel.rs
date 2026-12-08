@@ -408,7 +408,9 @@ mod tests {
     use crate::route::{kill_switch, PROTOCOL};
     use crate::store::tests::TempDir;
     use crate::teardown::Change;
-    use crate::test_util::{add_foreign, dummy, fib_match, in_network_namespace, netns_required};
+    use crate::test_util::{
+        add_foreign, blackholed, dummy, fib_match, in_network_namespace, netns_required,
+    };
 
     /// A store with the test profile, a journal, and a bus that does not exist.
     fn setup(name: &str) -> (TempDir, Store, Net) {
@@ -608,7 +610,7 @@ mod tests {
             e.message
         );
         assert!(net.kill_switch() && journaled_kill_switch(&mut net));
-        assert_eq!(fib_match(&mut sock, elsewhere), (1, PROTOCOL), "blackholed");
+        assert!(blackholed(&mut sock, elsewhere));
         net.set_kill_switch(&store, false).unwrap();
         assert!(!net.kill_switch());
         assert_eq!(fib_match(&mut sock, elsewhere), (0, 3));

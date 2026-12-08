@@ -5,6 +5,8 @@ use std::ffi::CStr;
 use std::io;
 use std::net::IpAddr;
 
+use zeroize::Zeroizing;
+
 use crate::netlink::{Message, NetlinkError, Socket};
 use crate::route::{Route, Uplink, METRIC};
 use crate::teardown::EndpointRoutes;
@@ -76,12 +78,26 @@ pub(crate) fn add_foreign(sock: &mut Socket, dst: [u8; 4], prefix: u8, oif: u32,
 
 /// The table entry the kernel uses for an IPv4 `dst`: its prefix length and protocol.
 pub(crate) fn fib_match(sock: &mut Socket, dst: [u8; 4]) -> (u8, u8) {
+    let reply = &fib_lookup(sock, dst).unwrap()[0];
+    (reply[1], reply[5])
+}
+
+/// Whether an IPv4 `dst` falls into a blackhole route. The kernel answers no route for it: an output lookup that
+/// matches a blackhole fails with `EINVAL` (its `fib_props` error), so [`fib_match`] cannot report one.
+pub(crate) fn blackholed(sock: &mut Socket, dst: [u8; 4]) -> bool {
+    match fib_lookup(sock, dst) {
+        Err(NetlinkError::Io { source, .. }) => source.raw_os_error() == Some(libc::EINVAL),
+        Err(e) => panic!("{e}"),
+        Ok(_) => false,
+    }
+}
+
+fn fib_lookup(sock: &mut Socket, dst: [u8; 4]) -> Result<Vec<Zeroizing<Vec<u8>>>, NetlinkError> {
     let mut header = [2, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     header[8..12].copy_from_slice(&RTM_F_FIB_MATCH.to_ne_bytes());
     let mut msg = Message::new(libc::RTM_GETROUTE, 0, &header);
     msg.attr(RTA_DST, &dst);
-    let reply = &sock.request("fib match", &mut msg).unwrap()[0];
-    (reply[1], reply[5])
+    sock.request("fib match", &mut msg)
 }
 
 /// A routing table: the uplink per family (`None`: no route, as `Routes::uplink` reports it), the routes in
