@@ -1,7 +1,8 @@
 // xovi entry points, same shape as qt-command-executor (rm-xovi-extensions).
 #include <QQmlEngine>
-#include <dlfcn.h>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 
 #include "RmVpn.h"
 
@@ -12,9 +13,10 @@ extern "C" void _xovi_construct()
 
 extern "C" char _xovi_shouldLoad()
 {
-    // Only attach to GUI applications (xochitl), not to every process that inherits LD_PRELOAD.
-    if (dlsym(RTLD_DEFAULT, "_Z21qRegisterResourceDataiPKhS0_S0_") == nullptr) {
-        std::puts("[rm-vpn]: Not a GUI application. Refusing to load.");
+    // Only attach to xochitl, not to every process that inherits LD_PRELOAD. A Qt symbol check would not do: this
+    // library itself pulls QtCore and QtGui into any process, including Qt console tools.
+    if (std::strcmp(program_invocation_short_name, "xochitl") != 0) {
+        std::puts("[rm-vpn]: Not xochitl. Refusing to load.");
         return 0;
     }
     return 1;

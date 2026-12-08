@@ -7,11 +7,8 @@ layer, which holds a key only while a request is being built and sent.
 
 - `Protocol.{h,cpp}`: the JSON-lines wire format of `crates/rm-common/src/ipc.rs` (QtCore only). `ClientError` codes (`client:*`) are kept apart from the daemon's
   error codes.
-- `RmVpn.{h,cpp}`: the QML type. Each request uses its own connection to the socket and has a 10 s timeout. The reader
-  gives up with `client:too_long` once 64 KiB arrive without a newline, and a request over that size fails with
-  `client:too_long` before any socket is opened. If the daemon cannot be reached or gives a broken reply, `state`
-  becomes `unavailable`. Daemon errors only emit `commandFailed(code, message)`.
-- `main.cpp`: xovi entry points (`_xovi_construct` registers the type, `_xovi_shouldLoad` refuses non-GUI processes).
+- `RmVpn.{h,cpp}`: the QML type; one connection per request, 10 s timeout, 64 KiB limit both ways (`client:too_long`).
+  Client errors set `state` to `unavailable`; daemon errors only emit `commandFailed`. `main.cpp`: xovi entry points.
 - `tests/`: Qt Test suites, run without a display: `qmake6 tests/tests.pro && make check` (Qt 6). CI job `xovi-ext-test`.
 
 - `cross-build.sh <version>`: builds `rm-vpn.so` for the device with the SDK of that `firmware.toml` entry (the SDK's
