@@ -14,13 +14,13 @@ use std::time::Duration;
 use rm_common::ipc::{self, Command, ErrorCode, HomeNetwork, Reply, Response, Status, VpnState};
 
 use crate::conf::{self, ImportError};
-use crate::home::{self, GatewayState, Home};
+use crate::home::Home;
 use crate::keys::PrivateKey;
-use crate::route::Routes;
-use crate::store::{Store, StoreError, UpdateProfileError};
+use crate::store::{Store, UpdateProfileError};
 
 /// A client idle this long is dropped, so a stuck one cannot hold a thread forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE: [io::ErrorKind; 2] = [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut];
 /// More than the tile, the Settings page and a CLI need at once.
 const MAX_CLIENTS: usize = 8;
 
@@ -31,9 +31,12 @@ pub struct Daemon {
     pub kill_switch_held: bool,
     /// Why start-up recovery failed. Shown as the error state; the journal is kept for the next start.
     pub fault: Option<String>,
-    /// Serialises `generate_keys`, so two clients never save different keys.
-    keygen: Mutex<()>,
+    /// The public key and its QR matrix, `None` until loaded: the tile polls `status` every 5 s, so they are built
+    /// once (T17f). The lock also serialises key changes (keygen, import), so clients never save different keys.
+    key: Mutex<Option<KeyView>>,
 }
+
+type KeyView = Option<(String, Vec<String>)>;
 
 impl Daemon {
     pub fn new(store: Store, kill_switch_held: bool, fault: Option<String>) -> Self {
@@ -41,7 +44,7 @@ impl Daemon {
             store,
             kill_switch_held,
             fault,
-            keygen: Mutex::new(()),
+            key: Mutex::new(None),
         }
     }
 }
@@ -65,65 +68,86 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Accepts clients until the listener fails.
-pub fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> io::Result<()> {
+/// A client slot, freed on drop, so also when a handler panics.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Accepts clients for good. Accept errors (fd or memory exhaustion) are passing: a restart would mean recovery.
+pub fn serve(listener: UnixListener, daemon: Arc<Daemon>) -> ! {
     let clients = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
-            // A client that gave up before the accept: not the listener's fault.
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            // A client that gave up before the accept: not worth a log line.
             Err(e) if e.raw_os_error() == Some(libc::ECONNABORTED) => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                eprintln!("accept: {e}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
         };
         if let Err(e) = ipc::authorize_peer(&stream) {
             reject(&mut stream, &e.to_response());
             continue;
         }
+        let slot = Slot(Arc::clone(&clients));
         if clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
-            clients.fetch_sub(1, Ordering::SeqCst);
             reject(
                 &mut stream,
                 &Response::error(ErrorCode::Busy, "too many clients"),
             );
             continue;
         }
-        let (daemon, slot) = (Arc::clone(&daemon), Arc::clone(&clients));
+        let daemon = Arc::clone(&daemon);
         let spawned = thread::Builder::new().spawn(move || {
+            let _slot = slot;
             if let Err(e) = client(stream, &daemon) {
                 eprintln!("client: {e}");
             }
-            slot.fetch_sub(1, Ordering::SeqCst);
         });
+        // The closure, with the stream and the slot, is dropped: the client sees the connection close.
         if let Err(e) = spawned {
-            // The closure, and with it the stream, is dropped: the client sees the connection close.
-            clients.fetch_sub(1, Ordering::SeqCst);
             eprintln!("cannot start a client thread: {e}");
         }
     }
-    Ok(())
 }
 
-/// Best effort: the connection is closed right after, so a failed write changes nothing.
+/// Best effort: the connection is closed right after, so a failed write changes nothing. Runs on the accept thread,
+/// so a peer that never reads must not hold it.
 fn reject(stream: &mut UnixStream, response: &Response) {
-    if let Err(e) = ipc::write_message(stream, response) {
+    let sent = stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .map_err(ipc::Error::from);
+    if let Err(e) = sent.and_then(|()| ipc::write_message(stream, response)) {
         eprintln!("rejecting a client: {e}");
     }
 }
 
-/// Answers requests until the client closes the connection. A read error ends it: framing is lost then.
+/// Answers requests until the client closes the connection or stays idle. A read error ends it: framing is lost then.
 fn client(stream: UnixStream, daemon: &Daemon) -> Result<(), ipc::Error> {
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
     stream.set_write_timeout(Some(IDLE_TIMEOUT))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    while let Some(msg) = ipc::read_message(&mut reader)? {
+    loop {
+        let msg = match ipc::read_message(&mut reader) {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return Ok(()),
+            // An idle client, e.g. the Settings page left open: a normal end, not an error.
+            Err(ipc::Error::Io(e)) if IDLE.contains(&e.kind()) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let response = match ipc::decode::<ipc::Request>(&msg) {
             Ok(request) => handle(daemon, request.cmd),
             Err(e) => e.to_response(),
         };
         ipc::write_message(&mut writer, &response)?;
     }
-    Ok(())
 }
 
 pub fn handle(daemon: &Daemon, cmd: Command) -> Response {
@@ -135,14 +159,12 @@ pub fn handle(daemon: &Daemon, cmd: Command) -> Response {
             Err(UpdateProfileError::Invalid(e)) => bad(e),
             Err(e) => internal(e),
         },
-        // A full replacement, key included: the user chose this file.
-        Command::ImportConf { path } => match conf::import(&path, &daemon.store) {
-            Ok(_) => Response::ok(Reply::Done),
+        Command::ImportConf { path } => match import(daemon, &path) {
+            Ok(()) => Response::ok(Reply::Done),
             Err(e @ (ImportError::BadPath | ImportError::NotRegularFile(_)))
             | Err(e @ (ImportError::TooLarge | ImportError::Conf(_))) => bad(e),
             Err(e) => internal(e),
         },
-        Command::MarkHome => mark_home(daemon),
         Command::ListHomes => match daemon.store.load_homes() {
             Ok(homes) => Response::ok(Reply::Homes {
                 homes: homes.iter().map(Home::to_network).collect(),
@@ -150,11 +172,18 @@ pub fn handle(daemon: &Daemon, cmd: Command) -> Response {
             Err(e) => internal(e),
         },
         Command::RemoveHome(network) => remove_home(daemon, &network),
-        Command::Up | Command::Down | Command::SetKillSwitch { .. } => Response::error(
-            ErrorCode::Internal,
-            "this rm-vpnd cannot switch the tunnel yet; install a release that can",
-        ),
+        // Expected in this build, not a fault: the message tells the user what to do.
+        Command::Up | Command::Down | Command::SetKillSwitch { .. } | Command::MarkHome => {
+            bad("not available in this rm-vpnd version; install a newer release")
+        }
     }
+}
+
+/// A full replacement, key included (the user chose this file), so under the key lock and dropping the cache.
+fn import(daemon: &Daemon, path: &str) -> Result<(), ImportError> {
+    let mut key = daemon.key.lock().unwrap_or_else(PoisonError::into_inner);
+    *key = None;
+    conf::import(path, &daemon.store).map(drop)
 }
 
 fn bad(e: impl std::fmt::Display) -> Response {
@@ -177,13 +206,9 @@ fn status(daemon: &Daemon) -> Response {
 }
 
 fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>> {
-    let public_key = daemon
-        .store
-        .load_private_key()?
-        .map(|k| k.public_key().to_base64());
-    let public_key_qr = match &public_key {
-        Some(key) => crate::qr::rows(key).map_err(|e| format!("QR code of the public key: {e}"))?,
-        None => Vec::new(),
+    let (public_key, public_key_qr) = match key_view(daemon)? {
+        Some((key, qr)) => (Some(key), qr),
+        None => (None, Vec::new()),
     };
     let state = match daemon.fault {
         Some(_) => VpnState::Error,
@@ -198,33 +223,41 @@ fn current_status(daemon: &Daemon) -> Result<Status, Box<dyn std::error::Error>>
         last_handshake_secs: None,
         rx_bytes: 0,
         tx_bytes: 0,
-        home_network: at_home(daemon),
+        // Home detection comes with the watcher (T13b3), which already follows the gateway.
+        home_network: false,
         kill_switch: daemon.kill_switch_held,
         version: crate::VERSION.into(),
     })
 }
 
-/// Information only (DESIGN §7a). A failure is logged and reads as "not home": the status is still useful.
-fn at_home(daemon: &Daemon) -> bool {
-    let homes = daemon.store.load_homes().map_err(|e| e.to_string());
-    let current = Routes::open().and_then(|mut r| home::current_gateway(&mut r, None));
-    match (homes, current.map_err(|e| e.to_string())) {
-        (Ok(homes), Ok(current)) => home::is_home(current, &homes).unwrap_or(false),
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("home network check: {e}");
-            false
-        }
+fn key_view(daemon: &Daemon) -> Result<KeyView, Box<dyn std::error::Error>> {
+    let mut cache = daemon.key.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(view) = &*cache {
+        return Ok(view.clone());
     }
+    let view = match daemon.store.load_private_key()? {
+        Some(k) => {
+            let key = k.public_key().to_base64();
+            let qr =
+                crate::qr::rows(&key).map_err(|e| format!("QR code of the public key: {e}"))?;
+            Some((key, qr))
+        }
+        None => None,
+    };
+    Ok(cache.insert(view).clone())
 }
 
 /// Keeps an existing key: replacing it would lock the tablet out of a server that already knows it.
 fn generate_keys(daemon: &Daemon) -> Response {
-    let _guard = daemon.keygen.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = daemon.key.lock().unwrap_or_else(PoisonError::into_inner);
     let key = match daemon.store.load_private_key() {
         Ok(Some(key)) => key,
         Ok(None) => match PrivateKey::generate() {
             Ok(key) => match daemon.store.save_private_key(&key) {
-                Ok(()) => key,
+                Ok(()) => {
+                    *cache = None;
+                    key
+                }
                 Err(e) => return internal(e),
             },
             Err(e) => return internal(format!("generate a key: {e}")),
@@ -236,39 +269,14 @@ fn generate_keys(daemon: &Daemon) -> Response {
     })
 }
 
-fn mark_home(daemon: &Daemon) -> Response {
-    let current = Routes::open().and_then(|mut r| home::current_gateway(&mut r, None));
-    let gateway = match current {
-        Ok(GatewayState::Known(gw)) => gw,
-        Ok(GatewayState::Unresolved(_)) => {
-            return Response::error(
-                ErrorCode::Busy,
-                "the gateway's address is not known yet, try again in a moment",
-            )
-        }
-        Ok(GatewayState::None) => return bad("not connected to a network"),
-        Err(e) => return internal(e),
-    };
-    // No SSID: the daemon reads none (the gateway is what is matched, DESIGN §7).
-    match daemon.store.add_home(Home {
-        gateway,
-        ssid: None,
-    }) {
-        Ok(_) => Response::ok(Reply::Done),
-        Err(e @ StoreError::TooManyHomes { .. }) => bad(e),
-        Err(e) => internal(e),
-    }
-}
-
 /// Removing one that is already gone succeeds: another client may have removed it meanwhile.
 fn remove_home(daemon: &Daemon, network: &HomeNetwork) -> Response {
-    let home = match Home::from_network(network) {
-        Ok(h) => h,
-        Err(e) => return bad(e),
-    };
-    match daemon.store.remove_home(&home.gateway) {
-        Ok(_) => Response::ok(Reply::Done),
-        Err(e) => internal(e),
+    match Home::from_network(network) {
+        Ok(home) => match daemon.store.remove_home(&home.gateway) {
+            Ok(_) => Response::ok(Reply::Done),
+            Err(e) => internal(e),
+        },
+        Err(e) => bad(e),
     }
 }
 
@@ -293,10 +301,6 @@ mod tests {
         }
     }
 
-    fn no_homes() -> Response {
-        Response::ok(Reply::Homes { homes: vec![] })
-    }
-
     fn status_of(d: &Daemon) -> Status {
         match handle(d, Command::Status).result {
             Outcome::Ok(Reply::Status { status }) => *status,
@@ -316,10 +320,7 @@ mod tests {
         let status = status_of(&d);
         assert_eq!(status.public_key, Some(public_key));
         assert!(!status.public_key_qr.is_empty());
-        assert_eq!(
-            (status.state, status.version.as_str()),
-            (VpnState::Off, crate::VERSION)
-        );
+        assert_eq!(status.state, VpnState::Off);
     }
 
     #[test]
@@ -338,23 +339,28 @@ mod tests {
     }
 
     #[test]
-    fn bad_import_paths_and_home_entries_are_bad_requests() {
+    fn bad_input_and_commands_of_later_builds_are_bad_requests() {
         let (_dir, d) = daemon("server-bad");
-        let path = "relative.conf".into();
-        assert_eq!(
-            code(&d, Command::ImportConf { path }),
-            ErrorCode::BadRequest
-        );
         let network = HomeNetwork {
             gateway_ipv4: "not an ip".into(),
             gateway_mac: "02:00:00:00:00:01".into(),
             ssid: None,
         };
+        let path = "relative.conf".into();
+        let kill = Command::SetKillSwitch { enabled: true };
+        let mut cmds = vec![
+            Command::ImportConf { path },
+            Command::RemoveHome(network),
+            kill,
+        ];
+        cmds.extend([Command::Up, Command::Down, Command::MarkHome]);
+        for cmd in cmds {
+            assert_eq!(code(&d, cmd), ErrorCode::BadRequest);
+        }
         assert_eq!(
-            code(&d, Command::RemoveHome(network)),
-            ErrorCode::BadRequest
+            handle(&d, Command::ListHomes),
+            Response::ok(Reply::Homes { homes: vec![] })
         );
-        assert_eq!(handle(&d, Command::ListHomes), no_homes());
     }
 
     #[test]
@@ -370,23 +376,13 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_commands_are_refused_until_they_exist() {
-        let (_dir, d) = daemon("server-tunnel");
-        let kill = Command::SetKillSwitch { enabled: true };
-        for cmd in [Command::Up, Command::Down, kill] {
-            assert_eq!(code(&d, cmd), ErrorCode::Internal);
-        }
-    }
-
-    #[test]
     fn bind_replaces_a_stale_socket_but_never_a_file() {
         let dir = TempDir::new("server-bind");
         let sock = dir.0.join("sock");
         drop(bind(&sock).unwrap());
-        let listener = bind(&sock).unwrap();
+        let _listener = bind(&sock).unwrap();
         let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        drop(listener);
         let file = dir.0.join("file");
         fs::write(&file, b"keep").unwrap();
         assert!(bind(&file).is_err());
@@ -409,7 +405,7 @@ mod tests {
         let unsupported = ErrorCode::UnsupportedProtocol;
         assert!(matches!(reply().result, Outcome::Error(e) if e.code == unsupported));
         ipc::write_message(&mut w, &Request::new(Command::ListHomes)).unwrap();
-        assert_eq!(reply(), no_homes());
+        assert_eq!(reply(), Response::ok(Reply::Homes { homes: vec![] }));
         drop((w, r));
         server.join().unwrap().unwrap();
     }

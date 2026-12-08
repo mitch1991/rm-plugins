@@ -33,16 +33,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open_default()?;
     // Held (and locked) for the daemon's lifetime, so a second instance fails here instead of racing this one.
     let mut journal = Journal::open(Path::new(JOURNAL_PATH))?;
-    let (held, fault) = match recover(&mut journal) {
-        Ok(held) => (held, None),
-        Err(e) => {
+    let (held, fault) = recover(&mut journal).map_or_else(
+        |e| {
             eprintln!("start-up recovery: {e}");
-            (false, Some(format!("cleanup after a crash failed: {e}")))
-        }
-    };
+            // Kill switch routes of the crashed daemon may remain, and the status cannot tell: say so.
+            let hint = "routes left by it may block traffic until a reboot";
+            (
+                false,
+                Some(format!("cleanup after a crash failed: {e}; {hint}")),
+            )
+        },
+        |held| (held, None),
+    );
     let listener = server::bind(Path::new(SOCKET_PATH))?;
-    server::serve(listener, Arc::new(Daemon::new(store, held, fault)))?;
-    Ok(())
+    server::serve(listener, Arc::new(Daemon::new(store, held, fault)))
 }
 
 /// [`teardown::recover`] against the real system. Without the `wireguard` module (`ENOENT`) no `wg0` can exist.
