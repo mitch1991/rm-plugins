@@ -183,13 +183,13 @@ fn link(ifindex: u32) -> Result<i32, &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dbus::tests::{error_reply, fake_bus, ok_reply, reply};
     use crate::dbus::Reader;
     use std::os::unix::net::UnixStream;
 
-    fn resolved(
+    pub(crate) fn resolved(
         answer: impl FnMut(&str, u32, &[u8]) -> Vec<u8> + Send + 'static,
     ) -> (Resolved, impl FnOnce() -> Vec<String>) {
         let (client, server) = UnixStream::pair().unwrap();
@@ -272,7 +272,7 @@ mod tests {
     }
 
     /// The reply body resolved sends: `a(iiay)st` with the given `(family, address)` entries.
-    fn addresses_body(entries: &[(i32, &[u8])]) -> Vec<u8> {
+    pub(crate) fn addresses_body(entries: &[(i32, &[u8])]) -> Vec<u8> {
         let mut w = Writer::default();
         w.array(8, |w| {
             for (family, bytes) in entries {
