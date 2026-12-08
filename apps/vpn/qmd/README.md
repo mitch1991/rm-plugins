@@ -30,6 +30,7 @@ because the tile uses that version's xochitl types; T18 installs each version's 
 | `rm-vpn.qmd` | `/home/root/xovi/exthome/qt-resource-rebuilder/rm-vpn-3.29.1.0.qmd` |
 | `VpnTile.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml` |
 | `VpnSettings.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnSettings.qml` |
+| `VpnFormat.js` (used by both) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnFormat.js` |
 
 The tile is loaded from disk instead of being inlined in the patch: if `VpnTile.qml` or `rm-vpn.so` is missing, the
 Loader only logs an error and the stock panel keeps working. Importing `com.rmvpn` in the patch would break the whole
@@ -52,3 +53,16 @@ after each change, with the QML carved from that version's `xochitl`:
 `<qml root>` holds the files at `qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml` and
 `qml/device/view/settings/Settings.qml`. The output must report `1 diff(s) applied` for each; with any other
 `--version` nothing is written.
+
+The Settings code is inlined into xochitl's `Settings.qml`, so a name that does not resolve there breaks the whole
+Settings view, not just the VPN tab. `qmlformat` only checks the syntax, so for each new software version also check
+in that version's `Settings.qml`:
+
+- `import ark.tokens as ArkTokens` and `import ark.controls as ArkControls` are there.
+- `showLabels` is a root property, used by the stock Back item in `settingsColumn`.
+- `sidebarTimer`, `settingsSidebar`, `settingsColumn`, `settingsRepeater` and `payloadLoader` are ids in the file.
+- `_selectedPage` is a `property int`, `onOpened` sets it straight from the `index` argument, and the
+  `payloadLoader` switch returns `null` for an unknown page.
+- `1000` is not a `SettingsModel.SettingsPage` value.
+
+CI job `qmd-test` checks that the page number in `rm-vpn.qmd` and in `VpnTile.qml` match.

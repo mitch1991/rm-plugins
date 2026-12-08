@@ -12,6 +12,7 @@ TestCase {
     when: windowShown
 
     readonly property string key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="
+    readonly property string otherKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAI="
 
     Component {
         id: pageComponent
@@ -40,6 +41,12 @@ TestCase {
         compare(page.vpn.pollIntervalMs, 0);
         page.visible = true;
         compare(page.vpn.calls, ["refresh", "refresh"]);
+        // A hidden window stops the polling although the page itself stays visible.
+        testCase.Window.window.visible = false;
+        verify(page.visible);
+        compare(page.vpn.pollIntervalMs, 0);
+        testCase.Window.window.visible = true;
+        compare(page.vpn.pollIntervalMs, 5000);
     }
 
     function test_status() {
@@ -53,6 +60,16 @@ TestCase {
         page.vpn.state = "off";
         verify(!findChild(page, "rmVpnHandshake").visible);
         verify(!findChild(page, "rmVpnTraffic").visible);
+    }
+
+    function test_handshake_age_like_the_tile() {
+        const page = makePage({ state: "on", lastHandshakeSecs: 7300 });
+        compare(textOf(page, "rmVpnHandshake"), "Last handshake: 2 h ago");
+    }
+
+    function test_missing_profile_does_not_break_the_server_line() {
+        const page = makePage({ hasProfile: true, profile: null });
+        compare(textOf(page, "rmVpnServer"), "Server: ");
     }
 
     function test_error_state_shows_reason() {
@@ -80,6 +97,28 @@ TestCase {
         mouseClick(button);
         compare(page.vpn.calls, ["generateKeys"]);
         verify(!findChild(page, "rmVpnReplaceWarning").visible);
+    }
+
+    function test_replace_confirmation_is_disarmed_data() {
+        return [
+            { tag: "key changed", disarm: page => { page.vpn.publicKey = testCase.otherKey; } },
+            { tag: "page hidden", disarm: page => { page.visible = false; page.visible = true; } },
+            { tag: "daemon gone", disarm: page => { page.vpn.state = "unavailable"; page.vpn.state = "off"; } },
+            { tag: "timeout", disarm: page => { wait(5500); } },
+        ];
+    }
+
+    function test_replace_confirmation_is_disarmed(data) {
+        const page = makePage({ publicKey: key });
+        const button = findChild(page, "rmVpnGenerateKeys");
+        mouseClick(button);
+        verify(findChild(page, "rmVpnReplaceWarning").visible);
+        data.disarm(page);
+        verify(!findChild(page, "rmVpnReplaceWarning").visible);
+        page.vpn.calls = [];
+        mouseClick(button);
+        // The tap only arms it again.
+        compare(page.vpn.calls, []);
     }
 
     function test_failure_shown_until_next_action() {

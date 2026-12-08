@@ -6,6 +6,7 @@ import QtQuick.Window
 import xofm.libs.settings // QuickSettingsToggle
 import ark.controls as ArkControls
 import com.rmvpn 1.0
+import "VpnFormat.js" as Format
 
 RowLayout {
     id: tile
@@ -26,14 +27,6 @@ RowLayout {
     readonly property bool available: vpn.state !== "unavailable"
     readonly property bool canToggle: available && vpn.hasProfile
 
-    function ageText(secs) {
-        if (secs < 60)
-            return qsTr("%1 s").arg(secs);
-        if (secs < 3600)
-            return qsTr("%1 min").arg(Math.floor(secs / 60));
-        return qsTr("%1 h").arg(Math.floor(secs / 3600));
-    }
-
     function statusText() {
         if (failure !== "")
             return failure;
@@ -46,7 +39,7 @@ RowLayout {
             return qsTr("VPN connecting…");
         case "on":
             return vpn.lastHandshakeSecs >= 0
-                ? qsTr("VPN on · handshake %1 ago").arg(ageText(vpn.lastHandshakeSecs))
+                ? qsTr("VPN on · handshake %1 ago").arg(Format.ageText(vpn.lastHandshakeSecs))
                 : qsTr("VPN on");
         case "error":
             return vpn.reason !== "" ? qsTr("VPN error: %1").arg(vpn.reason) : qsTr("VPN error");

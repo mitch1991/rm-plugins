@@ -5,6 +5,7 @@ import QtQuick.Layouts
 import QtQuick.Window
 import ark.controls as ArkControls
 import com.rmvpn 1.0
+import "VpnFormat.js" as Format
 
 Flickable {
     id: page
@@ -17,17 +18,14 @@ Flickable {
     // Message of the last failed command, shown until the next action.
     property string failure: ""
     // Replacing a key pair locks the tablet out until the server's peer entry is updated, so it takes a second tap.
+    // The first tap only arms it for a few seconds, and only for the key and page that were shown then.
     property bool confirmReplaceKeys: false
 
     readonly property bool available: vpn.state !== "unavailable"
-
-    function bytesText(n) {
-        if (n < 1024)
-            return qsTr("%1 B").arg(n);
-        if (n < 1048576)
-            return qsTr("%1 KiB").arg((n / 1024).toFixed(1));
-        return qsTr("%1 MiB").arg((n / 1048576).toFixed(1));
-    }
+    // A page property, so the key changing (RmVpn only has one `changed` signal) can disarm the confirmation.
+    readonly property string shownKey: vpn.publicKey
+    onShownKeyChanged: confirmReplaceKeys = false
+    onAvailableChanged: if (!available) confirmReplaceKeys = false
 
     function stateText() {
         switch (vpn.state) {
@@ -48,6 +46,7 @@ Flickable {
         failure = "";
         if (vpn.publicKey !== "" && !confirmReplaceKeys) {
             confirmReplaceKeys = true;
+            disarmTimer.restart();
             return;
         }
         confirmReplaceKeys = false;
@@ -59,10 +58,21 @@ Flickable {
     clip: true
 
     property bool completed: false
-    onShownChanged: if (shown && completed) vpn.refresh()
+    onShownChanged: {
+        if (!shown)
+            confirmReplaceKeys = false;
+        else if (completed)
+            vpn.refresh();
+    }
     Component.onCompleted: {
         completed = true;
         vpn.refresh();
+    }
+
+    Timer {
+        id: disarmTimer
+        interval: 5000
+        onTriggered: page.confirmReplaceKeys = false
     }
 
     Connections {
@@ -105,19 +115,20 @@ Flickable {
         ArkControls.Label {
             objectName: "rmVpnServer"
             visible: page.vpn.hasProfile
-            text: qsTr("Server: %1").arg(page.vpn.profile.endpoint ?? "")
+            text: qsTr("Server: %1").arg(page.vpn.profile?.endpoint ?? "")
         }
         ArkControls.Label {
             objectName: "rmVpnHandshake"
             visible: page.vpn.state === "on" || page.vpn.state === "error"
             text: page.vpn.lastHandshakeSecs >= 0
-                ? qsTr("Last handshake: %1 s ago").arg(page.vpn.lastHandshakeSecs)
+                ? qsTr("Last handshake: %1 ago").arg(Format.ageText(page.vpn.lastHandshakeSecs))
                 : qsTr("No handshake yet")
         }
         ArkControls.Label {
             objectName: "rmVpnTraffic"
             visible: page.vpn.state === "on" || page.vpn.state === "error"
-            text: qsTr("Received %1 · sent %2").arg(page.bytesText(page.vpn.rxBytes)).arg(page.bytesText(page.vpn.txBytes))
+            text: qsTr("Received %1 · sent %2").arg(Format.bytesText(page.vpn.rxBytes))
+                .arg(Format.bytesText(page.vpn.txBytes))
         }
         // Information only: being at home never changes the VPN state (DESIGN §7).
         ArkControls.Label {

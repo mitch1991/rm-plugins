@@ -1,4 +1,5 @@
-// Test double of rm-vpn.so's RmVpn (apps/vpn/xovi-ext/RmVpn.h): the same properties, records the commands.
+// Test double of rm-vpn.so's RmVpn (apps/vpn/xovi-ext/RmVpn.h): the properties and methods the QML uses, same names;
+// records the commands.
 import QtQuick
 
 QtObject {
