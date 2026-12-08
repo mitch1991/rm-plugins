@@ -146,7 +146,8 @@ void RmVpn::listHomes()
         }
         const QJsonValue homes = r.args.value(QStringLiteral("homes"));
         if (r.type != QLatin1String("homes") || !homes.isArray()) {
-            fail(RmVpnProtocol::ClientError::Malformed, QStringLiteral("unexpected reply to list_homes"));
+            fail(QStringLiteral("list_homes"), RmVpnProtocol::ClientError::Malformed,
+                 QStringLiteral("unexpected reply to list_homes"));
             return;
         }
         m_homes = homes.toArray().toVariantList();
@@ -175,7 +176,7 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
     // Too long for the daemon to accept (for example a huge profile field). The daemon is not at fault, so the
     // state stays as it is; only the command fails.
     if (payload.isEmpty()) {
-        fail(RmVpnProtocol::ClientError::TooLong, QStringLiteral("the request is too long for the VPN service"));
+        fail(type, RmVpnProtocol::ClientError::TooLong, QStringLiteral("the request is too long for the VPN service"));
         if (onFail) {
             onFail();
         }
@@ -187,7 +188,7 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
     auto done = std::make_shared<bool>(false);
 
     // Runs once: the first of reply, error, timeout or disconnect wins.
-    auto finish = [this, socket, done, onOk, onFail](const RmVpnProtocol::Result &r) {
+    auto finish = [this, type, socket, done, onOk, onFail](const RmVpnProtocol::Result &r) {
         if (*done) {
             return;
         }
@@ -198,7 +199,7 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
             if (r.isClientError()) {
                 setUnavailable(r.errorMessage);
             }
-            fail(r.errorCode, r.errorMessage);
+            fail(type, r.errorCode, r.errorMessage);
             if (onFail) {
                 onFail();
             }
@@ -238,9 +239,9 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
     socket->connectToServer(m_socketPath);
 }
 
-void RmVpn::fail(const QString &code, const QString &message)
+void RmVpn::fail(const QString &type, const QString &code, const QString &message)
 {
-    emit commandFailed(code, message);
+    emit commandFailed(code, message, type);
 }
 
 void RmVpn::setUnavailable(const QString &message)

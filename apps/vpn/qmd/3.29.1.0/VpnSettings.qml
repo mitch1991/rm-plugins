@@ -33,12 +33,22 @@ Flickable {
     property string notice: ""
     property bool savePending: false
     // A keepalive change in flight; kept apart from `savePending` so its reply does not clear the form's key field.
+    // Save and the keepalive toggle are off while either is pending, so at most one set_profile is in flight and
+    // its reply belongs to whichever flag is set.
     property bool keepalivePending: false
     // DESIGN §5.2: off by default, 25 s when on.
     readonly property int keepaliveSecs: 25
+    // The keepalive last sent (0 = off), shown and used by Save until a status reply brings a changed profile
+    // (`keepaliveFor` is the profile it was sent from), so Save run before that does not undo it.
+    property var keepaliveSent: null
+    property string keepaliveFor: ""
+    readonly property int keepaliveValue: keepaliveSent ?? vpn.profile?.persistent_keepalive ?? 0
+    // Kill switch value just requested, shown until the status reports it (the daemon refreshes after the command).
+    property var killSwitchSent: null
+    readonly property bool killSwitchShown: killSwitchSent ?? vpn.killSwitch
     // Where the release installs the CLI (DESIGN §9, next to rm-vpnd).
     readonly property string cliPath: "/home/root/rm-plugins/vpn/bin/rm-vpn"
-    readonly property bool keepaliveOn: (vpn.profile?.persistent_keepalive ?? 0) > 0
+    readonly property bool keepaliveOn: keepaliveValue > 0
     // The next save removes the saved pre-shared key; an empty field keeps it (the daemon never sends it back).
     property bool removePsk: false
     // The saved profile the removal was chosen for: another client saving meanwhile disarms it, so a later save does
@@ -60,7 +70,12 @@ Flickable {
     readonly property string shownKey: vpn.publicKey
     onShownKeyChanged: confirmReplaceKeys = false
     // A save the daemon never answered (it went away) must not leave the button on "Saving…".
-    onAvailableChanged: if (!available) confirmReplaceKeys = savePending = keepalivePending = false
+    onAvailableChanged: {
+        if (available)
+            return;
+        confirmReplaceKeys = savePending = keepalivePending = false;
+        keepaliveSent = killSwitchSent = null;
+    }
     readonly property bool formValid: endpointField.error === "" && serverKeyField.error === ""
         && pskField.error === "" && addressesField.error === "" && dnsField.error === "" && mtuField.error === ""
 
@@ -159,9 +174,22 @@ Flickable {
         testUp = false;
     }
 
+    // The profile a pending PSK removal was chosen for. The keepalive is left out: changing it on this page keeps
+    // the same server and key, so it must not cancel the removal.
+    function pskContext() {
+        return JSON.stringify(Object.assign({}, vpn.profile, { persistent_keepalive: null }));
+    }
+
     function toggleRemovePsk() {
         removePsk = !removePsk;
-        removePskFor = JSON.stringify(vpn.profile);
+        removePskFor = pskContext();
+    }
+
+    function setKillSwitch(on) {
+        failure = "";
+        notice = "";
+        killSwitchSent = on;
+        vpn.setKillSwitch(on);
     }
 
     function save() {
@@ -179,7 +207,7 @@ Flickable {
             dns: Validate.splitList(dnsField.text),
             mtu: mtuField.text.trim(),
             // The form has no keepalive field; leaving it out would turn it off.
-            persistent_keepalive: vpn.profile?.persistent_keepalive ?? ""
+            persistent_keepalive: keepaliveOn ? String(keepaliveValue) : ""
         });
     }
 
@@ -192,13 +220,16 @@ Flickable {
         if (!vpn.hasProfile || !p)
             return;
         keepalivePending = true;
+        keepaliveSent = on ? keepaliveSecs : 0;
+        keepaliveFor = JSON.stringify(p);
+        // Text like the form's fields, so both saves send the same types.
         vpn.setProfile({
             endpoint: p.endpoint,
             server_public_key: p.server_public_key,
             addresses: p.addresses ?? [],
             dns: p.dns ?? [],
-            mtu: p.mtu ?? "",
-            persistent_keepalive: on ? keepaliveSecs : ""
+            mtu: p.mtu != null ? String(p.mtu) : "",
+            persistent_keepalive: on ? String(keepaliveSecs) : ""
         });
     }
 
@@ -237,19 +268,32 @@ Flickable {
 
     Connections {
         target: page.vpn
-        function onCommandFailed(code, message) {
-            page.savePending = page.keepalivePending = false;
+        // `type` names the failed request: a failed status poll must not end a save whose reply is still due.
+        function onCommandFailed(code, message, type) {
+            if (type === "set_profile") {
+                if (page.keepalivePending)
+                    page.keepaliveSent = null;
+                page.savePending = page.keepalivePending = false;
+            } else if (type === "set_kill_switch") {
+                page.killSwitchSent = null;
+            }
             page.failure = message !== "" ? message : code;
-            // The signal names no command, so before `up` is acknowledged any failure (a status poll too) ends the
-            // test; `testStarted` stays set, so an `up` that still succeeds is taken down when acknowledged.
+            // Before `up` is acknowledged any failure ends the test (a failed status poll means the daemon cannot be
+            // reached either); `testStarted` stays set, so an `up` that still succeeds is taken down when acknowledged.
             if (page.testing && !page.testUp)
                 page.finishTest(qsTr("Failed: %1").arg(page.failure));
         }
         function onChanged() {
             page.checkTest();
             page.loadForm();
-            if (page.removePsk && JSON.stringify(page.vpn.profile) !== page.removePskFor)
+            if (page.removePsk && page.pskContext() !== page.removePskFor)
                 page.removePsk = false;
+            // A poll answered before the change still shows the old profile, so only a changed one ends it.
+            if (page.keepaliveSent !== null && !page.keepalivePending
+                    && JSON.stringify(page.vpn.profile) !== page.keepaliveFor)
+                page.keepaliveSent = null;
+            if (page.killSwitchSent === page.vpn.killSwitch)
+                page.killSwitchSent = null;
         }
         // Only the reply to set_profile ends a save: a status poll in flight may answer first.
         function onCommandSucceeded(type) {
@@ -259,6 +303,8 @@ Flickable {
                 if (!page.testing)
                     page.finishTest(page.testResult);
             }
+            if (type === "set_kill_switch")
+                page.notice = page.killSwitchShown ? qsTr("Kill switch turned on") : qsTr("Kill switch turned off");
             if (type === "set_profile" && page.keepalivePending) {
                 page.keepalivePending = false;
                 page.notice = qsTr("Keepalive saved");
@@ -428,7 +474,7 @@ Flickable {
         ArkControls.Button {
             objectName: "rmVpnRemovePsk"
             visible: page.hasSavedPsk && pskField.text === ""
-            enabled: page.available && !page.savePending
+            enabled: page.available && !page.savePending && !page.keepalivePending
             text: page.removePsk ? qsTr("Keep pre-shared key") : qsTr("Remove pre-shared key")
             onClicked: page.toggleRemovePsk()
         }
@@ -538,19 +584,16 @@ Flickable {
             objectName: "rmVpnKillSwitch"
             Layout.fillWidth: true
             wrapMode: Text.Wrap
-            text: (page.vpn.killSwitch ? qsTr("Kill switch: on.") : qsTr("Kill switch: off.")) + " "
+            text: (page.killSwitchShown ? qsTr("Kill switch: on.") : qsTr("Kill switch: off.")) + " "
                 + qsTr("When on, traffic is blocked instead of leaving outside the tunnel if the tunnel fails. Only active "
                 + "while the VPN is on; USB is never blocked.")
         }
         ArkControls.Button {
             objectName: "rmVpnToggleKillSwitch"
-            enabled: page.available
-            text: page.vpn.killSwitch ? qsTr("Turn kill switch off") : qsTr("Turn kill switch on")
-            onClicked: {
-                page.failure = "";
-                page.notice = "";
-                page.vpn.setKillSwitch(!page.vpn.killSwitch);
-            }
+            // Off until the status shows the requested value, so a second tap toggles instead of resending it.
+            enabled: page.available && page.killSwitchSent === null
+            text: page.killSwitchShown ? qsTr("Turn kill switch off") : qsTr("Turn kill switch on")
+            onClicked: page.setKillSwitch(!page.killSwitchShown)
         }
         ArkControls.Label {
             objectName: "rmVpnKeepalive"
@@ -558,12 +601,13 @@ Flickable {
             wrapMode: Text.Wrap
             text: page.keepaliveOn
                 ? qsTr("Keepalive: every %1 s. Keeps the tunnel open behind NAT; uses more battery.")
-                    .arg(page.vpn.profile.persistent_keepalive)
+                    .arg(page.keepaliveValue)
                 : qsTr("Keepalive: off. Turn it on if the tunnel stops working after the tablet has been idle.")
         }
         ArkControls.Button {
             objectName: "rmVpnToggleKeepalive"
             enabled: page.available && page.vpn.hasProfile && !page.savePending && !page.keepalivePending
+                && page.keepaliveSent === null
             text: page.keepaliveOn ? qsTr("Turn keepalive off") : qsTr("Turn keepalive on (%1 s)").arg(page.keepaliveSecs)
             onClicked: page.setKeepalive(!page.keepaliveOn)
         }

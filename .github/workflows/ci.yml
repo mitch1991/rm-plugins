@@ -204,6 +204,23 @@ jobs:
           tile_page=$(sed -n 's/.*settings\/window\/main", { index: \([0-9]*\) }.*/\1/p' apps/vpn/qmd/3.29.1.0/VpnTile.qml)
           echo "patch: $patch_page, tile: $tile_page"
           [ -n "$patch_page" ] && [ "$patch_page" = "$tile_page" ]
+      - name: RmVpn test double matches RmVpn.h
+        # The QML tests run against a stub; a name it has but rm-vpn.so lacks would only fail on the device.
+        run: |
+          stub=apps/vpn/qmd/tests/stubs/com/rmvpn/RmVpn.qml
+          header=apps/vpn/xovi-ext/RmVpn.h
+          missing=0
+          for name in $(sed -n 's/^ *function \([a-zA-Z]*\)(.*/\1/p' "$stub"); do
+            grep -q "Q_INVOKABLE .* $name(" "$header" || { echo "method $name not in $header"; missing=1; }
+          done
+          # `calls` and `sentProfile` are the stub's own records.
+          for name in $(sed -n 's/^ *property [a-z]* \([a-zA-Z]*\):.*/\1/p' "$stub" | grep -vx 'calls\|sentProfile'); do
+            grep -q "Q_PROPERTY(.* $name READ" "$header" || { echo "property $name not in $header"; missing=1; }
+          done
+          for name in $(sed -n 's/^ *signal \([a-zA-Z]*\)(.*/\1/p' "$stub"); do
+            grep -q "void $name(" "$header" || { echo "signal $name not in $header"; missing=1; }
+          done
+          exit "$missing"
       - name: qmltestrunner
         run: |
           set -o pipefail
@@ -216,7 +233,7 @@ jobs:
                 qml6-module-qtquick-window qml6-module-qtqml-workerscript &&
               /usr/lib/qt6/bin/qmltestrunner -import tests/stubs -input tests' | tee "$RUNNER_TEMP/qmd-test.log"
           # Fails if the tests were not found or the count changed without updating this line.
-          grep -q 'Totals: 102 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
+          grep -q 'Totals: 104 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.

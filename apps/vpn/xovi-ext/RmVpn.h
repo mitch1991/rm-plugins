@@ -76,8 +76,9 @@ signals:
     void homesChanged();
     void pollIntervalMsChanged();
     // A command failed. `code` is the daemon's error code ("no_profile", "kernel_not_supported", ...) or one of
-    // RmVpnProtocol::ClientError ("client:unreachable", "client:too_long", ...).
-    void commandFailed(const QString &code, const QString &message);
+    // RmVpnProtocol::ClientError ("client:unreachable", "client:too_long", ...). `type` is the request that failed
+    // ("status", "set_profile", ...), so a page can tell a failed poll from a failed command.
+    void commandFailed(const QString &code, const QString &message, const QString &type);
     // The daemon accepted a command ("set_profile", "generate_keys", ...); `changed` also fires for every status poll.
     void commandSucceeded(const QString &type);
 
@@ -88,7 +89,7 @@ private:
     // commandFailed.
     void send(const QString &type, const QJsonObject &args, Handler onOk, std::function<void()> onFail = {});
     void command(const QString &type, const QJsonObject &args = QJsonObject());
-    void fail(const QString &code, const QString &message);
+    void fail(const QString &type, const QString &code, const QString &message);
     void applyStatus(const QJsonObject &status);
     void setUnavailable(const QString &message);
 

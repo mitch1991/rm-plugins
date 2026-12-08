@@ -19,7 +19,7 @@ QtObject {
     property var sentProfile: null
 
     signal changed()
-    signal commandFailed(string code, string message)
+    signal commandFailed(string code, string message, string type)
     signal commandSucceeded(string type)
 
     function refresh() { calls.push("refresh"); }
