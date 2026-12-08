@@ -107,10 +107,15 @@ TestCase {
         compare(qr.module, 32);
         tryCompare(qr, "width", 11 * 32);
         compare(qr.height, qr.width);
-        const dark = qr.children.filter(c => c.row !== undefined && c.visible);
-        compare(dark.length, 6);
-        compare([dark[0].x, dark[0].y, dark[0].width], [4 * 32, 4 * 32, 32]);
-        compare([dark[2].x, dark[2].y], [5 * 32, 5 * 32]);
+        compare(qr.darkRuns(), [[4, 4, 1], [6, 4, 1], [5, 5, 1], [4, 6, 3]]);
+        // Pixels are not compared: in qmltestrunner grabImage of this nested item comes out offset by the margin.
+        tryVerify(() => qr.available);
+        // A status poll with the same rows does not repaint.
+        const spy = createTemporaryQmlObject("import QtTest; SignalSpy { signalName: \"matrixChanged\" }", testCase);
+        spy.target = qr;
+        page.vpn.publicKeyQr = ["101", "010", "111"];
+        page.vpn.changed();
+        compare(spy.count, 0);
         page.vpn.publicKey = "";
         verify(!qr.visible);
     }

@@ -2,7 +2,6 @@
 
 #include <QJsonArray>
 #include <QLocalSocket>
-#include <QRegularExpression>
 #include <memory>
 
 namespace {
@@ -252,14 +251,22 @@ void RmVpn::setUnavailable(const QString &message)
     emit changed();
 }
 
-// The QR matrix, or an empty list unless it is square and only '0' / '1'.
+// The QR matrix, or an empty list unless it has a QR code's shape: a side of 21 + 4k modules (21..177), every row
+// that long, only '0' / '1'. Also bounds what the page draws.
 static QStringList qrRows(const QJsonArray &rows)
 {
+    const qsizetype side = rows.size();
+    if (side < 21 || side > 177 || (side - 21) % 4 != 0)
+        return {};
     QStringList out;
     for (const QJsonValue &row : rows) {
         const QString text = row.toString();
-        if (text.size() != rows.size() || text.contains(QRegularExpression(QStringLiteral("[^01]"))))
+        if (text.size() != side)
             return {};
+        for (const QChar c : text) {
+            if (c != u'0' && c != u'1')
+                return {};
+        }
         out.append(text);
     }
     return out;

@@ -15,6 +15,13 @@ class RmVpnTest : public QObject
     // Every request, in order: a command is followed by a status refresh.
     QList<QByteArray> requests;
 
+    // A JSON list of `side` rows of `side` dark modules.
+    static QByteArray qrJson(int side)
+    {
+        QByteArrayList rows(side, '"' + QByteArray(side, '1') + '"');
+        return '[' + rows.join(',') + ']';
+    }
+
     void serve()
     {
         connect(&server, &QLocalServer::newConnection, this, [this] {
@@ -45,7 +52,7 @@ private slots:
         reply = R"({"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"on","reason":null,)"
                 R"("profile":{"endpoint":"vpn.example.com:51820"},"public_key":"PUB","last_handshake_secs":12,)"
                 R"("rx_bytes":100,"tx_bytes":200,"home_network":true,"kill_switch":false,)"
-                R"("public_key_qr":["10","01"],"version":"0.1.0"}}}}})"
+                R"("public_key_qr":)" + qrJson(21) + R"(,"version":"0.1.0"}}}}})"
                 "\n";
         RmVpn vpn;
         vpn.setSocketPath(server.fullServerName());
@@ -59,7 +66,8 @@ private slots:
         QCOMPARE(vpn.lastHandshakeSecs(), 12);
         QCOMPARE(vpn.rxBytes(), 100);
         QVERIFY(vpn.homeNetwork());
-        QCOMPARE(vpn.publicKeyQr(), QStringList({"10", "01"}));
+        QCOMPARE(vpn.publicKeyQr().size(), 21);
+        QCOMPARE(vpn.publicKeyQr().first(), QString(21, u'1'));
         QCOMPARE(vpn.version(), QStringLiteral("0.1.0"));
         QCOMPARE(requests.last(), QByteArray("{\"cmd\":{\"type\":\"status\"},\"v\":1}\n"));
     }
@@ -307,9 +315,13 @@ private slots:
     void badQrMatrixIsDropped_data()
     {
         QTest::addColumn<QByteArray>("qr");
-        QTest::newRow("not square") << QByteArray(R"(["10","01","11"])");
-        QTest::newRow("ragged") << QByteArray(R"(["10","1"])");
-        QTest::newRow("other characters") << QByteArray(R"(["1x","01"])");
+        QTest::newRow("too small") << QByteArray(R"(["10","01"])");
+        QTest::newRow("not a QR size") << qrJson(23);
+        QTest::newRow("too large") << qrJson(181);
+        QByteArray ragged = qrJson(21);
+        ragged.replace("\"111111111111111111111\"]", "\"11111111111111111111\"]");
+        QTest::newRow("ragged") << ragged;
+        QTest::newRow("other characters") << QByteArray(qrJson(21)).replace("\"1", "\"x");
         QTest::newRow("not strings") << QByteArray(R"([1,0])");
         QTest::newRow("not a list") << QByteArray(R"("10")");
     }

@@ -162,13 +162,16 @@ pub struct Status {
     pub public_key: Option<String>,
     /// QR code of `public_key` as rows of `'1'` (dark) and `'0'` (light) modules without the quiet zone; empty when
     /// there is no key. In the status rather than its own request so it can never disagree with `public_key`.
+    /// Defaults (like `version`) so a client can still read the status of a daemon older than these fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub public_key_qr: Vec<String>,
     pub last_handshake_secs: Option<u64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub home_network: bool,
     pub kill_switch: bool,
-    /// Version of `rm-vpnd`.
+    /// Version of `rm-vpnd`, empty from a daemon older than this field.
+    #[serde(default)]
     pub version: String,
 }
 
@@ -435,6 +438,16 @@ mod tests {
         let status = r#"{"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"error","reason":"no handshake","profile":null,"public_key":"K","public_key_qr":["10","01"],"last_handshake_secs":180,"rx_bytes":1,"tx_bytes":2,"home_network":false,"kill_switch":true,"version":"0.1.0"}}}}}"#;
         let decoded = decode::<Response>(status.as_bytes()).unwrap();
         assert_eq!(line(&decoded), status);
+        // A daemon older than `public_key_qr` and `version` still decodes, with both empty.
+        let old = status
+            .replace(r#","public_key_qr":["10","01"]"#, "")
+            .replace(r#","version":"0.1.0""#, "");
+        let Outcome::Ok(Reply::Status { status: old }) =
+            decode::<Response>(old.as_bytes()).unwrap().result
+        else {
+            panic!("not a status");
+        };
+        assert!(old.public_key_qr.is_empty() && old.version.is_empty());
         let err = Response::error(ErrorCode::NoProfile, "set up a profile first");
         let err_json = r#"{"v":1,"result":{"error":{"code":"no_profile","message":"set up a profile first"}}}"#;
         assert_eq!(line(&err), err_json);

@@ -181,10 +181,12 @@ in xochitl would let a UI plugin start root commands. **T17f:** the public key a
 QML cannot encode a QR code and a C++ encoder in `rm-vpn.so` would be a second copy of the key logic, so rm-vpnd
 renders it (`qr::rows`, the `qrcode` crate without default features, level M) and sends the module matrix in
 `Status::public_key_qr` next to `Status::version` (`rm_vpnd::VERSION`). In the status rather than a request of its
-own, so it can never show another key than `public_key`; it adds about 1.2 KB to a poll. `rm-vpn.so` drops a matrix
-that is not square `0`/`1` rows, the page draws it black on white with a 4-module quiet zone (8 px modules, ~36 mm),
-and `rm-vpn show-pubkey --qr` and `rm-vpn version` print the same in a terminal. The T13 dispatcher must fill both
-fields (an encoding error is `internal`). T18 must install the CLI as `/home/root/rm-plugins/vpn/bin/rm-vpn`, the path the page shows. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
+own, so it can never show another key than `public_key`; it adds about 1.2 KB to a poll. Both fields default when
+absent, so a newer client still reads an older daemon's status. `rm-vpn.so` and the CLI drop a matrix without a QR
+code's shape (side 21 + 4k up to 177, `0`/`1` rows); the page paints it once per key on a `Canvas`, black on white
+with a 4-module quiet zone (8 px modules, ~36 mm), and `rm-vpn show-pubkey --qr` and `rm-vpn version` print the same
+in a terminal. The T13 dispatcher must fill both fields (an encoding error is `internal`) and cache the matrix next
+to the public key, rebuilding it only after `generate_keys` or `import_conf`, since the tile polls `status` too. T18 must install the CLI as `/home/root/rm-plugins/vpn/bin/rm-vpn`, the path the page shows. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
 and page look right. Also check whether the Settings `Loader` unloads the page when Settings closes: a test connection
 running then cannot send its `down` (rm-vpn.so's request socket goes with the page), so the tunnel it started stays up.
 

@@ -17,7 +17,8 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: rm-vpn <command>
   keygen                       generate the device key pair (keeps an existing one)
-  show-pubkey [--qr]           print the public key to enter on the server (--qr: also as a QR code)
+  show-pubkey [--qr]           print the public key to enter on the server (--qr: also as a QR code, drawn
+                               for a dark terminal background)
   setup --endpoint HOST:PORT --server-key KEY --address CIDR... --dns IP...
         [--mtu N] [--keepalive SECS] [--psk-stdin | --remove-psk]
                                store the profile (a pre-shared key is read from stdin, never from arguments;
@@ -252,20 +253,39 @@ fn print_status(s: &Status) {
         if s.home_network { "yes" } else { "no" }
     );
     println!("kill switch: {}", if s.kill_switch { "on" } else { "off" });
-    println!("daemon: rm-vpnd {}", s.version);
+    println!("daemon: rm-vpnd {}", version_text(&s.version));
+}
+
+/// A daemon older than the `version` field sends none.
+fn version_text(version: &str) -> &str {
+    if version.is_empty() {
+        "unknown (older than this rm-vpn)"
+    } else {
+        version
+    }
 }
 
 /// Two modules per character with half blocks, light modules drawn (terminals are usually light text on dark),
-/// inside a 2-module quiet zone.
-fn qr_text(rows: &[String]) -> String {
+/// inside a 2-module quiet zone. The daemon's matrix is checked like rm-vpn.so does: a QR code side is 21 + 4k
+/// (21..=177) modules, every row that long, only `0` and `1`.
+fn qr_text(rows: &[String]) -> Result<String, String> {
     const QUIET: usize = 2;
-    let width = rows.first().map_or(0, String::len) + 2 * QUIET;
+    let side = rows.len();
+    let valid = (21..=177).contains(&side)
+        && (side - 21).is_multiple_of(4)
+        && rows
+            .iter()
+            .all(|r| r.len() == side && r.bytes().all(|b| b == b'0' || b == b'1'));
+    if !valid {
+        return Err("the daemon sent no valid QR code (update rm-vpnd)".into());
+    }
+    let width = side + 2 * QUIET;
     let blank = "0".repeat(width);
     let pad = "0".repeat(QUIET);
     let mut padded: Vec<String> = vec![blank.clone(); QUIET];
     padded.extend(rows.iter().map(|r| format!("{pad}{r}{pad}")));
     padded.extend(vec![blank.clone(); QUIET + rows.len() % 2]);
-    padded
+    Ok(padded
         .chunks(2)
         .map(|pair| {
             let light = |row: &str, i| row.as_bytes()[i] == b'0';
@@ -279,7 +299,7 @@ fn qr_text(rows: &[String]) -> String {
                 .collect();
             line + "\n"
         })
-        .collect()
+        .collect())
 }
 
 fn systemctl(args: &[&str]) -> Result<(), String> {
@@ -348,7 +368,7 @@ fn run(action: Action) -> Result<(), String> {
             let reply = ask(Command::Status)?;
             show(&reply, true)?;
             match reply {
-                Reply::Status { status } if qr => print!("{}", qr_text(&status.public_key_qr)),
+                Reply::Status { status } if qr => print!("{}", qr_text(&status.public_key_qr)?),
                 _ => {}
             }
             Ok(())
@@ -356,7 +376,7 @@ fn run(action: Action) -> Result<(), String> {
         Action::Version => {
             println!("rm-vpn {}", env!("CARGO_PKG_VERSION"));
             match ask(Command::Status)? {
-                Reply::Status { status } => println!("rm-vpnd {}", status.version),
+                Reply::Status { status } => println!("rm-vpnd {}", version_text(&status.version)),
                 other => return Err(format!("unexpected reply {other:?}")),
             }
             Ok(())
@@ -489,9 +509,28 @@ mod tests {
 
     #[test]
     fn qr_text_pads_a_quiet_zone_and_halves_the_rows() {
-        let rows = ["101".to_owned(), "010".to_owned(), "111".to_owned()];
-        // 3 rows + 2 × 2 quiet + 1 filler = 8 module rows → 4 lines of 7 columns.
-        assert_eq!(qr_text(&rows), "███████\n██▄▀▄██\n██▄▄▄██\n███████\n");
-        assert_eq!(qr_text(&[]), "████\n████\n");
+        // Top row dark, the rest light: 21 rows + 2 × 2 quiet + 1 filler = 26 module rows → 13 lines of 25.
+        let mut rows = vec!["0".repeat(21); 21];
+        rows[0] = "1".repeat(21);
+        let light = format!("{}\n", "█".repeat(25));
+        let top = format!("██{}██\n", "▄".repeat(21));
+        let expected = [light.clone(), top]
+            .into_iter()
+            .chain(vec![light; 11])
+            .collect::<String>();
+        assert_eq!(qr_text(&rows).unwrap(), expected);
+    }
+
+    #[test]
+    fn qr_text_rejects_a_matrix_that_is_no_qr_code() {
+        let square = |n| vec!["0".repeat(n); n];
+        let mut ragged = square(21);
+        ragged[5].pop();
+        let mut other = square(21);
+        other[0] = "2".repeat(21);
+        for bad in [vec![], square(3), square(22), square(181), ragged, other] {
+            assert!(qr_text(&bad).is_err(), "{}", bad.len());
+        }
+        assert!(qr_text(&square(177)).is_ok());
     }
 }
