@@ -1,6 +1,6 @@
-// Settings → VPN page (DESIGN §5.2), loaded by rm-vpn.qmd into xochitl's Settings view: status, key pair and the
-// server/tunnel profile. Secrets typed here only pass through RmVpn.setProfile to rm-vpnd; the page never shows the
-// private or pre-shared key (the daemon does not send them).
+// Settings → VPN page (DESIGN §5.2), loaded by rm-vpn.qmd into xochitl's Settings view: status, key pair, the
+// server/tunnel profile, test connection and home networks. Secrets typed here only pass through RmVpn.setProfile to
+// rm-vpnd; the page never shows the private or pre-shared key (the daemon does not send them).
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Window
@@ -15,8 +15,19 @@ Flickable {
 
     readonly property bool shown: visible && Window.window !== null && Window.window.visible
     property RmVpn vpn: RmVpn {
-        pollIntervalMs: page.shown ? 5000 : 0
+        // A running test polls faster, also when the page was left meanwhile, so it ends (and takes its tunnel down).
+        pollIntervalMs: page.testing ? 1000 : page.shown ? 5000 : 0
     }
+    // Test connection (DESIGN §5.2): `testStarted` means the test sent `up` and owes a `down`; it stays set past the
+    // end of a test until that `down` is sent. `testUp` means the daemon accepted that `up`, before which a status poll
+    // may still show the old state; `testSeenUp` that a poll since showed it connecting or on.
+    property bool testing: false
+    property bool testStarted: false
+    property bool testUp: false
+    property bool testSeenUp: false
+    property string testResult: ""
+    // How long a test waits for the handshake; changed by the tests only.
+    property int testTimeoutMs: 20000
     // Message of the last failed command, shown until the next action.
     property string failure: ""
     property string notice: ""
@@ -88,6 +99,59 @@ Flickable {
         vpn.generateKeys();
     }
 
+    // The daemon reports no DNS lookups, so the result names the DNS servers the tunnel sets.
+    function connectedText() {
+        const dns = (vpn.profile?.dns ?? []).join(", ");
+        const handshake = qsTr("Connected: last handshake %1 ago.").arg(Format.ageText(vpn.lastHandshakeSecs));
+        return dns !== "" ? handshake + " " + qsTr("DNS: %1.").arg(dns) : handshake;
+    }
+
+    function testConnection() {
+        failure = "";
+        notice = "";
+        testResult = "";
+        if (vpn.state === "on" && vpn.lastHandshakeSecs >= 0) {
+            testResult = connectedText();
+            return;
+        }
+        testing = true;
+        testTimer.restart();
+        // Only an off tunnel is brought up. One the user turned on (on, connecting, or error: a stale handshake with
+        // the kill switch still in place) is only watched, so the test never turns it off.
+        testStarted = vpn.state === "off";
+        testUp = !testStarted;
+        testSeenUp = false;
+        if (testStarted)
+            vpn.up();
+    }
+
+    function checkTest() {
+        if (!testing || !testUp)
+            return;
+        if (vpn.state === "on" || vpn.state === "connecting")
+            testSeenUp = true;
+        if (vpn.state === "on" && vpn.lastHandshakeSecs >= 0)
+            finishTest(connectedText());
+        else if (vpn.state === "error")
+            finishTest(vpn.reason !== "" ? qsTr("Failed: %1").arg(vpn.reason) : qsTr("Failed"));
+        // `changed` also fires without a new status, so `off` only counts once the tunnel was seen coming up; the
+        // `down` still goes out (harmless on an off tunnel) in case the daemon is in fact bringing it up.
+        else if (vpn.state === "off" && testSeenUp)
+            finishTest(qsTr("Test stopped: the VPN went off."));
+    }
+
+    function finishTest(text) {
+        testTimer.stop();
+        testing = false;
+        testResult = text;
+        // An `up` not yet accepted could reach the daemon after this `down`; its acknowledgement sends the `down`.
+        if (testStarted && testUp) {
+            vpn.down();
+            testStarted = false;
+        }
+        testUp = false;
+    }
+
     function toggleRemovePsk() {
         removePsk = !removePsk;
         removePskFor = JSON.stringify(vpn.profile);
@@ -118,12 +182,15 @@ Flickable {
     onShownChanged: {
         if (!shown)
             confirmReplaceKeys = false;
-        else if (completed)
+        else if (completed) {
             vpn.refresh();
+            vpn.listHomes();
+        }
     }
     Component.onCompleted: {
         completed = true;
         vpn.refresh();
+        vpn.listHomes();
     }
 
     Timer {
@@ -132,19 +199,38 @@ Flickable {
         onTriggered: page.confirmReplaceKeys = false
     }
 
+    Timer {
+        id: testTimer
+        interval: page.testTimeoutMs
+        onTriggered: page.finishTest((page.vpn.state === "on"
+            ? qsTr("Failed: no handshake with the server within %1 s.")
+            : qsTr("Failed: the tunnel did not come up within %1 s.")).arg(Math.round(page.testTimeoutMs / 1000)))
+    }
+
     Connections {
         target: page.vpn
         function onCommandFailed(code, message) {
             page.savePending = false;
             page.failure = message !== "" ? message : code;
+            // The signal names no command, so before `up` is acknowledged any failure (a status poll too) ends the
+            // test; `testStarted` stays set, so an `up` that still succeeds is taken down when acknowledged.
+            if (page.testing && !page.testUp)
+                page.finishTest(qsTr("Failed: %1").arg(page.failure));
         }
         function onChanged() {
+            page.checkTest();
             page.loadForm();
             if (page.removePsk && JSON.stringify(page.vpn.profile) !== page.removePskFor)
                 page.removePsk = false;
         }
         // Only the reply to set_profile ends a save: a status poll in flight may answer first.
         function onCommandSucceeded(type) {
+            if (type === "up" && page.testStarted) {
+                page.testUp = true;
+                // The test already ended (a failure arrived first): take down what it brought up.
+                if (!page.testing)
+                    page.finishTest(page.testResult);
+            }
             if (type !== "set_profile" || !page.savePending)
                 return;
             page.savePending = false;
@@ -347,6 +433,71 @@ Flickable {
             wrapMode: Text.Wrap
             visible: [endpointField, serverKeyField, addressesField, dnsField].some(f => f.text.trim() === "")
             text: qsTr("Fill in the endpoint, server public key, tablet address and DNS server to save.")
+        }
+
+        // Tests the saved profile, not unsaved edits in the fields above.
+        ArkControls.Button {
+            objectName: "rmVpnTest"
+            enabled: page.available && page.vpn.hasProfile && !page.testing && !page.savePending
+            text: page.testing ? qsTr("Testing…") : qsTr("Test connection")
+            onClicked: page.testConnection()
+        }
+        ArkControls.Label {
+            objectName: "rmVpnTestResult"
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: page.testResult
+            visible: text !== ""
+        }
+
+        Section { text: qsTr("Home networks") }
+        ArkControls.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("A home network is only shown in the status. The VPN is never turned on or off by itself.")
+        }
+        ArkControls.Button {
+            objectName: "rmVpnMarkHome"
+            enabled: page.available && !page.vpn.homeNetwork
+            text: page.vpn.homeNetwork ? qsTr("Current network is home") : qsTr("Mark current network as home")
+            onClicked: {
+                page.failure = "";
+                page.notice = "";
+                page.vpn.markHome();
+            }
+        }
+        ArkControls.Label {
+            objectName: "rmVpnNoHomes"
+            visible: page.available && page.vpn.homes.length === 0
+            text: qsTr("No home networks")
+        }
+        Repeater {
+            model: page.vpn.homes
+            delegate: RowLayout {
+                required property var modelData
+                required property int index
+                Layout.fillWidth: true
+                spacing: ArkControls.Values.spacing.small
+                ArkControls.Label {
+                    objectName: "rmVpnHome" + index
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: modelData.ssid
+                        ? qsTr("%1 (gateway %2, %3)").arg(modelData.ssid).arg(modelData.gateway_ipv4)
+                            .arg(modelData.gateway_mac)
+                        : qsTr("Gateway %1, %2").arg(modelData.gateway_ipv4).arg(modelData.gateway_mac)
+                }
+                ArkControls.Button {
+                    objectName: "rmVpnRemoveHome" + index
+                    enabled: page.available
+                    text: qsTr("Remove")
+                    onClicked: {
+                        page.failure = "";
+                        page.notice = "";
+                        page.vpn.removeHome(modelData.gateway_ipv4, modelData.gateway_mac, modelData.ssid ?? "");
+                    }
+                }
+            }
         }
     }
 }
