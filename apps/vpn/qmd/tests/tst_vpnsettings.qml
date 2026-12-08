@@ -204,11 +204,105 @@ TestCase {
         // No custom MTU leaves the field empty (the daemon's default), not "null".
         compare(input(page, "rmVpnMtu").text, "");
         verify(findChild(page, "rmVpnSave").enabled);
-        // An empty pre-shared key field would remove the saved key, so the page says so.
-        verify(findChild(page, "rmVpnPsk").hint.startsWith("A pre-shared key is saved"));
+        // The saved key is never sent back, so the page says an empty field keeps it.
+        compare(findChild(page, "rmVpnPsk").hint, "A pre-shared key is saved and kept. Type a new one to replace it.");
         input(page, "rmVpnDns").text = "10.99.0.53";
         page.vpn.changed();
         compare(input(page, "rmVpnDns").text, "10.99.0.53");
+    }
+
+    function savedPskPage() {
+        const page = makePage({ hasProfile: true, profile: { endpoint: "vpn.example.com:51820", server_public_key: key,
+                                has_preshared_key: true, addresses: ["10.99.0.2/32"], dns: ["10.99.0.1"], mtu: null } });
+        page.vpn.changed();
+        return page;
+    }
+
+    function test_save_keeps_the_saved_psk() {
+        const page = savedPskPage();
+        input(page, "rmVpnDns").text = "10.99.0.53";
+        mouseClick(findChild(page, "rmVpnSave"));
+        compare(page.vpn.sentProfile.dns, ["10.99.0.53"]);
+        // Empty: rm-vpn.so leaves it out and the daemon keeps the saved key.
+        compare(page.vpn.sentProfile.preshared_key, "");
+        compare(page.vpn.sentProfile.remove_preshared_key, false);
+    }
+
+    function test_remove_psk_on_save() {
+        const page = savedPskPage();
+        const remove = findChild(page, "rmVpnRemovePsk");
+        verify(remove.visible);
+        compare(remove.text, "Remove pre-shared key");
+        mouseClick(remove);
+        compare(remove.text, "Keep pre-shared key");
+        compare(findChild(page, "rmVpnPsk").hint, "The saved pre-shared key is removed when you save.");
+        // Nothing is sent before Save, and the choice can be undone.
+        compare(page.vpn.calls, []);
+        mouseClick(remove);
+        verify(!page.removePsk);
+        mouseClick(remove);
+        mouseClick(findChild(page, "rmVpnSave"));
+        compare(page.vpn.sentProfile.remove_preshared_key, true);
+        verify(!remove.enabled);
+        // A failed save keeps the choice for the retry.
+        page.vpn.commandFailed("bad_request", "dns: entry 1: must be a unicast IP address");
+        verify(page.removePsk);
+        mouseClick(findChild(page, "rmVpnSave"));
+        page.vpn.commandSucceeded("set_profile");
+        verify(!page.removePsk);
+        page.vpn.profile = Object.assign({}, page.vpn.profile, { has_preshared_key: false });
+        verify(!remove.visible);
+        compare(findChild(page, "rmVpnPsk").hint, "");
+    }
+
+    function test_typed_psk_replaces_instead_of_removing() {
+        const page = savedPskPage();
+        mouseClick(findChild(page, "rmVpnRemovePsk"));
+        input(page, "rmVpnPsk").text = otherKey;
+        verify(!findChild(page, "rmVpnRemovePsk").visible);
+        compare(findChild(page, "rmVpnPsk").hint, "");
+        mouseClick(findChild(page, "rmVpnSave"));
+        compare(page.vpn.sentProfile.preshared_key, otherKey);
+        compare(page.vpn.sentProfile.remove_preshared_key, false);
+        // Clearing the field again keeps the saved key rather than bringing the removal back.
+        input(page, "rmVpnPsk").text = "";
+        compare(findChild(page, "rmVpnPsk").hint, "A pre-shared key is saved and kept. Type a new one to replace it.");
+    }
+
+    function test_removal_is_disarmed_when_the_saved_profile_changes_data() {
+        return [
+            { tag: "key removed elsewhere", change: { has_preshared_key: false } },
+            // Another client saved (for example a .conf import): the key may be a new one.
+            { tag: "profile replaced", change: { endpoint: "other.example.com:51820" } },
+        ];
+    }
+
+    function test_removal_is_disarmed_when_the_saved_profile_changes(data) {
+        const page = savedPskPage();
+        mouseClick(findChild(page, "rmVpnRemovePsk"));
+        verify(page.removePsk);
+        // A status poll with the same profile keeps the choice.
+        page.vpn.profile = Object.assign({}, page.vpn.profile);
+        page.vpn.changed();
+        verify(page.removePsk);
+        page.vpn.profile = Object.assign({}, page.vpn.profile, data.change);
+        page.vpn.changed();
+        verify(!page.removePsk);
+    }
+
+    function test_new_server_key_asks_about_the_saved_psk() {
+        const page = savedPskPage();
+        input(page, "rmVpnServerKey").text = otherKey;
+        verify(findChild(page, "rmVpnPsk").hint.startsWith("The saved pre-shared key belongs to the old server"));
+        verify(findChild(page, "rmVpnRemovePsk").visible);
+        input(page, "rmVpnServerKey").text = key;
+        compare(findChild(page, "rmVpnPsk").hint, "A pre-shared key is saved and kept. Type a new one to replace it.");
+    }
+
+    function test_remove_psk_needs_the_daemon() {
+        const page = savedPskPage();
+        page.vpn.state = "unavailable";
+        verify(!findChild(page, "rmVpnRemovePsk").enabled);
     }
 
     function test_failure_shown_until_next_action() {

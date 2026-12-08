@@ -98,6 +98,33 @@ private slots:
         QVERIFY(!request.contains("preshared_key"));
         QVERIFY(request.contains("\"addresses\":[\"10.99.0.2/32\"]"));
         QVERIFY(request.contains("\"mtu\":1380"));
+        // Left out, so the daemon keeps a saved key.
+        QVERIFY(!request.contains("remove_preshared_key"));
+    }
+
+    // Only `true` is sent; `false` is left out like in the Rust client, and a non-bool goes as given to be rejected.
+    void setProfilePassesThePresharedKeyRemoval_data()
+    {
+        QTest::addColumn<QVariant>("remove");
+        QTest::addColumn<QByteArray>("expected");
+        QTest::newRow("true") << QVariant(true) << QByteArray("\"remove_preshared_key\":true");
+        QTest::newRow("false") << QVariant(false) << QByteArray();
+        QTest::newRow("text") << QVariant(QStringLiteral("yes")) << QByteArray("\"remove_preshared_key\":\"yes\"");
+    }
+
+    void setProfilePassesThePresharedKeyRemoval()
+    {
+        QFETCH(QVariant, remove);
+        QFETCH(QByteArray, expected);
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        vpn.setProfile({{"endpoint", "e:1"}, {"preshared_key", ""}, {"remove_preshared_key", remove}});
+        QTRY_VERIFY(!sent("set_profile").isEmpty());
+        const QByteArray request = sent("set_profile");
+        QCOMPARE(request.contains("remove_preshared_key"), !expected.isEmpty());
+        QVERIFY(expected.isEmpty() || request.contains(expected));
+        QVERIFY(!request.contains("\"preshared_key\""));
     }
 
     // An empty field means "daemon default"; anything that is no whole number must reach the daemon as given so it

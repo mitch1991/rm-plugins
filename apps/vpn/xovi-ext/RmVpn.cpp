@@ -93,10 +93,17 @@ void RmVpn::setProfile(const QVariantMap &profile)
             args.insert(QLatin1String(key), QJsonValue::fromVariant(v));
         }
     }
-    // An empty pre-shared key field means "none".
+    // An empty pre-shared key field is left out, which keeps the saved key; only remove_preshared_key removes it.
     const QVariant psk = profile.value(QStringLiteral("preshared_key"));
     if (psk.isValid() && !psk.isNull() && !(psk.typeId() == QMetaType::QString && psk.toString().isEmpty())) {
         args.insert(QStringLiteral("preshared_key"), QJsonValue::fromVariant(psk));
+    }
+    // Sent only when true, like the Rust client, so a plain save carries no new field. Anything not a bool goes as
+    // given, so the daemon rejects it instead of it being read as false.
+    const QVariant remove = profile.value(QStringLiteral("remove_preshared_key"));
+    const bool isBool = remove.typeId() == QMetaType::Bool;
+    if (remove.isValid() && !remove.isNull() && (!isBool || remove.toBool())) {
+        args.insert(QStringLiteral("remove_preshared_key"), QJsonValue::fromVariant(remove));
     }
     for (const char *key : {"mtu", "persistent_keepalive"}) {
         const QVariant v = profile.value(QLatin1String(key));

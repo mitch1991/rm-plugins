@@ -7,7 +7,9 @@
 //! No secrets in responses: [`Secret`] has no `Serialize` impl, so a response type holding one does not compile.
 //! A request field in this module opts in with `serialize_with = "expose_secret"`, which is private for that reason.
 //!
-//! Adding a field or command needs a [`PROTOCOL_VERSION`] bump; only new error codes and states decode as `Unknown`.
+//! Adding a field or command needs a [`PROTOCOL_VERSION`] bump once a release has shipped; only new error codes and
+//! states decode as `Unknown`. Until the first release, daemon and clients always ship together, so additions stay at
+//! version 1 (for example `remove_preshared_key`).
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
@@ -52,13 +54,21 @@ pub enum Command {
 pub struct ProfileInput {
     pub endpoint: String,
     pub server_public_key: String,
+    /// In `set_profile`, absent or blank keeps the saved key: clients never see it, so they cannot send it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(serialize_with = "expose_secret")]
     pub preshared_key: Option<Secret>,
+    /// Removes the saved pre-shared key; an error together with a `preshared_key`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remove_preshared_key: bool,
     pub addresses: Vec<String>,
     pub dns: Vec<String>,
     pub mtu: Option<u16>,
     pub persistent_keepalive: Option<u16>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 /// A secret sent by a client. `Debug` is redacted and there is deliberately no `Serialize`.
@@ -426,6 +436,20 @@ mod tests {
         let newer = decode::<Response>(err_json.replace("no_profile", "new_code").as_bytes());
         let unknown = Response::error(ErrorCode::Unknown, "set up a profile first");
         assert_eq!(newer.unwrap(), unknown);
+    }
+
+    #[test]
+    fn preshared_key_removal_is_explicit_and_optional() {
+        // Absent in older requests and in the stored profile file, so it defaults to keeping the key.
+        assert!(!profile().remove_preshared_key);
+        let removal = PROFILE.replace(
+            r#""preshared_key":"hunter2-psk""#,
+            r#""remove_preshared_key":true"#,
+        );
+        let input: ProfileInput = serde_json::from_str(&removal).unwrap();
+        assert!(input.remove_preshared_key && input.preshared_key.is_none());
+        assert_eq!(line(&input), removal);
+        assert!(!line(&profile()).contains("remove_preshared_key"));
     }
 
     #[test]

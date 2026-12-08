@@ -21,6 +21,16 @@ Flickable {
     property string failure: ""
     property string notice: ""
     property bool savePending: false
+    // The next save removes the saved pre-shared key; an empty field keeps it (the daemon never sends it back).
+    property bool removePsk: false
+    // The saved profile the removal was chosen for: another client saving meanwhile disarms it, so a later save does
+    // not remove a key the user has not seen.
+    property string removePskFor: ""
+    readonly property bool hasSavedPsk: vpn.profile?.has_preshared_key === true
+    onHasSavedPskChanged: removePsk = false
+    // The daemon keeps a saved key only for the same server; for another one it asks for a key or the removal.
+    readonly property bool serverKeyChanged: hasSavedPsk
+        && serverKeyField.text.trim() !== (vpn.profile?.server_public_key ?? "")
     // The form is filled from the saved profile once; later status updates must not overwrite what is being typed.
     property bool formLoaded: false
     // Replacing a key pair locks the tablet out until the server's peer entry is updated, so it takes a second tap.
@@ -78,6 +88,11 @@ Flickable {
         vpn.generateKeys();
     }
 
+    function toggleRemovePsk() {
+        removePsk = !removePsk;
+        removePskFor = JSON.stringify(vpn.profile);
+    }
+
     function save() {
         failure = "";
         notice = "";
@@ -88,6 +103,7 @@ Flickable {
             endpoint: endpointField.text.trim(),
             server_public_key: serverKeyField.text.trim(),
             preshared_key: pskField.text.trim(),
+            remove_preshared_key: removePsk,
             addresses: Validate.splitList(addressesField.text),
             dns: Validate.splitList(dnsField.text),
             mtu: mtuField.text.trim()
@@ -124,6 +140,8 @@ Flickable {
         }
         function onChanged() {
             page.loadForm();
+            if (page.removePsk && JSON.stringify(page.vpn.profile) !== page.removePskFor)
+                page.removePsk = false;
         }
         // Only the reply to set_profile ends a save: a status poll in flight may answer first.
         function onCommandSucceeded(type) {
@@ -133,6 +151,7 @@ Flickable {
             page.notice = qsTr("Profile saved");
             // Kept until now so a rejected save does not need the key typed again.
             pskField.text = "";
+            page.removePsk = false;
         }
     }
 
@@ -279,9 +298,20 @@ Flickable {
             label: qsTr("Pre-shared key (optional)")
             echoMode: TextInput.Password
             check: t => Validate.key(t, true)
-            // The daemon never sends the saved key back, and an empty field on save means "none".
-            hint: page.vpn.profile?.has_preshared_key === true && text === ""
-                ? qsTr("A pre-shared key is saved. Type it again, or saving removes it.") : ""
+            // A typed key replaces the saved one, so a pending removal no longer applies.
+            onTextChanged: if (text !== "") page.removePsk = false
+            hint: !page.hasSavedPsk || text !== "" ? ""
+                : page.removePsk ? qsTr("The saved pre-shared key is removed when you save.")
+                : page.serverKeyChanged
+                ? qsTr("The saved pre-shared key belongs to the old server. Type the new server's key, or remove it.")
+                : qsTr("A pre-shared key is saved and kept. Type a new one to replace it.")
+        }
+        ArkControls.Button {
+            objectName: "rmVpnRemovePsk"
+            visible: page.hasSavedPsk && pskField.text === ""
+            enabled: page.available && !page.savePending
+            text: page.removePsk ? qsTr("Keep pre-shared key") : qsTr("Remove pre-shared key")
+            onClicked: page.toggleRemovePsk()
         }
 
         Section { text: qsTr("Tunnel") }
