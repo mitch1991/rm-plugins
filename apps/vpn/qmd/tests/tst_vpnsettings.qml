@@ -44,12 +44,12 @@ TestCase {
 
     function test_refreshes_and_polls_while_shown() {
         const page = createTemporaryObject(pageComponent, testCase);
-        compare(page.vpn.calls, ["refresh"]);
+        compare(page.vpn.calls, ["refresh", "listHomes"]);
         compare(page.vpn.pollIntervalMs, 5000);
         page.visible = false;
         compare(page.vpn.pollIntervalMs, 0);
         page.visible = true;
-        compare(page.vpn.calls, ["refresh", "refresh"]);
+        compare(page.vpn.calls, ["refresh", "listHomes", "refresh", "listHomes"]);
         // A hidden window stops the polling although the page itself stays visible.
         testCase.Window.window.visible = false;
         verify(page.visible);
@@ -303,6 +303,104 @@ TestCase {
         const page = savedPskPage();
         page.vpn.state = "unavailable";
         verify(!findChild(page, "rmVpnRemovePsk").enabled);
+    }
+
+    function testPage(props, timeoutMs) {
+        const page = makePage(Object.assign({ hasProfile: true, profile: { dns: ["10.99.0.1"] } }, props));
+        if (timeoutMs)
+            page.testTimeoutMs = timeoutMs;
+        mouseClick(findChild(page, "rmVpnTest"));
+        return page;
+    }
+
+    function test_test_brings_the_tunnel_up_and_down() {
+        const page = testPage({ state: "off" });
+        compare(page.vpn.calls, ["up"]);
+        const button = findChild(page, "rmVpnTest");
+        verify(!button.enabled);
+        compare(button.text, "Testing…");
+        compare(page.vpn.pollIntervalMs, 1000);
+        // A poll answering before `up` still shows the old state.
+        page.vpn.changed();
+        verify(page.testing);
+        page.vpn.commandSucceeded("up");
+        page.vpn.state = "connecting";
+        page.vpn.changed();
+        verify(page.testing);
+        page.vpn.state = "on";
+        page.vpn.lastHandshakeSecs = 3;
+        page.vpn.changed();
+        compare(textOf(page, "rmVpnTestResult"), "Connected: last handshake 3 s ago. DNS: 10.99.0.1.");
+        compare(page.vpn.calls, ["up", "down"]);
+        verify(button.enabled);
+        compare(page.vpn.pollIntervalMs, 5000);
+    }
+
+    function test_test_reports_current_handshake_when_on() {
+        const page = testPage({ state: "on", lastHandshakeSecs: 90, profile: {} });
+        compare(page.vpn.calls, []);
+        verify(!page.testing);
+        compare(textOf(page, "rmVpnTestResult"), "Connected: last handshake 1 min ago.");
+    }
+
+    function test_test_leaves_a_tunnel_the_user_started_data() {
+        return [{ tag: "connecting", state: "connecting" }, { tag: "on without handshake", state: "on" }];
+    }
+
+    function test_test_leaves_a_tunnel_the_user_started(data) {
+        const page = testPage({ state: data.state });
+        page.vpn.state = "error";
+        page.vpn.reason = "no handshake for 400 s";
+        page.vpn.changed();
+        compare(textOf(page, "rmVpnTestResult"), "Failed: no handshake for 400 s");
+        compare(page.vpn.calls, []);
+    }
+
+    function test_test_failures_data() {
+        return [
+            { tag: "error", act: page => { page.vpn.commandSucceeded("up"); page.vpn.state = "error";
+                                           page.vpn.changed(); },
+              result: "Failed", calls: ["up", "down"] },
+            { tag: "up rejected", act: page => { page.vpn.commandFailed("no_profile", "no profile saved"); },
+              result: "Failed: no profile saved", calls: ["up"] },
+            { tag: "turned off elsewhere", act: page => { page.vpn.commandSucceeded("up"); page.vpn.changed(); },
+              result: "Test stopped: the VPN went off.", calls: ["up"] },
+            { tag: "timeout", act: page => { page.vpn.commandSucceeded("up"); page.vpn.state = "on";
+                                             wait(200); },
+              result: "Failed: no handshake with the server within 20 s.", calls: ["up", "down"], timeoutMs: 50 },
+        ];
+    }
+
+    function test_test_failures(data) {
+        const page = testPage({ state: "off" }, data.timeoutMs);
+        data.act(page);
+        verify(!page.testing);
+        compare(textOf(page, "rmVpnTestResult"), data.result);
+        compare(page.vpn.calls, data.calls);
+    }
+
+    function test_test_needs_a_saved_profile() {
+        const page = makePage({ hasProfile: false });
+        verify(!findChild(page, "rmVpnTest").enabled);
+    }
+
+    function test_home_networks() {
+        const page = makePage({ homes: [] });
+        verify(findChild(page, "rmVpnNoHomes").visible);
+        mouseClick(findChild(page, "rmVpnMarkHome"));
+        compare(page.vpn.calls, ["markHome"]);
+        page.vpn.homeNetwork = true;
+        verify(!findChild(page, "rmVpnMarkHome").enabled);
+        page.vpn.homes = [{ gateway_ipv4: "192.168.1.1", gateway_mac: "02:00:00:00:00:01", ssid: "Home" },
+                          { gateway_ipv4: "10.0.0.1", gateway_mac: "02:00:00:00:00:02", ssid: null }];
+        verify(!findChild(page, "rmVpnNoHomes").visible);
+        compare(textOf(page, "rmVpnHome0"), "Home (gateway 192.168.1.1, 02:00:00:00:00:01)");
+        compare(textOf(page, "rmVpnHome1"), "Gateway 10.0.0.1, 02:00:00:00:00:02");
+        page.vpn.calls = [];
+        mouseClick(findChild(page, "rmVpnRemoveHome1"));
+        compare(page.vpn.calls, ["removeHome 10.0.0.1 02:00:00:00:00:02 "]);
+        // Information only: neither marking nor removing a home touches the tunnel.
+        verify(page.vpn.calls.every(c => c !== "up" && c !== "down"));
     }
 
     function test_failure_shown_until_next_action() {

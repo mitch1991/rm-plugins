@@ -21,8 +21,10 @@ unknown version loads no patches.
 - `VpnSettings.qml`: the VPN tab. Status (state, server, handshake, traffic, home network), key pair (generate on the
   tablet, public key as text; replacing it needs a second tap), server and tunnel fields with live validation
   (`VpnValidate.js`, the daemon's rules from `profile.rs` and `keys.rs`) and Save. The pre-shared key is never shown;
-  an empty field keeps the saved one, and "Remove pre-shared key" removes it on the next Save.
-  Test connection, home networks and advanced settings follow (docs/vpn/TASKS.md T17c, T17d).
+  an empty field keeps the saved one, and "Remove pre-shared key" removes it on the next Save. Test connection brings
+  the tunnel up (unless it is already on or connecting), waits up to 20 s for a handshake, reports it with the DNS
+  servers or the reason, and takes down only a tunnel it started. Home networks: mark the current one, list and remove
+  (information only). QR code and advanced settings follow (docs/vpn/TASKS.md T17d).
 
 Installed paths on the tablet (`tools/deploy.sh`, T18). The tile path carries the software version like the patch,
 because the tile uses that version's xochitl types; T18 installs each version's tile next to the others:

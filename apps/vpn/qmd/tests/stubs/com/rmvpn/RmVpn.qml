@@ -12,6 +12,7 @@ QtObject {
     property string publicKey: ""
     property int rxBytes: 0
     property int txBytes: 0
+    property var homes: []
     property int pollIntervalMs: 0
     property var calls: []
     property var sentProfile: null
@@ -25,4 +26,9 @@ QtObject {
     function down() { calls.push("down"); }
     function generateKeys() { calls.push("generateKeys"); }
     function setProfile(p) { calls.push("setProfile"); sentProfile = p; }
+    function markHome() { calls.push("markHome"); }
+    function listHomes() { calls.push("listHomes"); }
+    function removeHome(gatewayIpv4, gatewayMac, ssid) {
+        calls.push("removeHome " + [gatewayIpv4, gatewayMac, ssid].join(" "));
+    }
 }

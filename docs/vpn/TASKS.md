@@ -169,9 +169,10 @@ toggle grid is filled in C++, so the tile is a row below it, loaded from disk so
 breaks the panel; it is installed per version (`rm-vpn/<version>/VpnTile.qml`). Long press opens the VPN tab. **T21:** the tile
 shows up and looks right, `QuickSettingsToggle` ignores input when `enabled` is false, a `file://` QML load works
 inside xochitl, and the polling stops when the panel closes (rm-vpnd gets no `status` requests every 5 s).
-**T17 status (parts 1, 2):** the patch adds a "VPN" sidebar entry and a disk-loaded page (`1000`, see the qmd README)
+**T17 status (parts 1–3):** the patch adds a "VPN" sidebar entry and a disk-loaded page (`1000`, see the qmd README)
 to the 3.29.1.0 `Settings.qml`. `VpnSettings.qml` has status, on-device keygen with the public key as text, and
-server/tunnel fields with live validation (`VpnValidate.js`) and Save through `RmVpn.setProfile`. Still to do: test connection and home networks (T17c);
+server/tunnel fields with live validation (`VpnValidate.js`) and Save through `RmVpn.setProfile`, test connection
+(up, 20 s for a handshake, down only if the test started it) and home networks (mark, list, remove). Still to do:
 QR code, advanced settings and repair/uninstall from the UI (T17d), which need new support in `rm-vpn.so` or the
 daemon. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
 and page look right.
