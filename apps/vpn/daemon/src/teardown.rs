@@ -372,11 +372,7 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
 pub fn recover(journal: &mut Journal, undo: &mut impl Undo) -> Result<bool, Error> {
     let entries = journal.read_for_undo::<Change>()?;
     let kill = kill_switch().map(Change::Route);
-    // The newer of a kill switch route and a `KillSwitchOff` marker decides.
-    let held = entries
-        .iter()
-        .find(|c| kill.contains(c) || **c == Change::KillSwitchOff)
-        .is_some_and(|c| *c != Change::KillSwitchOff);
+    let held = kill_switch_held(&entries);
     let rest = entries.into_iter().filter(|c| !kill.contains(c));
     let failed = match held {
         true => undo_all(rest, undo),
@@ -393,6 +389,16 @@ pub fn recover(journal: &mut Journal, undo: &mut impl Undo) -> Result<bool, Erro
         }
     }
     Ok(held)
+}
+
+/// Whether journal `entries` (newest first, as `read_for_undo` returns them) leave the kill switch on: the newer of
+/// any of its routes and a `KillSwitchOff` marker decides.
+pub(crate) fn kill_switch_held(entries: &[Change]) -> bool {
+    let kill = kill_switch().map(Change::Route);
+    entries
+        .iter()
+        .find(|c| kill.contains(c) || **c == Change::KillSwitchOff)
+        .is_some_and(|c| *c != Change::KillSwitchOff)
 }
 
 /// Undoes `changes` (newest first) and returns those that failed.
