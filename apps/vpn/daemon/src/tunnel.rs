@@ -484,9 +484,15 @@ mod tests {
         .0
     }
 
+    /// What [`teardown::recover`] would hold after a crash now: a removal keeps the route entries and records a
+    /// `KillSwitchOff` marker after them, so the newer of the two decides, not whether a route entry is present.
     fn journaled_kill_switch(net: &mut Net) -> bool {
         let entries = net.journal.read_for_undo::<Change>().unwrap();
-        entries.contains(&Change::Route(kill_switch()[0]))
+        let route = Change::Route(kill_switch()[0]);
+        entries
+            .iter()
+            .find(|c| **c == route || **c == Change::KillSwitchOff)
+            .is_some_and(|c| *c == route)
     }
 
     /// Up with a hostname endpoint, the kill switch turned on and off while up, a failed down and the up that retries
