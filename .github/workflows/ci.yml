@@ -162,7 +162,7 @@ jobs:
         # Skipped when checkout failed: then nothing was started and the script is not there.
         run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
 
-  # Unit tests of the rm-vpn.so protocol layer (apps/vpn/xovi-ext), built with the distribution's Qt 6 and run without
+  # Unit tests of the rm-vpn.so socket client (apps/vpn/xovi-ext), built with the distribution's Qt 6 and run without
   # a display. The extension itself is cross-built with the reMarkable SDK in its own workflow. The build tree lives
   # in the container (removed with --rm), so no root-owned files reach the workspace.
   xovi-ext-test:

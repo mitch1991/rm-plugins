@@ -6,7 +6,12 @@ secrets on to the daemon. The request buffers are ordinary Qt containers and are
 layer, which holds a key only while a request is being built and sent.
 
 - `Protocol.{h,cpp}`: the JSON-lines wire format of `crates/rm-common/src/ipc.rs` (QtCore only). `ClientError` codes (`client:*`) are kept apart from the daemon's
-  error codes. The socket reader in `RmVpn` (T15b) must enforce the size limit while reading.
+  error codes.
+- `RmVpn.{h,cpp}`: the QML type. Each request uses its own connection to the socket and has a 10 s timeout. The reader
+  gives up with `client:too_long` once 64 KiB arrive without a newline, and a request over that size fails with
+  `client:too_long` before any socket is opened. If the daemon cannot be reached or gives a broken reply, `state`
+  becomes `unavailable`. Daemon errors only emit `commandFailed(code, message)`.
+- `main.cpp`: xovi entry points (`_xovi_construct` registers the type, `_xovi_shouldLoad` refuses non-GUI processes).
 - `tests/`: Qt Test suites, run without a display: `qmake6 tests/tests.pro && make check` (Qt 6). CI job `xovi-ext-test`.
 
 - `cross-build.sh <version>`: builds `rm-vpn.so` for the device with the SDK of that `firmware.toml` entry (the SDK's
@@ -16,5 +21,4 @@ layer, which holds a key only while a request is being built and sent.
   CI with the manual workflow `xovi-ext` (artifact `rm-vpn-<version>`).
 
 `cross-build.sh` passes the plugin naming (`rm-vpn.so`) and `-z text` to qmake itself; `rm-vpn.pro` only needs
-`TEMPLATE = lib` and `TARGET = rm-vpn`. The QML type itself (`RmVpn`), the xovi entry points and `rm-vpn.pro` follow in T15b; until then `cross-build.sh` stops
-with "rm-vpn.pro not found".
+`TEMPLATE = lib` and `TARGET = rm-vpn`.

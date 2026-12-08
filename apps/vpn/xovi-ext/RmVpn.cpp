@@ -1,0 +1,194 @@
+#include "RmVpn.h"
+
+#include <QJsonArray>
+#include <QLocalSocket>
+#include <memory>
+
+namespace {
+
+// DESIGN §9: rm_common::paths::SOCKET_PATH.
+const QString SocketPath = QStringLiteral("/run/rm-vpn.sock");
+constexpr int RequestTimeoutMs = 10000;
+
+}  // namespace
+
+RmVpn::RmVpn(QObject *parent) : QObject(parent)
+{
+    m_socketPath = SocketPath;
+    connect(&m_timer, &QTimer::timeout, this, &RmVpn::refresh);
+}
+
+void RmVpn::setPollIntervalMs(int ms)
+{
+    if (ms <= 0) {
+        m_timer.stop();
+    } else {
+        m_timer.start(ms);
+    }
+    emit pollIntervalMsChanged();
+}
+
+void RmVpn::refresh()
+{
+    // A slow daemon must not pile up requests.
+    if (m_statusPending) {
+        return;
+    }
+    m_statusPending = true;
+    send(QStringLiteral("status"), QJsonObject(), [this](const RmVpnProtocol::Result &r) {
+        m_statusPending = false;
+        if (r.type != QLatin1String("status")) {
+            setUnavailable(QStringLiteral("unexpected reply to status"));
+            return;
+        }
+        applyStatus(r.args.value(QStringLiteral("status")).toObject());
+    });
+}
+
+void RmVpn::command(const QString &type, const QJsonObject &args)
+{
+    send(type, args, [this](const RmVpnProtocol::Result &) { refresh(); });
+}
+
+void RmVpn::setKillSwitch(bool enabled)
+{
+    command(QStringLiteral("set_kill_switch"), {{QStringLiteral("enabled"), enabled}});
+}
+
+void RmVpn::setProfile(const QVariantMap &profile)
+{
+    QJsonObject args{
+        {QStringLiteral("endpoint"), profile.value(QStringLiteral("endpoint")).toString()},
+        {QStringLiteral("server_public_key"), profile.value(QStringLiteral("server_public_key")).toString()},
+        {QStringLiteral("addresses"), QJsonArray::fromStringList(profile.value(QStringLiteral("addresses")).toStringList())},
+        {QStringLiteral("dns"), QJsonArray::fromStringList(profile.value(QStringLiteral("dns")).toStringList())},
+    };
+    const QString psk = profile.value(QStringLiteral("preshared_key")).toString();
+    if (!psk.isEmpty()) {
+        args.insert(QStringLiteral("preshared_key"), psk);
+    }
+    for (const char *key : {"mtu", "persistent_keepalive"}) {
+        const QVariant v = profile.value(QLatin1String(key));
+        if (v.isValid() && !v.isNull()) {
+            args.insert(QLatin1String(key), v.toInt());
+        }
+    }
+    command(QStringLiteral("set_profile"), args);
+}
+
+void RmVpn::importConf(const QString &path)
+{
+    command(QStringLiteral("import_conf"), {{QStringLiteral("path"), path}});
+}
+
+void RmVpn::listHomes()
+{
+    send(QStringLiteral("list_homes"), QJsonObject(), [this](const RmVpnProtocol::Result &r) {
+        m_homes = r.args.value(QStringLiteral("homes")).toArray().toVariantList();
+        emit homesChanged();
+    });
+}
+
+void RmVpn::removeHome(const QString &gatewayIpv4, const QString &gatewayMac, const QString &ssid)
+{
+    // The daemon matches on gateway and MAC, so a list changed meanwhile cannot make this remove another network.
+    const QJsonObject args{
+        {QStringLiteral("gateway_ipv4"), gatewayIpv4},
+        {QStringLiteral("gateway_mac"), gatewayMac},
+        {QStringLiteral("ssid"), ssid.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(ssid)},
+    };
+    send(QStringLiteral("remove_home"), args, [this](const RmVpnProtocol::Result &) { listHomes(); });
+}
+
+void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk)
+{
+    const QByteArray payload = RmVpnProtocol::request(type, args);
+    // Too long for the daemon to accept (for example a huge profile field). The daemon is not at fault, so the
+    // state stays as it is; only the command fails.
+    if (payload.isEmpty()) {
+        fail(RmVpnProtocol::ClientError::TooLong, QStringLiteral("the request is too long for the VPN service"));
+        return;
+    }
+    auto *socket = new QLocalSocket(this);
+    auto *timer = new QTimer(socket);
+    auto buffer = std::make_shared<QByteArray>();
+    auto done = std::make_shared<bool>(false);
+
+    // Runs once: the first of reply, error, timeout or disconnect wins.
+    auto finish = [this, socket, done, onOk](const RmVpnProtocol::Result &r) {
+        if (*done) {
+            return;
+        }
+        *done = true;
+        socket->abort();
+        socket->deleteLater();
+        if (!r.ok) {
+            if (r.isClientError()) {
+                setUnavailable(r.errorMessage);
+            }
+            fail(r.errorCode, r.errorMessage);
+            return;
+        }
+        onOk(r);
+    };
+    auto failClient = [finish](const QString &code, const QString &message) {
+        RmVpnProtocol::Result r;
+        r.errorCode = code;
+        r.errorMessage = message;
+        finish(r);
+    };
+
+    timer->setSingleShot(true);
+    connect(timer, &QTimer::timeout, socket, [failClient] {
+        failClient(RmVpnProtocol::ClientError::Unreachable, QStringLiteral("the VPN service did not answer"));
+    });
+    connect(socket, &QLocalSocket::connected, socket, [socket, payload, timer] {
+        timer->start(RequestTimeoutMs);
+        socket->write(payload);
+    });
+    connect(socket, &QLocalSocket::readyRead, socket, [socket, buffer, finish, failClient] {
+        buffer->append(socket->readAll());
+        const qsizetype nl = buffer->indexOf('\n');
+        if (nl >= 0) {
+            finish(RmVpnProtocol::parseResponse(buffer->left(nl)));
+        } else if (buffer->size() >= RmVpnProtocol::MaxMessageSize) {
+            failClient(RmVpnProtocol::ClientError::TooLong, QStringLiteral("response from the VPN service is too long"));
+        }
+    });
+    connect(socket, &QLocalSocket::errorOccurred, socket, [failClient](QLocalSocket::LocalSocketError) {
+        failClient(RmVpnProtocol::ClientError::Unreachable, QStringLiteral("cannot reach the VPN service"));
+    });
+    connect(socket, &QLocalSocket::disconnected, socket, [failClient] {
+        failClient(RmVpnProtocol::ClientError::Unreachable, QStringLiteral("the VPN service closed the connection"));
+    });
+    socket->connectToServer(m_socketPath);
+}
+
+void RmVpn::fail(const QString &code, const QString &message)
+{
+    m_statusPending = false;
+    emit commandFailed(code, message);
+}
+
+void RmVpn::setUnavailable(const QString &message)
+{
+    m_state = QStringLiteral("unavailable");
+    m_reason = message;
+    emit changed();
+}
+
+void RmVpn::applyStatus(const QJsonObject &status)
+{
+    m_state = status.value(QStringLiteral("state")).toString(QStringLiteral("unknown"));
+    m_reason = status.value(QStringLiteral("reason")).toString();
+    m_profile = status.value(QStringLiteral("profile")).toObject().toVariantMap();
+    m_publicKey = status.value(QStringLiteral("public_key")).toString();
+    m_lastHandshakeSecs = status.value(QStringLiteral("last_handshake_secs")).isNull()
+        ? -1
+        : static_cast<qlonglong>(status.value(QStringLiteral("last_handshake_secs")).toDouble(-1));
+    m_rxBytes = static_cast<qlonglong>(status.value(QStringLiteral("rx_bytes")).toDouble());
+    m_txBytes = static_cast<qlonglong>(status.value(QStringLiteral("tx_bytes")).toDouble());
+    m_homeNetwork = status.value(QStringLiteral("home_network")).toBool();
+    m_killSwitch = status.value(QStringLiteral("kill_switch")).toBool();
+    emit changed();
+}
