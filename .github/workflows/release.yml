@@ -1,0 +1,98 @@
+name: release
+
+# Tag `v*`: builds the binaries, the kernel modules and rm-vpn.so, zips them per software version
+# (tools/package-release.sh) and publishes a GitHub release with SHA256SUMS. Same security model as ci.yml, see
+# docs/HANDOVER.md section 1.3: only maintainers can push tags, no pull_request_target, hosted runners (fresh VM per job).
+# Only the publish job has write access.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GIT_DEFAULT_HASH: sha256
+  RUST_IMAGE: rust:1.100.1@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539
+  RUN_LABEL: ci.run=${{ github.run_id }}-${{ github.run_attempt }}
+  JOB_LABEL: ci.job=${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+
+jobs:
+  kmods:
+    uses: ./.github/workflows/kmods.yml
+
+  xovi-ext:
+    uses: ./.github/workflows/xovi-ext.yml
+
+  binaries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: build rm-vpnd and rm-vpn for aarch64-unknown-linux-musl
+        # Static, like the musl-build job in ci.yml: readelf proves there is no dynamic loader requirement.
+        run: |
+          mkdir -p out/bin
+          docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
+            --user "$(id -u):$(id -g)" -e CARGO_HOME=/work/.cargo-home \
+            -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
+              rustup target add aarch64-unknown-linux-musl &&
+              cargo build --release --locked --target aarch64-unknown-linux-musl -p rm-vpn -p rm-vpnd &&
+              for b in rm-vpn rm-vpnd; do
+                bin=target/aarch64-unknown-linux-musl/release/$b &&
+                readelf -h "$bin" | grep -q AArch64 &&
+                ! readelf -lW "$bin" | grep -q INTERP &&
+                cp "$bin" out/bin/
+              done'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin
+          path: out/bin/
+          if-no-files-found: error
+      - name: cleanup
+        if: always()
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
+
+  publish:
+    needs: [kmods, xovi-ext, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+      - name: zip per software version
+        run: |
+          # The tag is used in file names and passed to gh: refuse anything else than v1.2.3-style names.
+          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+          mkdir -p release
+          n=0
+          for k in dl/kmods-*; do
+            fw=${k#dl/kmods-}
+            so=$(ls dl/rm-vpn-"$fw"/*/rm-vpn.so)
+            sh tools/package-release.sh "$fw" "$TAG" dl/bin "$k" "$so" release
+            n=$((n + 1))
+          done
+          [ "$n" -ge 1 ]
+          (cd release && sha256sum -- *.zip > SHA256SUMS && cat SHA256SUMS)
+      - name: publish release
+        run: gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG"
+      - name: cleanup
+        if: always()
+        run: |
+          rm -rf dl release
+          if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "ci.job=none"; fi

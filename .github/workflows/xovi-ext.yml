@@ -8,6 +8,8 @@ name: xovi-ext
 # merging or releasing changes to apps/vpn/xovi-ext/, apps/vpn/kmods/sdk.sh, firmware.toml or this file.
 on:
   workflow_dispatch:
+  # Called by release.yml for a tag; the artifacts stay in that run.
+  workflow_call:
 
 permissions:
   contents: read

@@ -192,6 +192,11 @@ running then cannot send its `down` (rm-vpn.so's request socket goes with the pa
 
 **T18 Releases.** The tag workflow builds the binaries, kmods and `rm-vpn.so`, then zips them per software version
 with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with `if: always()` cleanup steps.
+Done: `release.yml` (tag `v*`, reuses `kmods.yml` and `xovi-ext.yml` through `workflow_call`) publishes
+`rm-vpn-<tag>-fw<version>.zip` per software version plus `SHA256SUMS`; `tools/package-release.sh` lays out `plugin/`
+(→ `/home/root/rm-plugins/vpn/`) and `xovi/` (→ `/home/root/xovi/`); `tools/deploy.sh <zip> [host]` checks the
+checksums and the tablet's `IMG_VERSION`, unpacks over ssh and runs `rm-vpn repair`. Not run for real yet: the first
+tag run and the device install belong to T21.
 
 **T19 Hardening.** Diagnostics bundle with redaction tests (no keys, endpoint, SSIDs or MACs). Post-update flow:
 unit missing → `rm-vpn repair`. Unknown version → clear message, keys kept. Uninstall removes everything except the

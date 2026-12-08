@@ -8,6 +8,8 @@ name: kmods
 # before merging or releasing changes to apps/vpn/kmods/, firmware.toml, tools/ci-cleanup.sh or this file.
 on:
   workflow_dispatch:
+  # Called by release.yml for a tag; the artifacts stay in that run.
+  workflow_call:
 
 permissions:
   contents: read
