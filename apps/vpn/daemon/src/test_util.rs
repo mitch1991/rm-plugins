@@ -83,7 +83,8 @@ pub(crate) fn fib_match(sock: &mut Socket, dst: [u8; 4]) -> (u8, u8) {
 }
 
 /// Whether an IPv4 `dst` falls into a blackhole route. The kernel answers no route for it: an output lookup that
-/// matches a blackhole fails with `EINVAL` (its `fib_props` error), so [`fib_match`] cannot report one.
+/// matches a blackhole fails with `EINVAL` (its `fib_props` error), so [`fib_match`] cannot report one. A malformed
+/// request is also `EINVAL`: callers follow it with a [`fib_match`] of the same `dst` once the blackhole is gone.
 pub(crate) fn blackholed(sock: &mut Socket, dst: [u8; 4]) -> bool {
     match fib_lookup(sock, dst) {
         Err(NetlinkError::Io { source, .. }) => source.raw_os_error() == Some(libc::EINVAL),
