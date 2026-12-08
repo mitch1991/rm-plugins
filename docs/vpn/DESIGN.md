@@ -172,7 +172,8 @@ The VPN changes state **only** when the user taps the quick settings toggle, use
   depend on `wg0`, so they stay even when `wg0` is gone. They are journalled and removed only when the user turns
   the VPN off (or by `rm-vpn down` after a crash). The exceptions follow from the routing table: the endpoint host
   route, the connected Wi-Fi subnet (needed for DHCP and the gateway) and `usb0` (USB SSH). Known gaps: sockets bound
-  to `wlan0` and traffic to the local subnet. If these must be closed, T19 evaluates nftables over netlink.
+  to `wlan0` and traffic to the local subnet. T19 revisited this and kept the route-based design: nftables over netlink would add a second rule set to undo and depends on
+  nf_tables being in the stock kernel (not checked), for gaps that only matter to software that binds to `wlan0`.
 - A hostname endpoint is resolved before the tunnel comes up and again on every gateway or link change. The lookup
   goes **through the physical uplink**, not the tunnel: systemd-resolved `ResolveHostname` with the uplink's
   ifindex. Until a new lookup succeeds, the last known IP stays in use. A new IP replaces the old host route

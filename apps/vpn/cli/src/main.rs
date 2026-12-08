@@ -1,5 +1,7 @@
-//! `rm-vpn`, the command line client of `rm-vpnd`. Everything goes through the daemon's socket except `repair`
-//! and `uninstall`, which must work when the daemon is gone (a software update wipes its unit from `/etc`).
+//! `rm-vpn`, the command line client of `rm-vpnd`. Everything goes through the daemon's socket except `repair`,
+//! `uninstall` and `diag` (its daemon part is optional), which must work when the daemon is gone (a software update wipes its unit from `/etc`).
+
+mod diag;
 
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
@@ -11,7 +13,9 @@ use rm_common::ipc::{
     self, Command, ErrorCode, Outcome, ProfileInput, Reply, Request, Response, Secret, Status,
     VpnState,
 };
-use rm_common::paths::{DAEMON_BIN, SOCKET_PATH, UNIT_NAME, UNIT_PATH};
+use rm_common::paths::{
+    kmods_dir_for, DAEMON_BIN, DATA_DIR, PLUGIN_DIR, SOCKET_PATH, UNIT_NAME, UNIT_PATH,
+};
 use rm_common::unit;
 use zeroize::Zeroizing;
 
@@ -28,7 +32,8 @@ const USAGE: &str = "usage: rm-vpn <command>
   mark-home                    treat the current network as home (no tunnel needed there)
   homes                        list home networks
   repair                       reinstall the systemd unit and start the daemon
-  uninstall                    stop the daemon and remove the unit (keys and profile are kept)
+  diag                         print a bundle for bug reports (no keys, endpoint, SSIDs or MACs)
+  uninstall [--purge]          stop the daemon and remove the plugin; keys and profile are kept unless --purge
   version                      print the versions of rm-vpn and rm-vpnd";
 
 /// A systemd unit started at boot can still be binding its socket when the CLI runs.
@@ -49,7 +54,10 @@ enum Action {
     /// The CLI's own version, then the daemon's from `Status`.
     Version,
     Repair,
-    Uninstall,
+    Diag,
+    Uninstall {
+        purge: bool,
+    },
 }
 
 fn parse(
@@ -75,7 +83,12 @@ fn parse(
         "mark-home" => no_args(Action::Ask(Command::MarkHome)),
         "homes" => no_args(Action::Ask(Command::ListHomes)),
         "repair" => no_args(Action::Repair),
-        "uninstall" => no_args(Action::Uninstall),
+        "diag" => no_args(Action::Diag),
+        "uninstall" => match rest {
+            [] => Ok(Action::Uninstall { purge: false }),
+            [flag] if flag == "--purge" => Ok(Action::Uninstall { purge: true }),
+            _ => Err("uninstall takes only --purge".into()),
+        },
         "import" => match rest {
             // The daemon runs in another directory, so it needs an absolute path.
             [file] => {
@@ -193,9 +206,11 @@ fn ask(cmd: Command) -> Result<Reply, String> {
     match response.result {
         Outcome::Ok(reply) => Ok(reply),
         Outcome::Error(e) => Err(match e.code {
-            ErrorCode::KernelNotSupported => {
-                format!("not supported on this software version: {}", e.message)
-            }
+            ErrorCode::KernelNotSupported => format!(
+                "not supported on this software version: {} (your keys and profile are kept; \
+                 install a plugin release for this version)",
+                e.message
+            ),
             _ => e.message,
         }),
     }
@@ -324,6 +339,15 @@ fn repair() -> Result<(), String> {
         Err(e @ unit::Error::NotDurable { .. }) => eprintln!("warning: {e}"),
         Err(e) => return Err(e.to_string()),
     }
+    // After a software update the kernel can be one the installed modules were not built for. Said before the
+    // systemctl steps: when one of them fails, this is the likely reason, and it must not be lost.
+    let rel = kernel_release().unwrap_or_else(|_| "unknown".to_owned());
+    if !kmods_present(&rel) {
+        eprintln!(
+            "warning: no kernel modules for kernel {rel}: install a plugin release for this software version \
+             (your keys and profile are kept)"
+        );
+    }
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT_NAME])?;
     // An unchanged unit may belong to a running tunnel, and a restart would drop it: only start (a no-op when
@@ -331,20 +355,119 @@ fn repair() -> Result<(), String> {
     systemctl(&[if unchanged { "start" } else { "restart" }, UNIT_NAME])
 }
 
-fn uninstall() -> Result<(), String> {
+fn kernel_release() -> io::Result<String> {
+    Ok(fs::read_to_string("/proc/sys/kernel/osrelease")?
+        .trim()
+        .to_owned())
+}
+
+fn kmods_present(release: &str) -> bool {
+    kmods_dir_for(release).is_some_and(|dir| dir.is_dir())
+}
+
+/// Journal lines of the daemon: a failure to read them is not worth failing the bundle for.
+fn daemon_log() -> Vec<String> {
+    Process::new("journalctl")
+        .args(["-u", UNIT_NAME, "-n", "100", "--no-pager", "-o", "cat"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn diag() -> Result<(), String> {
+    // A bundle is most needed when things are broken, so an unreadable kernel release does not stop it.
+    let kernel = kernel_release().unwrap_or_else(|_| "unknown".to_owned());
+    let local = diag::Local {
+        cli_version: env!("CARGO_PKG_VERSION"),
+        kernel_release: &kernel,
+        unit_installed: fs::metadata(UNIT_PATH).is_ok(),
+        daemon_binary: fs::metadata(DAEMON_BIN).is_ok(),
+        kmods_for_kernel: kmods_present(&kernel),
+    };
+    let reply = ask(Command::Status);
+    // Only used to know what to redact.
+    let homes = match ask(Command::ListHomes) {
+        Ok(Reply::Homes { homes }) => homes,
+        _ => Vec::new(),
+    };
+    let status = match &reply {
+        Ok(Reply::Status { status }) => Ok(&**status),
+        Ok(other) => Err(format!("unexpected reply {other:?}")),
+        Err(e) => Err(e.clone()),
+    };
+    let text = diag::render(
+        &local,
+        status.as_ref().map_err(String::as_str).copied(),
+        &homes,
+        &daemon_log(),
+    );
+    print!("{text}");
+    Ok(())
+}
+
+/// What `uninstall` removes besides the plugin directory: the UI extension and patches `deploy.sh` put under xovi.
+const XOVI_FILES: [&str; 2] = [
+    "/home/root/xovi/extensions.d/rm-vpn.so",
+    "/home/root/xovi/exthome/rm-vpn",
+];
+const XOVI_PATCH_DIR: &str = "/home/root/xovi/exthome/qt-resource-rebuilder";
+
+/// Removes a file or a directory tree; a path that is already gone is fine.
+fn remove_path(path: &std::path::Path) -> Result<(), String> {
+    let result = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The patches go first: if a removal fails partway, xochitl must not keep patches that point at a missing
+/// extension or tile.
+fn remove_installed(patch_dir: &std::path::Path, files: &[&str]) -> Result<(), String> {
+    // Only this plugin's patches, never other plugins' files in the same directory.
+    if let Ok(entries) = fs::read_dir(patch_dir) {
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", patch_dir.display()))?;
+            if entry.file_name().to_string_lossy().starts_with("rm-vpn-") {
+                remove_path(&entry.path())?;
+            }
+        }
+    }
+    for f in files {
+        remove_path(f.as_ref())?;
+    }
+    Ok(())
+}
+
+fn uninstall(purge: bool) -> Result<(), String> {
     // The daemon undoes its network changes when it stops, so stop it first. A unit that is not installed is fine.
     if fs::metadata(UNIT_PATH).is_ok() {
         systemctl(&["disable", "--now", UNIT_NAME])?;
     }
-    match fs::remove_file(UNIT_PATH) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{UNIT_PATH}: {e}")),
-    }
+    remove_path(UNIT_PATH.as_ref())?;
     systemctl(&["daemon-reload"])?;
-    println!(
-        "daemon removed; keys and profile are kept, delete the plugin directories to remove them"
-    );
+    remove_installed(XOVI_PATCH_DIR.as_ref(), &XOVI_FILES)?;
+    remove_path(PLUGIN_DIR.as_ref())?;
+    // rm-vpn.so stays loaded in the running xochitl until it restarts.
+    println!("restart xochitl (or the tablet) for the VPN tile to disappear");
+    if purge {
+        remove_path(DATA_DIR.as_ref())?;
+    }
+    let kept = if purge {
+        "removed"
+    } else {
+        "kept (--purge deletes them)"
+    };
+    println!("plugin removed; keys and profile {kept}");
     Ok(())
 }
 
@@ -382,7 +505,8 @@ fn run(action: Action) -> Result<(), String> {
             Ok(())
         }
         Action::Repair => repair(),
-        Action::Uninstall => uninstall(),
+        Action::Diag => diag(),
+        Action::Uninstall { purge } => uninstall(purge),
     }
 }
 
@@ -443,8 +567,14 @@ mod tests {
         ));
         assert!(matches!(
             parse(&args("uninstall"), no_stdin),
-            Ok(Action::Uninstall)
+            Ok(Action::Uninstall { purge: false })
         ));
+        assert!(matches!(
+            parse(&args("uninstall --purge"), no_stdin),
+            Ok(Action::Uninstall { purge: true })
+        ));
+        assert!(matches!(parse(&args("diag"), no_stdin), Ok(Action::Diag)));
+        assert!(parse(&args("uninstall --all"), no_stdin).is_err());
         assert!(parse(&args("up now"), no_stdin).is_err());
         assert!(parse(&args("show-pubkey --svg"), no_stdin).is_err());
         assert!(parse(&args("frobnicate"), no_stdin).is_err());
