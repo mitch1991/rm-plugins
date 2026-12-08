@@ -29,3 +29,50 @@ AFFECT /qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml
         }
     END TRAVERSE
 END AFFECT
+
+; Settings → VPN tab (DESIGN §5.2). Sidebar entries come from SettingsModel, a C++ model, so the entry is inserted
+; after its Repeater. The page loader's switch returns null for a page it does not know, so the VPN page has its own
+; Loader, again from disk. The page number only has to differ from SettingsModel.SettingsPage's values;
+; VpnTile.qml opens Settings with the same number.
+AFFECT /qml/device/view/settings/Settings.qml
+    TRAVERSE Item > FocusScope#settingsSidebar > ColumnLayout#settingsColumn
+        LOCATE AFTER Repeater#settingsRepeater
+        INSERT {
+            ArkControls.SidebarItem {
+                id: _rmVpnSidebarItem
+                readonly property int page: 1000
+                type: ArkTokens.Sidebar.primary
+                text: showLabels ? qsTr("VPN") : ""
+                iconSource: "qrc:/ark/icons/padlock"
+                highlighted: root._selectedPage === page
+                focusPolicy: Qt.StrongFocus
+                Layout.fillWidth: true
+                onTriggered: {
+                    root._selectedPage = page;
+                    sidebarTimer.running = true;
+                }
+            }
+        }
+    END TRAVERSE
+    TRAVERSE Item
+        LOCATE AFTER Loader#payloadLoader
+        INSERT {
+            Loader {
+                id: _rmVpnPage
+                anchors {
+                    left: settingsSidebar.right
+                    right: parent.right
+                    top: parent.top
+                    bottom: parent.bottom
+                }
+                active: root._selectedPage === _rmVpnSidebarItem.page
+                source: "file:///home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnSettings.qml"
+                ArkControls.Label {
+                    anchors.centerIn: parent
+                    visible: _rmVpnPage.status === Loader.Error
+                    text: qsTr("The VPN settings page is not installed. Reinstall rm-vpn.")
+                }
+            }
+        }
+    END TRAVERSE
+END AFFECT

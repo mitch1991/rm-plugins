@@ -7,6 +7,10 @@ QtObject {
     property bool hasProfile: true
     property int lastHandshakeSecs: -1
     property bool homeNetwork: false
+    property var profile: ({})
+    property string publicKey: ""
+    property int rxBytes: 0
+    property int txBytes: 0
     property int pollIntervalMs: 0
     property var calls: []
 
@@ -16,4 +20,5 @@ QtObject {
     function refresh() { calls.push("refresh"); }
     function up() { calls.push("up"); }
     function down() { calls.push("down"); }
+    function generateKeys() { calls.push("generateKeys"); }
 }

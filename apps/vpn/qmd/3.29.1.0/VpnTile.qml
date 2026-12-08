@@ -72,8 +72,8 @@ RowLayout {
             console.warn("rm-vpn: no window navigator, cannot open Settings");
             return;
         }
-        // T17 adds the VPN tab and passes its page index here.
-        windowNavigator.open("settings/window/main");
+        // Settings.onOpened selects the page `index`; rm-vpn.qmd gives the VPN tab page 1000.
+        windowNavigator.open("settings/window/main", { index: 1000 });
         windowNavigator.close("settings/window/quicksettings");
     }
 

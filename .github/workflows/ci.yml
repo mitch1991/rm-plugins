@@ -188,7 +188,7 @@ jobs:
         # Skipped when checkout failed: then nothing was started and the script is not there.
         run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
 
-  # Qt Quick tests of the quick settings VPN tile (apps/vpn/qmd) against test doubles of RmVpn and xochitl's controls.
+  # Qt Quick tests of the VPN tile and Settings page (apps/vpn/qmd) against test doubles of RmVpn and xochitl's controls.
   # The qmldiff patch itself needs xochitl's proprietary QML, so applying it is checked by hand (apps/vpn/qmd/README.md).
   qmd-test:
     runs-on: ubuntu-latest
@@ -209,7 +209,7 @@ jobs:
                 qml6-module-qtquick-window qml6-module-qtqml-workerscript &&
               /usr/lib/qt6/bin/qmltestrunner -import tests/stubs -input tests' | tee "$RUNNER_TEMP/qmd-test.log"
           # Fails if the tests were not found or the count changed without updating this line.
-          grep -q 'Totals: 15 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
+          grep -q 'Totals: 24 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
