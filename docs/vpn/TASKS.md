@@ -218,7 +218,7 @@ go in `SPIKE.md` / release notes.
 |---|---|---|
 | Merging | PRs auto-merge after the review window, once required checks are green and no feedback is open (HANDOVER §1.2) | Maintainer's choice, 2026-12-06 |
 | Device work | At the end, except T6 (go/no-go load test) and T14 (QML needed for UI) | Agents can't reach the tablet. Only work that would be wasted without them comes early. |
-| Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. nftables over netlink can be evaluated in T19 for the remaining gaps. |
+| Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. T19 evaluated nftables and kept routes (DESIGN §8). |
 | Recovery path | The kill switch never blocks `usb0`, and `rm-vpn` over USB SSH is always the recovery path | After an update both xovi and the unit are gone, so the UI can't repair itself |
 | `rm-vpn.so` language | C++/Qt (everything else Rust) | Registering a QML type needs Qt's C++ API |
 | CI | `ubuntu-latest`, Docker builds, run-labelled `always()` cleanup per job | Switched from self-hosted runners (HANDOVER §1.3) |
