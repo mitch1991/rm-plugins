@@ -77,6 +77,8 @@ signals:
     // A command failed. `code` is the daemon's error code ("no_profile", "kernel_not_supported", ...) or one of
     // RmVpnProtocol::ClientError ("client:unreachable", "client:too_long", ...).
     void commandFailed(const QString &code, const QString &message);
+    // The daemon accepted a command ("set_profile", "generate_keys", ...); `changed` also fires for every status poll.
+    void commandSucceeded(const QString &type);
 
 private:
     using Handler = std::function<void(const RmVpnProtocol::Result &)>;

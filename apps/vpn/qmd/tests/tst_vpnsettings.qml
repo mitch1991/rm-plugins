@@ -7,7 +7,7 @@ TestCase {
     id: testCase
     name: "VpnSettings"
     width: 800
-    height: 1200
+    height: 2000
     visible: true
     when: windowShown
 
@@ -32,6 +32,15 @@ TestCase {
     }
 
     function textOf(page, name) { return findChild(page, name).text; }
+    function input(page, name) { return findChild(page, name + "Input"); }
+    function errorOf(page, name) { return findChild(page, name + "Error").text; }
+
+    function validForm(page) {
+        const values = { rmVpnEndpoint: "vpn.example.com:51820", rmVpnServerKey: key, rmVpnPsk: "",
+                         rmVpnAddresses: "10.99.0.2/32", rmVpnDns: "10.99.0.1", rmVpnMtu: "" };
+        for (const name in values)
+            input(page, name).text = values[name];
+    }
 
     function test_refreshes_and_polls_while_shown() {
         const page = createTemporaryObject(pageComponent, testCase);
@@ -121,6 +130,87 @@ TestCase {
         compare(page.vpn.calls, []);
     }
 
+    function test_form_ignores_missing_profile() {
+        const page = makePage({ hasProfile: true, profile: null });
+        page.vpn.changed();
+        compare(input(page, "rmVpnEndpoint").text, "");
+        compare(findChild(page, "rmVpnPsk").hint, "");
+        verify(findChild(page, "rmVpnSaveHint").visible);
+        // Typed text wins over a profile that arrives later.
+        input(page, "rmVpnEndpoint").text = "typed.example.com:51820";
+        page.vpn.profile = { endpoint: "vpn.example.com:51820" };
+        page.vpn.changed();
+        compare(input(page, "rmVpnEndpoint").text, "typed.example.com:51820");
+    }
+
+    function test_live_validation_while_typing() {
+        const page = makePage({ hasProfile: false });
+        compare(errorOf(page, "rmVpnEndpoint"), "");
+        input(page, "rmVpnEndpoint").text = "vpn.example.com";
+        verify(errorOf(page, "rmVpnEndpoint").startsWith("Use host:port"));
+        input(page, "rmVpnEndpoint").text = "vpn.example.com:51820";
+        compare(errorOf(page, "rmVpnEndpoint"), "");
+    }
+
+    function test_save_sends_the_profile() {
+        const page = makePage({ hasProfile: false });
+        const save = findChild(page, "rmVpnSave");
+        verify(!save.enabled);
+        validForm(page);
+        input(page, "rmVpnPsk").text = key;
+        input(page, "rmVpnAddresses").text = "10.99.0.2/32, fd00:99::2/128";
+        verify(save.enabled);
+        mouseClick(save);
+        compare(page.vpn.calls, ["setProfile"]);
+        compare(page.vpn.sentProfile.endpoint, "vpn.example.com:51820");
+        compare(page.vpn.sentProfile.preshared_key, key);
+        compare(page.vpn.sentProfile.addresses, ["10.99.0.2/32", "fd00:99::2/128"]);
+        compare(page.vpn.sentProfile.mtu, "");
+        verify(input(page, "rmVpnPsk").inputMethodHints & Qt.ImhSensitiveData);
+        verify(!findChild(page, "rmVpnSaveHint").visible);
+        // A status poll answering first is not the save's outcome.
+        page.vpn.changed();
+        page.vpn.commandSucceeded("generate_keys");
+        verify(!save.enabled);
+        page.vpn.commandSucceeded("set_profile");
+        compare(findChild(page, "rmVpnFailure").text, "Profile saved");
+        // The pre-shared key is not kept in the page once the daemon has it.
+        compare(input(page, "rmVpnPsk").text, "");
+    }
+
+    function test_save_failure_is_shown() {
+        const page = makePage({ hasProfile: false });
+        validForm(page);
+        input(page, "rmVpnPsk").text = key;
+        mouseClick(findChild(page, "rmVpnSave"));
+        page.vpn.commandFailed("invalid_profile", "endpoint: port must be 1-65535");
+        compare(findChild(page, "rmVpnFailure").text, "endpoint: port must be 1-65535");
+        page.vpn.changed();
+        compare(findChild(page, "rmVpnFailure").text, "endpoint: port must be 1-65535");
+        // Kept for the retry, which ends when the daemon goes away without an answer.
+        compare(input(page, "rmVpnPsk").text, key);
+        mouseClick(findChild(page, "rmVpnSave"));
+        page.vpn.state = "unavailable";
+        verify(!page.savePending);
+    }
+
+    function test_form_filled_once_from_saved_profile() {
+        const page = makePage({ hasProfile: false });
+        page.vpn.hasProfile = true;
+        page.vpn.profile = { endpoint: "vpn.example.com:51820", server_public_key: key, has_preshared_key: true,
+                             addresses: ["10.99.0.2/32"], dns: ["10.99.0.1"], mtu: null };
+        page.vpn.changed();
+        compare(input(page, "rmVpnAddresses").text, "10.99.0.2/32");
+        // No custom MTU leaves the field empty (the daemon's default), not "null".
+        compare(input(page, "rmVpnMtu").text, "");
+        verify(findChild(page, "rmVpnSave").enabled);
+        // An empty pre-shared key field would remove the saved key, so the page says so.
+        verify(findChild(page, "rmVpnPsk").hint.startsWith("A pre-shared key is saved"));
+        input(page, "rmVpnDns").text = "10.99.0.53";
+        page.vpn.changed();
+        compare(input(page, "rmVpnDns").text, "10.99.0.53");
+    }
+
     function test_failure_shown_until_next_action() {
         const page = makePage({ publicKey: "" });
         page.vpn.commandFailed("store_failed", "cannot write the key file");
@@ -133,6 +223,8 @@ TestCase {
 
     function test_commands_disabled_without_daemon() {
         const page = makePage({ state: "unavailable", hasProfile: false });
+        validForm(page);
+        verify(!findChild(page, "rmVpnSave").enabled);
         compare(textOf(page, "rmVpnState"), "VPN service not running");
         verify(!findChild(page, "rmVpnNetwork").visible);
         mouseClick(findChild(page, "rmVpnGenerateKeys"));

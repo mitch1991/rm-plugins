@@ -14,12 +14,15 @@ QtObject {
     property int txBytes: 0
     property int pollIntervalMs: 0
     property var calls: []
+    property var sentProfile: null
 
     signal changed()
     signal commandFailed(string code, string message)
+    signal commandSucceeded(string type)
 
     function refresh() { calls.push("refresh"); }
     function up() { calls.push("up"); }
     function down() { calls.push("down"); }
     function generateKeys() { calls.push("generateKeys"); }
+    function setProfile(p) { calls.push("setProfile"); sentProfile = p; }
 }
