@@ -22,10 +22,17 @@ for f in "$bin/rm-vpnd" "$bin/rm-vpn" "$so" "$qmd/rm-vpn.qmd" "$qmd/VpnTile.qml"
          "$qmd/VpnValidate.js" "$qmd/VpnFormat.js"; do
   [ -f "$f" ] || { echo "missing: $f" >&2; exit 1; }
 done
-# At least one kernel directory with the two modules (a partial build must not ship).
+# At least one kernel directory, and in each every module its deps.txt lists as shipped (a partial build must not ship).
 found=0
 for d in "$kmods"/*/; do
-  [ -f "${d}tun.ko" ] && [ -f "${d}wireguard.ko" ] || { echo "incomplete or missing kmods in $d" >&2; exit 1; }
+  [ -d "$d" ] || continue
+  [ -f "${d}deps.txt" ] || { echo "incomplete or missing kmods in $d (no deps.txt)" >&2; exit 1; }
+  shipped=$(sed -n 's/^shipped //p' "${d}deps.txt")
+  [ -n "$shipped" ] || { echo "incomplete or missing kmods in $d (nothing shipped)" >&2; exit 1; }
+  for m in $shipped; do
+    [ -f "$d$m.ko" ] || [ -f "$d$(printf '%s' "$m" | tr _ -).ko" ] \
+      || { echo "incomplete or missing kmods in $d: $m.ko" >&2; exit 1; }
+  done
   found=1
 done
 [ "$found" = 1 ] || { echo "no kmods in $kmods" >&2; exit 1; }
@@ -41,10 +48,12 @@ install -m 0644 "$qmd/rm-vpn.qmd" "$stage/xovi/exthome/qt-resource-rebuilder/rm-
 install -m 0644 "$qmd/VpnTile.qml" "$qmd/VpnSettings.qml" "$qmd/VpnValidate.js" "$qmd/VpnFormat.js" \
   "$stage/xovi/exthome/rm-vpn/$fw/"
 printf '%s\n' "$fw" > "$stage/FIRMWARE"
-(cd "$stage" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+(cd "$stage" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
+# A fixed mtime, so building the same tag twice gives the same zip.
+find "$stage" -exec touch -d '2000-01-01 00:00:00 UTC' {} +
 
 mkdir -p "$out"
 zipfile="$(cd "$out" && pwd)/rm-vpn-$tag-fw$fw.zip"
 rm -f "$zipfile"
-(cd "$stage" && find . -type f | LC_ALL=C sort | zip -X -q "$zipfile" -@)
+(cd "$stage" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 zip -X -q "$zipfile")
 echo "$zipfile"
