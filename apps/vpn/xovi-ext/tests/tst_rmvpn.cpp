@@ -70,6 +70,7 @@ private slots:
         vpn.up();
         QVERIFY(spy.wait(2000));
         QCOMPARE(spy.first().at(0).toString(), QStringLiteral("no_profile"));
+        QCOMPARE(spy.first().at(2).toString(), QStringLiteral("up"));
     }
 
     // The request of one type. Each request has its own connection, so a command and its follow-up refresh can
@@ -210,6 +211,7 @@ private slots:
         vpn.importConf(QString(RmVpnProtocol::MaxMessageSize, QLatin1Char('a')));
         QCOMPARE(failed.count(), 1);
         QCOMPARE(failed.first().at(0).toString(), QStringLiteral("client:too_long"));
+        QCOMPARE(failed.first().at(2).toString(), QStringLiteral("import_conf"));
         QCOMPARE(changed.count(), 0);
         // Give a connection that should not exist the chance to arrive.
         QTest::qWait(100);
@@ -225,6 +227,7 @@ private slots:
         vpn.refresh();
         QVERIFY(spy.wait(2000));
         QCOMPARE(spy.first().at(0).toString(), QStringLiteral("client:too_long"));
+        QCOMPARE(spy.first().at(2).toString(), QStringLiteral("status"));
         QCOMPARE(vpn.state(), QStringLiteral("unavailable"));
     }
 
@@ -293,6 +296,7 @@ private slots:
         vpn.listHomes();
         QVERIFY(failed.wait(2000));
         QCOMPARE(failed.first().at(0).toString(), QStringLiteral("client:malformed"));
+        QCOMPARE(failed.first().at(2).toString(), QStringLiteral("list_homes"));
         QCOMPARE(homes.count(), 1);
         QCOMPARE(vpn.homes().size(), 1);
     }

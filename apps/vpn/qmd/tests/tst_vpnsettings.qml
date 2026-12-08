@@ -183,7 +183,7 @@ TestCase {
         validForm(page);
         input(page, "rmVpnPsk").text = key;
         mouseClick(findChild(page, "rmVpnSave"));
-        page.vpn.commandFailed("invalid_profile", "endpoint: port must be 1-65535");
+        page.vpn.commandFailed("invalid_profile", "endpoint: port must be 1-65535", "set_profile");
         compare(findChild(page, "rmVpnFailure").text, "endpoint: port must be 1-65535");
         page.vpn.changed();
         compare(findChild(page, "rmVpnFailure").text, "endpoint: port must be 1-65535");
@@ -245,7 +245,7 @@ TestCase {
         compare(page.vpn.sentProfile.remove_preshared_key, true);
         verify(!remove.enabled);
         // A failed save keeps the choice for the retry.
-        page.vpn.commandFailed("bad_request", "dns: entry 1: must be a unicast IP address");
+        page.vpn.commandFailed("bad_request", "dns: entry 1: must be a unicast IP address", "set_profile");
         verify(page.removePsk);
         mouseClick(findChild(page, "rmVpnSave"));
         page.vpn.commandSucceeded("set_profile");
@@ -363,7 +363,7 @@ TestCase {
             { tag: "error", act: page => { page.vpn.commandSucceeded("up"); page.vpn.state = "error";
                                            page.vpn.changed(); },
               result: "Failed", calls: ["up", "down"] },
-            { tag: "up rejected", act: page => { page.vpn.commandFailed("no_profile", "no profile saved"); },
+            { tag: "up rejected", act: page => { page.vpn.commandFailed("no_profile", "no profile saved", "up"); },
               result: "Failed: no profile saved", calls: ["up"] },
             { tag: "turned off elsewhere", act: page => { page.vpn.commandSucceeded("up"); page.vpn.state = "connecting";
                                                           page.vpn.changed(); page.vpn.state = "off";
@@ -393,7 +393,7 @@ TestCase {
 
     function test_up_acknowledged_after_a_failure_is_taken_down() {
         const page = testPage({ state: "off" });
-        page.vpn.commandFailed("client:unreachable", "the VPN service did not answer");
+        page.vpn.commandFailed("client:unreachable", "the VPN service did not answer", "status");
         verify(!page.testing);
         compare(page.vpn.calls, ["up"]);
         page.vpn.commandSucceeded("up");
@@ -437,11 +437,131 @@ TestCase {
         verify(page.vpn.calls.every(c => c !== "up" && c !== "down"));
     }
 
+    function test_kill_switch() {
+        const page = makePage({});
+        const button = findChild(page, "rmVpnToggleKillSwitch");
+        compare(button.text, "Turn kill switch on");
+        mouseClick(button);
+        compare(page.vpn.calls, ["setKillSwitch true"]);
+        // Shown at once, and off until the status reports it, so a second tap does not resend the same value.
+        verify(textOf(page, "rmVpnKillSwitch").startsWith("Kill switch: on."));
+        verify(!button.enabled);
+        page.vpn.commandSucceeded("set_kill_switch");
+        compare(textOf(page, "rmVpnFailure"), "Kill switch turned on");
+        page.vpn.changed();
+        verify(!button.enabled);
+        page.vpn.killSwitch = true;
+        page.vpn.changed();
+        verify(button.enabled);
+        page.vpn.calls = [];
+        mouseClick(button);
+        compare(page.vpn.calls, ["setKillSwitch false"]);
+        // A failed status poll does not end it; a failed set_kill_switch does.
+        page.vpn.commandFailed("client:too_long", "", "status");
+        verify(!button.enabled);
+        page.vpn.commandFailed("store_failed", "cannot write the settings", "set_kill_switch");
+        verify(button.enabled);
+        compare(button.text, "Turn kill switch off");
+        page.vpn.state = "unavailable";
+        verify(!button.enabled);
+    }
+
+    readonly property var savedProfile: ({ endpoint: "vpn.example.com:51820", server_public_key: key,
+                                           has_preshared_key: true, addresses: ["10.99.0.2/32"], dns: ["10.99.0.1"],
+                                           mtu: 1420, persistent_keepalive: null })
+
+    function test_keepalive_sends_the_saved_profile_only() {
+        const page = makePage({ profile: savedProfile });
+        const toggle = findChild(page, "rmVpnToggleKeepalive");
+        // Unsaved edits, a typed pre-shared key among them, are neither sent nor cleared by a keepalive change.
+        input(page, "rmVpnEndpoint").text = "other.example.com:51820";
+        input(page, "rmVpnPsk").text = otherKey;
+        compare(toggle.text, "Turn keepalive on (25 s)");
+        mouseClick(toggle);
+        compare(page.vpn.calls, ["setProfile"]);
+        // The same types as Save sends (text).
+        compare(page.vpn.sentProfile, { endpoint: "vpn.example.com:51820", server_public_key: key,
+                                        addresses: ["10.99.0.2/32"], dns: ["10.99.0.1"], mtu: "1420",
+                                        persistent_keepalive: "25" });
+        verify(!findChild(page, "rmVpnSave").enabled);
+        verify(!findChild(page, "rmVpnRemovePsk").enabled);
+        // A failed status poll leaves the keepalive save pending.
+        page.vpn.commandFailed("client:unreachable", "the VPN service did not answer", "status");
+        verify(!findChild(page, "rmVpnSave").enabled);
+        page.vpn.commandSucceeded("set_profile");
+        compare(page.notice, "Keepalive saved");
+        compare(input(page, "rmVpnPsk").text, otherKey);
+        // Until a status shows the new profile, the page shows the value sent and the toggle waits for it.
+        compare(textOf(page, "rmVpnKeepalive"),
+                "Keepalive: every 25 s. Keeps the tunnel open behind NAT; uses more battery.");
+        page.vpn.changed();
+        verify(!toggle.enabled);
+        page.vpn.profile = Object.assign({}, savedProfile, { persistent_keepalive: 25 });
+        page.vpn.changed();
+        verify(toggle.enabled);
+        compare(toggle.text, "Turn keepalive off");
+        mouseClick(toggle);
+        compare(page.vpn.sentProfile.persistent_keepalive, "");
+        page.vpn.commandFailed("store_failed", "cannot write the profile", "set_profile");
+        verify(toggle.enabled);
+        compare(toggle.text, "Turn keepalive off");
+        compare(textOf(page, "rmVpnFailure"), "cannot write the profile");
+    }
+
+    function test_save_right_after_a_keepalive_change_keeps_it() {
+        const page = makePage({ profile: savedProfile });
+        page.vpn.changed();
+        mouseClick(findChild(page, "rmVpnToggleKeepalive"));
+        page.vpn.commandSucceeded("set_profile");
+        // The status still has the old profile.
+        mouseClick(findChild(page, "rmVpnSave"));
+        compare(page.vpn.sentProfile.persistent_keepalive, "25");
+        compare(page.vpn.sentProfile.mtu, "1420");
+    }
+
+    function test_keepalive_keeps_a_pending_psk_removal() {
+        const page = makePage({ profile: savedProfile });
+        page.vpn.changed();
+        mouseClick(findChild(page, "rmVpnRemovePsk"));
+        verify(page.removePsk);
+        mouseClick(findChild(page, "rmVpnToggleKeepalive"));
+        page.vpn.commandSucceeded("set_profile");
+        page.vpn.profile = Object.assign({}, savedProfile, { persistent_keepalive: 25 });
+        page.vpn.changed();
+        verify(page.removePsk);
+    }
+
+    function test_keepalive_needs_a_profile() {
+        const page = makePage({ hasProfile: false, profile: ({}) });
+        verify(!findChild(page, "rmVpnToggleKeepalive").enabled);
+        page.setKeepalive(true);
+        compare(page.vpn.calls, []);
+    }
+
+    function test_save_keeps_the_keepalive() {
+        const page = makePage({ profile: Object.assign({}, savedProfile, { persistent_keepalive: 25 }) });
+        page.vpn.changed();
+        mouseClick(findChild(page, "rmVpnSave"));
+        compare(page.vpn.sentProfile.persistent_keepalive, "25");
+        page.vpn.profile = savedProfile;
+        page.savePending = false;
+        mouseClick(findChild(page, "rmVpnSave"));
+        compare(page.vpn.sentProfile.persistent_keepalive, "");
+    }
+
+    function test_repair_and_uninstall_are_cli_commands() {
+        const page = makePage({ state: "unavailable" });
+        // Shown also without the daemon: that is when repair is needed.
+        compare(textOf(page, "rmVpnCommand0"), "journalctl -u rm-vpnd.service");
+        compare(textOf(page, "rmVpnCommand2"), "/home/root/rm-plugins/vpn/bin/rm-vpn repair");
+        compare(textOf(page, "rmVpnCommand3"), "/home/root/rm-plugins/vpn/bin/rm-vpn uninstall");
+    }
+
     function test_failure_shown_until_next_action() {
         const page = makePage({ publicKey: "" });
-        page.vpn.commandFailed("store_failed", "cannot write the key file");
+        page.vpn.commandFailed("store_failed", "cannot write the key file", "generate_keys");
         compare(textOf(page, "rmVpnFailure"), "cannot write the key file");
-        page.vpn.commandFailed("client:unreachable", "");
+        page.vpn.commandFailed("client:unreachable", "", "status");
         compare(textOf(page, "rmVpnFailure"), "client:unreachable");
         mouseClick(findChild(page, "rmVpnGenerateKeys"));
         compare(textOf(page, "rmVpnFailure"), "");

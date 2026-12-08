@@ -126,14 +126,14 @@ TestCase {
 
     function test_failure_shown_until_state_changes() {
         const tile = makeTile({ state: "off" });
-        tile.vpn.commandFailed("kernel_not_supported", "Software version 9.9 is not supported yet");
-        compare(statusOf(tile), "Software version 9.9 is not supported yet");
+        tile.vpn.commandFailed("kernel_not_supported", "Software version 9.9 is not supported yet", "up");
+        compare(statusOf(tile), "Software version 9.9 is not supported yet", "up");
         tile.vpn.changed();
-        compare(statusOf(tile), "Software version 9.9 is not supported yet");
+        compare(statusOf(tile), "Software version 9.9 is not supported yet", "up");
         tile.vpn.state = "connecting";
         tile.vpn.changed();
         compare(statusOf(tile), "VPN connecting…");
-        tile.vpn.commandFailed("client:unreachable", "");
+        tile.vpn.commandFailed("client:unreachable", "", "status");
         compare(statusOf(tile), "client:unreachable");
         mouseClick(toggleOf(tile));
         compare(statusOf(tile), "VPN connecting…");
@@ -141,7 +141,7 @@ TestCase {
 
     function test_failure_cleared_when_text_opens_settings() {
         const tile = makeTile({ state: "unavailable" });
-        tile.vpn.commandFailed("client:unreachable", "");
+        tile.vpn.commandFailed("client:unreachable", "", "status");
         compare(statusOf(tile), "client:unreachable");
         mouseClick(findChild(tile, "rmVpnStatus"));
         compare(statusOf(tile), "VPN service not running");
