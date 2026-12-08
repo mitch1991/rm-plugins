@@ -1,4 +1,4 @@
-//! The protected store (DESIGN §6): the private key, the profile and the home networks (DESIGN §7), `0600` files in
+//! The protected store (DESIGN §6): the private key, the profile, the home networks (DESIGN §7) and the settings, `0600` files in
 //! a `0700` directory under [`rm_common::paths::DATA_DIR`].
 
 use std::ffi::{CString, OsStr};
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rm_common::ipc::{HomeNetwork, ProfileInput};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::home::{Gateway, Home, HomeError, MAX_HOMES};
@@ -23,6 +23,7 @@ use crate::profile::{Cidr, Profile, ProfileError};
 pub const PRIVATE_KEY_FILE: &str = "private.key";
 pub const PROFILE_FILE: &str = "profile.json";
 pub const HOMES_FILE: &str = "homes.json";
+pub const SETTINGS_FILE: &str = "settings.json";
 /// All files are far smaller; a bigger one was not written by the daemon and is not read into memory.
 const MAX_FILE_SIZE: u64 = 64 * 1024;
 /// Fixed encoding buffer for the profile. The canonical profile, even with every list full, is under 2 KiB.
@@ -147,6 +148,14 @@ struct StoredProfile<'a> {
     persistent_keepalive: Option<u16>,
 }
 
+/// The user's choices that are not part of the profile. A missing field takes its default and an unknown one is
+/// ignored, so a file written by an older or a newer daemon (after a downgrade) still loads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub kill_switch: bool,
+}
+
 pub struct Store {
     /// Only for error messages and listing leftovers.
     dir: PathBuf,
@@ -201,7 +210,7 @@ impl Store {
         for entry in fs::read_dir(&self.dir).map_err(io_err("list", &self.dir))? {
             let name = entry.map_err(io_err("list", &self.dir))?.file_name();
             let text = name.to_string_lossy();
-            let ours = [PRIVATE_KEY_FILE, PROFILE_FILE, HOMES_FILE]
+            let ours = [PRIVATE_KEY_FILE, PROFILE_FILE, HOMES_FILE, SETTINGS_FILE]
                 .iter()
                 .any(|f| text.starts_with(f));
             match (ours && text.ends_with(TMP_SUFFIX)).then(|| self.unlinkat(&name)) {
@@ -374,6 +383,26 @@ impl Store {
             source: e.into(),
         })?;
         self.write(HOMES_FILE, &json)
+    }
+
+    /// The defaults when nothing was saved yet.
+    pub fn load_settings(&self) -> Result<Settings, StoreError> {
+        let Some(json) = self.read(SETTINGS_FILE)? else {
+            return Ok(Settings::default());
+        };
+        serde_json::from_slice(&json).map_err(|e| {
+            let at = format!("not settings (line {}, column {})", e.line(), e.column());
+            self.corrupt(SETTINGS_FILE, at)
+        })
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
+        let json = serde_json::to_vec(settings).map_err(|e| StoreError::Io {
+            op: "encode",
+            path: self.dir.join(SETTINGS_FILE),
+            source: e.into(),
+        })?;
+        self.write(SETTINGS_FILE, &json)
     }
 
     fn corrupt(&self, name: &str, reason: String) -> StoreError {
@@ -689,5 +718,22 @@ pub(crate) mod tests {
         fs::write(&leftover, "x").unwrap();
         Store::open(&moved).unwrap();
         assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn settings_default_to_off_and_are_saved_0600() {
+        let tmp = TempDir::new("store-settings");
+        let store = Store::open(&tmp.0).unwrap();
+        assert_eq!(store.load_settings().unwrap(), Settings::default());
+        let on = Settings { kill_switch: true };
+        store.save_settings(&on).unwrap();
+        assert_eq!(store.load_settings().unwrap(), on);
+        assert_eq!(mode(&tmp.0.join(SETTINGS_FILE)), 0o600);
+        // An older or newer file loads; a garbled one is an error, not the default.
+        fs::write(tmp.0.join(SETTINGS_FILE), "{\"x\":1}").unwrap();
+        assert_eq!(store.load_settings().unwrap(), Settings::default());
+        fs::write(tmp.0.join(SETTINGS_FILE), "{\"kill_switch\":1}").unwrap();
+        let err = store.load_settings().unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt { .. }), "{err:?}");
     }
 }
