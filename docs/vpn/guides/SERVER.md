@@ -30,16 +30,32 @@ PublicKey = <public key shown on the tablet>
 AllowedIPs = 10.99.0.2/32
 ```
 
-Enable forwarding and NAT (replace `eth0` with the WAN interface):
+Enable forwarding and NAT persistently (replace `eth0` with the WAN interface).
 
 ```sh
-sysctl -w net.ipv4.ip_forward=1
-nft add table ip nat
-nft 'add chain ip nat postrouting { type nat hook postrouting priority 100; }'
-nft add rule ip nat postrouting ip saddr 10.99.0.0/24 oifname "eth0" masquerade
+# /etc/sysctl.d/99-wireguard.conf
+net.ipv4.ip_forward=1
 ```
 
-Allow UDP `51820` in and forwarding from `wg0` to `eth0`. Start with `wg-quick up wg0`.
+```nft
+# /etc/nftables.conf  (merge into your existing rules; the input chain must also accept udp dport 51820)
+table inet filter {
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+    ct state established,related accept
+    iifname "wg0" oifname "eth0" accept
+  }
+}
+table ip nat {
+  chain postrouting {
+    type nat hook postrouting priority 100;
+    ip saddr 10.99.0.0/24 oifname "eth0" masquerade
+  }
+}
+```
+
+Apply with `sysctl --system` and `nft -f /etc/nftables.conf`, enable the `nftables` service, and start the tunnel with
+`systemctl enable --now wg-quick@wg0`.
 
 ## OPNsense walkthrough
 
