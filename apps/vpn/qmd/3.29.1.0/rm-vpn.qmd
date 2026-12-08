@@ -29,3 +29,48 @@ AFFECT /qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml
         }
     END TRAVERSE
 END AFFECT
+
+; Settings → VPN tab (DESIGN §5.2). Sidebar entries come from SettingsModel, a C++ model, so the entry is inserted
+; after its Repeater. The page loader's switch returns null for a page it does not know, so the VPN page has its own
+; Loader, again from disk. The page number only has to differ from SettingsModel.SettingsPage's values;
+; VpnTile.qml opens Settings with the same number (CI qmd-test checks that both match).
+; Inlined code can break the whole Settings view, so it only uses names the stock sidebar already uses there
+; (ArkTokens, showLabels, root._selectedPage, sidebarTimer, payloadLoader); see the manual check in the README.
+AFFECT /qml/device/view/settings/Settings.qml
+    TRAVERSE Item > FocusScope#settingsSidebar > ColumnLayout#settingsColumn
+        LOCATE AFTER Repeater#settingsRepeater
+        INSERT {
+            ArkControls.SidebarItem {
+                id: _rmVpnSidebarItem
+                readonly property int page: 1000
+                type: ArkTokens.Sidebar.primary
+                text: showLabels ? qsTr("VPN") : ""
+                iconSource: "qrc:/ark/icons/padlock"
+                highlighted: root._selectedPage === page
+                focusPolicy: Qt.StrongFocus
+                Layout.fillWidth: true
+                onTriggered: {
+                    root._selectedPage = page;
+                    sidebarTimer.running = true;
+                }
+            }
+        }
+    END TRAVERSE
+    TRAVERSE Item
+        LOCATE AFTER Loader#payloadLoader
+        INSERT {
+            Loader {
+                id: _rmVpnPage
+                // payloadLoader is empty on this page (its switch returns null), so its area is the stock page area.
+                anchors.fill: payloadLoader
+                active: root._selectedPage === _rmVpnSidebarItem.page
+                source: "file:///home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnSettings.qml"
+                ArkControls.Label {
+                    anchors.centerIn: parent
+                    visible: _rmVpnPage.status === Loader.Error
+                    text: qsTr("Could not load the VPN page: rm-vpn files missing or out of date. Reinstall rm-vpn.")
+                }
+            }
+        }
+    END TRAVERSE
+END AFFECT

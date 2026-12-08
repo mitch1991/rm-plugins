@@ -14,6 +14,13 @@ unknown version loads no patches.
 - `VpnTile.qml`: the tile. Off / Connecting / On (handshake age) / Error, tap toggles (Error and Connecting turn the
   VPN off), long press opens Settings, disabled with "Set up VPN in Settings" without a profile (then a tap on the
   text opens Settings), "Home network" hint (information only). Uses `RmVpn` from `rm-vpn.so`.
+- `rm-vpn.qmd` also patches the Settings view (`/qml/device/view/settings/Settings.qml`): a "VPN" `SidebarItem` after
+  `settingsRepeater` (the sidebar model is C++, so no model row can be added) and a `Loader` for the page after
+  `payloadLoader`. The stock page `switch` returns `null` for unknown pages, so the VPN tab is page `1000`, a number
+  `SettingsModel.SettingsPage` does not use; the tile's long press opens Settings with `{ index: 1000 }`.
+- `VpnSettings.qml`: the VPN tab. Status (state, server, handshake, traffic, home network) and key pair (generate on
+  the tablet, public key as text; replacing it needs a second tap). The profile form, test connection, home networks
+  and advanced settings follow (docs/vpn/TASKS.md T17).
 
 Installed paths on the tablet (`tools/deploy.sh`, T18). The tile path carries the software version like the patch,
 because the tile uses that version's xochitl types; T18 installs each version's tile next to the others:
@@ -22,19 +29,19 @@ because the tile uses that version's xochitl types; T18 installs each version's 
 |---|---|
 | `rm-vpn.qmd` | `/home/root/xovi/exthome/qt-resource-rebuilder/rm-vpn-3.29.1.0.qmd` |
 | `VpnTile.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml` |
+| `VpnSettings.qml` | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnSettings.qml` |
+| `VpnFormat.js` (used by both) | `/home/root/xovi/exthome/rm-vpn/3.29.1.0/VpnFormat.js` |
 
 The tile is loaded from disk instead of being inlined in the patch: if `VpnTile.qml` or `rm-vpn.so` is missing, the
 Loader only logs an error and the stock panel keeps working. Importing `com.rmvpn` in the patch would break the whole
 quick settings window instead.
 
 The patch binds `windowNavigator` of the window's `BaseView` (`id: root`) to the tile. Polling (5 s) runs only
-while the tile and its window are visible. Long press opens `settings/window/main` for now; T17 adds the VPN tab
-and passes its page index.
+while the tile, or the VPN tab, and its window are visible.
 
 ## Tests
 
-`tests/tst_vpntile.qml` runs the tile against test doubles of `RmVpn`, `QuickSettingsToggle` and `ark.controls`
-(`tests/stubs`), in CI job `qmd-test`:
+`tests/tst_vpntile.qml` and `tst_vpnsettings.qml` run the tile and the tab against test doubles of `RmVpn`, `QuickSettingsToggle` and `ark.controls` (`tests/stubs`), in CI job `qmd-test`:
 
     QT_QPA_PLATFORM=offscreen qmltestrunner -import tests/stubs -input tests
 
@@ -43,5 +50,19 @@ after each change, with the QML carved from that version's `xochitl`:
 
     qmldiff apply-diffs --version 3.29.1.0 <qml root> <out> 3.29.1.0/rm-vpn.qmd
 
-`<qml root>` holds the file at `qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml`. The output must report
-`1 diff(s) applied`; with any other `--version` nothing is written.
+`<qml root>` holds the files at `qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml` and
+`qml/device/view/settings/Settings.qml`. The output must report `1 diff(s) applied` for each; with any other
+`--version` nothing is written.
+
+The Settings code is inlined into xochitl's `Settings.qml`, so a name that does not resolve there breaks the whole
+Settings view, not just the VPN tab. `qmlformat` only checks the syntax, so for each new software version also check
+in that version's `Settings.qml`:
+
+- `import ark.tokens as ArkTokens` and `import ark.controls as ArkControls` are there.
+- `showLabels` is a root property, used by the stock Back item in `settingsColumn`.
+- `sidebarTimer`, `settingsSidebar`, `settingsColumn`, `settingsRepeater` and `payloadLoader` are ids in the file.
+- `_selectedPage` is a `property int`, `onOpened` sets it straight from the `index` argument, and the
+  `payloadLoader` switch returns `null` for an unknown page.
+- `1000` is not a `SettingsModel.SettingsPage` value.
+
+CI job `qmd-test` checks that the page number in `rm-vpn.qmd` and in `VpnTile.qml` match.
