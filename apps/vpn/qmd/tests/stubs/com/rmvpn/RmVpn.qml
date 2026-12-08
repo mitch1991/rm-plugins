@@ -8,6 +8,7 @@ QtObject {
     property bool hasProfile: true
     property int lastHandshakeSecs: -1
     property bool homeNetwork: false
+    property bool killSwitch: false
     property var profile: ({})
     property string publicKey: ""
     property int rxBytes: 0
@@ -26,6 +27,7 @@ QtObject {
     function down() { calls.push("down"); }
     function generateKeys() { calls.push("generateKeys"); }
     function setProfile(p) { calls.push("setProfile"); sentProfile = p; }
+    function setKillSwitch(enabled) { calls.push("setKillSwitch " + enabled); }
     function markHome() { calls.push("markHome"); }
     function listHomes() { calls.push("listHomes"); }
     function removeHome(gatewayIpv4, gatewayMac, ssid) {

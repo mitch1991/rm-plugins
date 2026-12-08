@@ -172,9 +172,15 @@ inside xochitl, and the polling stops when the panel closes (rm-vpnd gets no `st
 **T17 status (parts 1–3):** the patch adds a "VPN" sidebar entry and a disk-loaded page (`1000`, see the qmd README)
 to the 3.29.1.0 `Settings.qml`. `VpnSettings.qml` has status, on-device keygen with the public key as text, and
 server/tunnel fields with live validation (`VpnValidate.js`) and Save through `RmVpn.setProfile`, test connection
-(up, 20 s for a handshake, down only if the test started it) and home networks (mark, list, remove). Still to do:
-QR code, advanced settings and repair/uninstall from the UI (T17d), which need new support in `rm-vpn.so` or the
-daemon. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
+(up, 20 s for a handshake, down only if the test started it), home networks (mark, list, remove) and Advanced
+(T17d): a kill switch toggle (`setKillSwitch`), a keepalive toggle that saves the *saved* profile with only
+`persistent_keepalive` changed (25 s or off; no pre-shared key is sent, so the daemon keeps it, and Save carries the
+saved keepalive along) and the USB SSH commands for the log, status, repair and uninstall. Repair and uninstall stay
+CLI-only on purpose: they are needed when the daemon or (after an update) xovi and the page are gone, and a QProcess
+in xochitl would let a UI plugin start root commands. Still to do (T17f): the public key as a QR code and version
+info, both from rm-vpnd (the Rust `qrcode` crate renders the module matrix, sent over IPC and drawn by QML, which
+cannot encode QR itself; vendoring a C++ encoder into `rm-vpn.so` would be larger and a second copy of the key
+logic). T18 must install the CLI as `/home/root/rm-plugins/vpn/bin/rm-vpn`, the path the page shows. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
 and page look right. Also check whether the Settings `Loader` unloads the page when Settings closes: a test connection
 running then cannot send its `down` (rm-vpn.so's request socket goes with the page), so the tunnel it started stays up.
 

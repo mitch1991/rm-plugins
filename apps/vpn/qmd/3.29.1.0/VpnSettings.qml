@@ -1,5 +1,5 @@
 // Settings → VPN page (DESIGN §5.2), loaded by rm-vpn.qmd into xochitl's Settings view: status, key pair, the
-// server/tunnel profile, test connection and home networks. Secrets typed here only pass through RmVpn.setProfile to
+// server/tunnel profile, test connection, home networks and advanced settings. Secrets typed here only pass through RmVpn.setProfile to
 // rm-vpnd; the page never shows the private or pre-shared key (the daemon does not send them).
 import QtQuick
 import QtQuick.Layouts
@@ -32,6 +32,13 @@ Flickable {
     property string failure: ""
     property string notice: ""
     property bool savePending: false
+    // A keepalive change in flight; kept apart from `savePending` so its reply does not clear the form's key field.
+    property bool keepalivePending: false
+    // DESIGN §5.2: off by default, 25 s when on.
+    readonly property int keepaliveSecs: 25
+    // Where the release installs the CLI (DESIGN §9, next to rm-vpnd).
+    readonly property string cliPath: "/home/root/rm-plugins/vpn/bin/rm-vpn"
+    readonly property bool keepaliveOn: (vpn.profile?.persistent_keepalive ?? 0) > 0
     // The next save removes the saved pre-shared key; an empty field keeps it (the daemon never sends it back).
     property bool removePsk: false
     // The saved profile the removal was chosen for: another client saving meanwhile disarms it, so a later save does
@@ -53,7 +60,7 @@ Flickable {
     readonly property string shownKey: vpn.publicKey
     onShownKeyChanged: confirmReplaceKeys = false
     // A save the daemon never answered (it went away) must not leave the button on "Saving…".
-    onAvailableChanged: if (!available) confirmReplaceKeys = savePending = false
+    onAvailableChanged: if (!available) confirmReplaceKeys = savePending = keepalivePending = false
     readonly property bool formValid: endpointField.error === "" && serverKeyField.error === ""
         && pskField.error === "" && addressesField.error === "" && dnsField.error === "" && mtuField.error === ""
 
@@ -170,7 +177,28 @@ Flickable {
             remove_preshared_key: removePsk,
             addresses: Validate.splitList(addressesField.text),
             dns: Validate.splitList(dnsField.text),
-            mtu: mtuField.text.trim()
+            mtu: mtuField.text.trim(),
+            // The form has no keepalive field; leaving it out would turn it off.
+            persistent_keepalive: vpn.profile?.persistent_keepalive ?? ""
+        });
+    }
+
+    // Saves the saved profile with only the keepalive changed, so unsaved edits in the form are not sent with it. No
+    // pre-shared key is sent, which keeps the saved one (the server key is the saved one too).
+    function setKeepalive(on) {
+        failure = "";
+        notice = "";
+        const p = vpn.profile;
+        if (!vpn.hasProfile || !p)
+            return;
+        keepalivePending = true;
+        vpn.setProfile({
+            endpoint: p.endpoint,
+            server_public_key: p.server_public_key,
+            addresses: p.addresses ?? [],
+            dns: p.dns ?? [],
+            mtu: p.mtu ?? "",
+            persistent_keepalive: on ? keepaliveSecs : ""
         });
     }
 
@@ -210,7 +238,7 @@ Flickable {
     Connections {
         target: page.vpn
         function onCommandFailed(code, message) {
-            page.savePending = false;
+            page.savePending = page.keepalivePending = false;
             page.failure = message !== "" ? message : code;
             // The signal names no command, so before `up` is acknowledged any failure (a status poll too) ends the
             // test; `testStarted` stays set, so an `up` that still succeeds is taken down when acknowledged.
@@ -230,6 +258,11 @@ Flickable {
                 // The test already ended (a failure arrived first): take down what it brought up.
                 if (!page.testing)
                     page.finishTest(page.testResult);
+            }
+            if (type === "set_profile" && page.keepalivePending) {
+                page.keepalivePending = false;
+                page.notice = qsTr("Keepalive saved");
+                return;
             }
             if (type !== "set_profile" || !page.savePending)
                 return;
@@ -422,7 +455,7 @@ Flickable {
 
         ArkControls.Button {
             objectName: "rmVpnSave"
-            enabled: page.available && page.formValid && !page.savePending
+            enabled: page.available && page.formValid && !page.savePending && !page.keepalivePending
             text: page.savePending ? qsTr("Saving…") : qsTr("Save")
             onClicked: page.save()
         }
@@ -496,6 +529,74 @@ Flickable {
                         page.notice = "";
                         page.vpn.removeHome(modelData.gateway_ipv4, modelData.gateway_mac, modelData.ssid ?? "");
                     }
+                }
+            }
+        }
+
+        Section { text: qsTr("Advanced") }
+        ArkControls.Label {
+            objectName: "rmVpnKillSwitch"
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: (page.vpn.killSwitch ? qsTr("Kill switch: on.") : qsTr("Kill switch: off.")) + " "
+                + qsTr("When on, traffic is blocked instead of leaving outside the tunnel if the tunnel fails. Only active "
+                + "while the VPN is on; USB is never blocked.")
+        }
+        ArkControls.Button {
+            objectName: "rmVpnToggleKillSwitch"
+            enabled: page.available
+            text: page.vpn.killSwitch ? qsTr("Turn kill switch off") : qsTr("Turn kill switch on")
+            onClicked: {
+                page.failure = "";
+                page.notice = "";
+                page.vpn.setKillSwitch(!page.vpn.killSwitch);
+            }
+        }
+        ArkControls.Label {
+            objectName: "rmVpnKeepalive"
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: page.keepaliveOn
+                ? qsTr("Keepalive: every %1 s. Keeps the tunnel open behind NAT; uses more battery.")
+                    .arg(page.vpn.profile.persistent_keepalive)
+                : qsTr("Keepalive: off. Turn it on if the tunnel stops working after the tablet has been idle.")
+        }
+        ArkControls.Button {
+            objectName: "rmVpnToggleKeepalive"
+            enabled: page.available && page.vpn.hasProfile && !page.savePending && !page.keepalivePending
+            text: page.keepaliveOn ? qsTr("Turn keepalive off") : qsTr("Turn keepalive on (%1 s)").arg(page.keepaliveSecs)
+            onClicked: page.setKeepalive(!page.keepaliveOn)
+        }
+        // Repair and uninstall stay on the command line: they are needed when the daemon or, after a software update,
+        // xovi and this page are gone, and running them from xochitl would let a UI plugin start root commands.
+        ArkControls.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("Diagnostics, repair and uninstall: connect the tablet by USB, run ssh root@10.11.99.1, then:")
+        }
+        Repeater {
+            model: [
+                { command: "journalctl -u rm-vpnd.service", what: qsTr("Show the VPN service log.") },
+                { command: page.cliPath + " status", what: qsTr("Show the VPN status.") },
+                { command: page.cliPath + " repair", what: qsTr("Reinstall the VPN service after a software update.") },
+                { command: page.cliPath + " uninstall", what: qsTr("Remove the VPN service. Keys and profile are kept.") }
+            ]
+            delegate: ColumnLayout {
+                required property var modelData
+                required property int index
+                Layout.fillWidth: true
+                spacing: 0
+                ArkControls.Label {
+                    objectName: "rmVpnCommand" + index
+                    Layout.fillWidth: true
+                    wrapMode: Text.WrapAnywhere
+                    font.family: "monospace"
+                    text: modelData.command
+                }
+                ArkControls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: modelData.what
                 }
             }
         }
