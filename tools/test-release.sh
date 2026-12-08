@@ -27,7 +27,7 @@ zip=$($pkg 3.29.1.0 v0.1.0 "$t/bin" "$t/kmods" "$t/rm-vpn.so" "$t/out")
 [ "$(basename "$zip")" = "rm-vpn-v0.1.0-fw3.29.1.0.zip" ] || fail "zip name: $zip"
 mkdir "$t/x" && unzip -q "$zip" -d "$t/x"
 for p in plugin/bin/rm-vpnd plugin/bin/rm-vpn plugin/kmods/6.12.49-imx/wireguard.ko xovi/extensions.d/rm-vpn.so \
-         xovi/exthome/qt-resource-rebuilder/rm-vpn-3.29.1.0.qmd xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml xovi/exthome/rm-vpn/3.29.1.0/vpn-network.svg FIRMWARE SHA256SUMS; do
+         xovi/exthome/qt-resource-rebuilder/rm-vpn-3.29.1.0.qmd xovi/exthome/rm-vpn/3.29.1.0/VpnTile.qml xovi/exthome/rm-vpn/3.29.1.0/vpn-network.svg xovi/exthome/rm-vpn/3.29.1.0/vpn-network-error.svg FIRMWARE SHA256SUMS; do
   [ -f "$t/x/$p" ] || fail "missing in zip: $p"
 done
 [ -x "$t/x/plugin/bin/rm-vpn" ] || fail "rm-vpn is not executable"

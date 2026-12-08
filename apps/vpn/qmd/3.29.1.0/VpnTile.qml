@@ -1,10 +1,9 @@
-// Quick settings VPN tile (DESIGN §5.1), loaded by rm-vpn.qmd into xochitl's QuickSettingsWindow. Only the button, no text: a remote
-// control only: the state comes from rm-vpnd through RmVpn, and the tile never changes it by itself.
+// Quick settings VPN tile (DESIGN §5.1), loaded by rm-vpn.qmd into xochitl's QuickSettingsWindow. A single button without text.
+// A remote control only: the state comes from rm-vpnd through RmVpn, and the tile never changes it by itself.
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Window
 import xofm.libs.settings // QuickSettingsToggle
-import ark.controls as ArkControls
 import com.rmvpn 1.0
 
 RowLayout {
@@ -21,9 +20,17 @@ RowLayout {
     readonly property bool available: vpn.state !== "unavailable"
     readonly property bool canToggle: available && vpn.hasProfile
 
+    // A failed up()/down() shows the alert icon until the next state change or tap; this instance is not the
+    // Settings tab's, so that tab never sees the failure.
+    property bool failed: false
+
     function toggle() {
-        if (!canToggle)
+        failed = false;
+        // The button stays enabled so that a long press or tap reaches Settings without a profile or daemon.
+        if (!canToggle) {
+            openSettings();
             return;
+        }
         // Error and Connecting are still "on" for the daemon (DESIGN §7a), so a tap turns them off.
         if (vpn.state === "off")
             vpn.up();
@@ -41,7 +48,6 @@ RowLayout {
         windowNavigator.close("settings/window/quicksettings");
     }
 
-    spacing: ArkControls.Values.spacing.small * 2
     // Refresh whenever the panel opens; the guard keeps the window being set during creation from adding a second
     // request to the one in onCompleted.
     property bool completed: false
@@ -51,13 +57,25 @@ RowLayout {
         vpn.refresh();
     }
 
+    Connections {
+        target: tile.vpn
+        function onCommandFailed(code, message) {
+            tile.failed = true;
+        }
+        function onChanged() {
+            tile.failed = false;
+        }
+    }
+
     QuickSettingsToggle {
         id: toggleButton
         objectName: "rmVpnToggle"
-        // Not a stock icon: installed next to this file (a globe, so it does not read as a lock).
-        iconSource: "file:///home/root/xovi/exthome/rm-vpn/3.29.1.0/vpn-network.svg"
-        selected: tile.vpn.state === "on" || tile.vpn.state === "connecting" || tile.vpn.state === "error"
-        enabled: tile.canToggle
+        Accessible.name: qsTr("VPN")
+        // Not stock icons: installed next to this file (a globe, so it does not read as a lock). The alert variant
+        // marks a failed command or the error state, so a broken tunnel never looks connected.
+        iconSource: Qt.resolvedUrl(tile.failed || tile.vpn.state === "error" ? "vpn-network-error.svg" : "vpn-network.svg")
+        // Only a working tunnel is selected: Connecting is not connected yet.
+        selected: tile.vpn.state === "on"
         onClicked: tile.toggle()
         onPressAndHold: tile.openSettings()
     }

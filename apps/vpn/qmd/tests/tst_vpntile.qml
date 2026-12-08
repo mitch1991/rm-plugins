@@ -65,9 +65,9 @@ TestCase {
     function test_states_data() {
         return [
             { tag: "off", state: "off", selected: false, command: "up" },
-            { tag: "connecting", state: "connecting", selected: true, command: "down" },
+            { tag: "connecting", state: "connecting", selected: false, command: "down" },
             { tag: "on", state: "on", selected: true, command: "down" },
-            { tag: "error", state: "error", selected: true, command: "down" },
+            { tag: "error", state: "error", selected: false, command: "down" },
         ];
     }
 
@@ -79,19 +79,33 @@ TestCase {
         compare(tile.vpn.calls, [data.command]);
     }
 
-    function test_disabled_without_profile_or_daemon_data() {
+    function test_without_profile_or_daemon_opens_settings_data() {
         return [
             { tag: "no profile", state: "off", hasProfile: false },
             { tag: "unavailable", state: "unavailable", hasProfile: true },
         ];
     }
 
-    function test_disabled_without_profile_or_daemon(data) {
+    function test_without_profile_or_daemon_opens_settings(data) {
         const tile = makeTile({ state: data.state, hasProfile: data.hasProfile });
-        verify(!toggleOf(tile).enabled);
         mouseClick(toggleOf(tile));
         compare(tile.vpn.calls, []);
-        compare(navigator.opened, []);
+        compare(navigator.opened, ["settings/window/main"]);
+        navigator.opened = [];
+        longPress(toggleOf(tile));
+        compare(tile.vpn.calls, []);
+        compare(navigator.opened, ["settings/window/main"]);
+    }
+
+    function test_icon_marks_error_and_failed_command() {
+        const tile = makeTile({ state: "off" });
+        verify(toggleOf(tile).iconSource.toString().endsWith("/vpn-network.svg"));
+        tile.vpn.commandFailed("client:unreachable", "", "up");
+        verify(toggleOf(tile).iconSource.toString().endsWith("/vpn-network-error.svg"));
+        tile.vpn.changed();
+        verify(toggleOf(tile).iconSource.toString().endsWith("/vpn-network.svg"));
+        tile.vpn.state = "error";
+        verify(toggleOf(tile).iconSource.toString().endsWith("/vpn-network-error.svg"));
     }
 
     function test_long_press_opens_vpn_tab() {
