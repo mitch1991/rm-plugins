@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use rm_common::ipc::{Status, VpnState};
+use rm_common::ipc::{HomeNetwork, Status, VpnState};
 
 /// What the CLI found on the device itself, so the bundle is useful when the daemon is gone.
 pub struct Local<'a> {
@@ -15,44 +15,71 @@ pub struct Local<'a> {
 }
 
 const MARK: &str = "<redacted>";
+/// Shorter values would also match inside ordinary words.
+const MIN_KNOWN_LEN: usize = 3;
 
-/// Replaces what identifies the user or the server in a log line: MAC addresses, IP addresses, WireGuard keys
-/// (44 base64 characters) and whole lines that mention an SSID. A host name cannot be told from other words, so
-/// `host:port` pairs go too.
-pub fn redact(line: &str) -> String {
+/// Characters that separate tokens. `:` `.` `/` `%` `[` `]` `-` stay inside, they are part of addresses.
+fn is_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '=' | ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>' | '{' | '}'
+        )
+}
+
+/// Replaces what identifies the user or the server in a log line. First every literal in `known` (values the CLI
+/// got from the daemon: endpoint, keys, home gateways and SSIDs), which also catches a bare host name or an SSID
+/// logged without any marker. Then, as a second layer, lines that mention an SSID and tokens that look like keys,
+/// IP addresses, MACs or `host:port`.
+pub fn redact(line: &str, known: &[String]) -> String {
+    let mut line = line.to_owned();
+    let mut known: Vec<&String> = known.iter().filter(|k| k.len() >= MIN_KNOWN_LEN).collect();
+    // Longest first, so a value that contains another one is replaced whole.
+    known.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    for k in known {
+        line = line.replace(k.as_str(), MARK);
+    }
     if line.to_ascii_lowercase().contains("ssid") {
         return format!("{MARK} (line mentions an SSID)");
     }
-    line.split(' ')
-        .map(|word| {
-            let core = word.trim_matches(|c: char| {
-                !(c.is_ascii_alphanumeric() || c == '=' || c == '+' || c == '/')
-            });
-            if is_secret_like(core) || word.contains(':') && is_host_port_or_addr(word) {
-                MARK.to_owned()
-            } else {
-                word.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(line.len());
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        out.push_str(if looks_secret(token) { MARK } else { token });
+        token.clear();
+    };
+    for c in line.chars() {
+        if is_delimiter(c) {
+            flush(&mut token, &mut out);
+            out.push(c);
+        } else {
+            token.push(c);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
 }
 
-/// A WireGuard key (32 bytes of base64 is 43 characters and a `=`).
+fn looks_secret(token: &str) -> bool {
+    // A sentence's full stop is not part of the address.
+    let t = token.trim_end_matches('.');
+    is_bracketed_v6_port(t) || {
+        let t = t.trim_matches(['[', ']']);
+        // `fe80::1%wlan0` and `2001:db8::/32`: the zone and the prefix length do not change what it is.
+        let t = t.split('%').next().unwrap_or(t);
+        let t = t.split('/').next().unwrap_or(t);
+        is_base64_key(t) || is_ipv4(t) || is_mac(t) || is_ipv6(t) || is_host_port(t)
+    }
+}
+
+/// A WireGuard key is 32 bytes: 43 base64 characters and a `=`, which is a delimiter and so not in the token.
 fn is_base64_key(s: &str) -> bool {
-    s.len() == 44
-        && s.ends_with('=')
-        && s[..43]
-            .bytes()
+    s.len() == 43
+        && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
-fn is_secret_like(s: &str) -> bool {
-    is_base64_key(s) || is_ipv4(s)
-}
-
 fn is_ipv4(s: &str) -> bool {
-    let s = s.split('/').next().unwrap_or(s);
     let parts: Vec<&str> = s.split('.').collect();
     parts.len() == 4
         && parts
@@ -60,33 +87,76 @@ fn is_ipv4(s: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// MACs, IPv6 addresses and `host:port`. Times (`12:30:01`) and plain `key:value` words are left alone: a colon
-/// word counts only when it is hex groups of at most four digits (MAC or IPv6) or ends in a numeric port.
-fn is_host_port_or_addr(word: &str) -> bool {
-    let w =
-        word.trim_matches(|c: char| matches!(c, '[' | ']' | ',' | ';' | '(' | ')' | '"' | '\''));
-    let groups: Vec<&str> = w.split(':').collect();
-    if groups.len() >= 3
-        && groups
-            .iter()
-            .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        // A clock time has exactly three groups of two digits and no letters.
-        let clock = groups.len() == 3
+/// Six hex pairs, joined by `:` or by `-`.
+fn is_mac(s: &str) -> bool {
+    [':', '-'].iter().any(|sep| {
+        let groups: Vec<&str> = s.split(*sep).collect();
+        groups.len() == 6
             && groups
                 .iter()
-                .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_digit()));
-        return !clock;
+                .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+/// Compressed (`::`) or full (8 groups) form, optionally with a dotted-quad tail. Requiring one of the two keeps
+/// clock times such as `12:30:01` out.
+fn is_ipv6(s: &str) -> bool {
+    let (head, tail_v4) = match s.rsplit_once(':') {
+        Some((h, t)) if t.contains('.') => (h, is_ipv4(t)),
+        _ => (s, true),
+    };
+    if !tail_v4 || !head.contains(':') {
+        return false;
     }
-    match w.rsplit_once(':') {
-        Some((host, port)) => {
-            !host.is_empty()
-                && port.len() >= 2
-                && port.bytes().all(|b| b.is_ascii_digit())
-                && !host.contains(' ')
+    let groups: Vec<&str> = head.split(':').collect();
+    let hex = |g: &&str| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit());
+    groups.iter().all(hex) && (head.contains("::") || (groups.len() == 8 && s == head))
+}
+
+/// `[2001:db8::1]:51820`.
+fn is_bracketed_v6_port(s: &str) -> bool {
+    s.strip_prefix('[')
+        .and_then(|r| r.split_once("]:"))
+        .is_some_and(|(addr, port)| {
+            is_ipv6(addr) && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// `203.0.113.7:51820` or `vpn.example.org:51820`. The host must contain a dot, so `12:30` and `retry:10` stay.
+fn is_host_port(s: &str) -> bool {
+    s.rsplit_once(':').is_some_and(|(host, port)| {
+        host.contains('.')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// The values the daemon knows and the bundle must not show: the profile and the home networks.
+fn known_secrets(status: Option<&Status>, homes: &[HomeNetwork]) -> Vec<String> {
+    let mut known = Vec::new();
+    if let Some(s) = status {
+        known.extend(s.public_key.clone());
+        if let Some(p) = &s.profile {
+            known.push(p.endpoint.clone());
+            // Without the port, as a log line often names only the host.
+            known.extend(
+                p.endpoint
+                    .rsplit_once(':')
+                    .map(|(h, _)| h.trim_matches(['[', ']']).to_owned()),
+            );
+            known.push(p.server_public_key.clone());
+            known.extend(p.addresses.iter().chain(&p.dns).cloned());
         }
-        None => false,
     }
+    for h in homes {
+        known.push(h.gateway_ipv4.clone());
+        known.push(h.gateway_mac.clone());
+        known.extend(h.ssid.clone());
+    }
+    known
 }
 
 fn yes(b: bool) -> &'static str {
@@ -97,8 +167,16 @@ fn yes(b: bool) -> &'static str {
     }
 }
 
-/// The bundle. `status` is `None` when the daemon could not be reached, with the reason in `unreachable`.
-pub fn render(local: &Local, status: Result<&Status, &str>, log: &[String]) -> String {
+/// The bundle. `status` is `Err(reason)` when the daemon could not be reached. `homes` is empty when they could
+/// not be listed; they only feed the redaction and are never printed.
+pub fn render(
+    local: &Local,
+    status: Result<&Status, &str>,
+    homes: &[HomeNetwork],
+    log: &[String],
+) -> String {
+    let known = known_secrets(status.ok(), homes);
+    let redact = |text: &str| redact(text, &known);
     let mut out = String::new();
     // Writing to a String cannot fail.
     let _ = writeln!(out, "rm-vpn {}", local.cli_version);
@@ -178,18 +256,58 @@ mod tests {
             "vpn.example.org:51820",
             "[2001:db8::1]:51820",
             "2001:db8:0:1::2",
+            "fd00::2/128",
+            "2001:db8::/32",
+            "fe80::1%wlan0",
+            "::ffff:203.0.113.7",
             "aa:bb:cc:dd:ee:ff",
-            "AA-BB:cc:dd:ee:ff:00",
+            "aa-bb-cc-dd-ee-ff",
         ] {
-            let out = redact(&format!("connecting to {secret} now"));
+            let out = redact(&format!("connecting to {secret} now"), &[]);
             assert!(!out.contains(secret), "{secret} -> {out}");
+            // A key's padding `=` is a delimiter and stays behind.
             assert!(
-                out.contains(MARK) && out.starts_with("connecting to "),
-                "{out}"
+                out.starts_with(&format!("connecting to {MARK}")),
+                "{secret} -> {out}"
             );
         }
-        assert!(!redact("joined SSID HomeNet-5G").contains("HomeNet"));
-        assert!(!redact("ssid=\"Cafe Wifi\"").contains("Cafe"));
+        assert!(!redact("joined SSID HomeNet-5G", &[]).contains("HomeNet"));
+        assert!(!redact("ssid=\"Cafe Wifi\"", &[]).contains("Cafe"));
+    }
+
+    #[test]
+    fn redact_finds_secrets_joined_to_other_words() {
+        for line in [
+            "addr=203.0.113.7".to_owned(),
+            format!("public_key={KEY}"),
+            format!("public_key={KEY}\tnext"),
+            "gateway=aa:bb:cc:dd:ee:ff".to_owned(),
+            "peer(203.0.113.7:51820),up".to_owned(),
+            "to 203.0.113.7.".to_owned(),
+        ] {
+            let out = redact(&line, &[]);
+            assert!(out.contains(MARK), "{line} -> {out}");
+            for leak in [KEY, "203.0", "aa:bb"] {
+                assert!(!out.contains(leak), "{line} -> {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_replaces_known_values_without_a_marker() {
+        let known = vec![
+            "vpn.example.org".to_owned(),
+            "HomeNet".to_owned(),
+            "ab".to_owned(),
+        ];
+        let out = redact(
+            "resolving vpn.example.org failed; home network HomeNet matched; ab",
+            &known,
+        );
+        assert_eq!(
+            out,
+            format!("resolving {MARK} failed; home network {MARK} matched; ab")
+        );
     }
 
     #[test]
@@ -197,10 +315,12 @@ mod tests {
         for line in [
             "tunnel up at 12:30:01",
             "state: on",
+            "uptime 12:30 or 0:05",
+            "retry:10",
             "handshake 12s ago",
             "route table 254",
         ] {
-            assert_eq!(redact(line), line);
+            assert_eq!(redact(line, &[]), line);
         }
     }
 
@@ -241,7 +361,13 @@ mod tests {
             format!("peer {KEY} endpoint 203.0.113.7:51820"),
             "gateway aa:bb:cc:dd:ee:ff on SSID HomeNet".to_owned(),
         ];
-        let out = render(&local, Ok(&secret_status()), &log);
+        let homes = [HomeNetwork {
+            gateway_ipv4: "192.168.7.1".into(),
+            gateway_mac: "aa:bb:cc:dd:ee:ff".into(),
+            ssid: Some("Lakeside".into()),
+        }];
+        let log = [log, vec!["matched Lakeside via vpn.example.org".to_owned()]].concat();
+        let out = render(&local, Ok(&secret_status()), &homes, &log);
         for secret in [
             KEY,
             "203.0.113",
@@ -267,6 +393,7 @@ mod tests {
         let out = render(
             &local,
             Err("cannot reach the daemon at /run/rm-vpn.sock"),
+            &[],
             &[],
         );
         assert!(out.contains("unit installed: no") && out.contains("not reachable"));

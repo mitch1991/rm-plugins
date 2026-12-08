@@ -1,5 +1,5 @@
-//! `rm-vpn`, the command line client of `rm-vpnd`. Everything goes through the daemon's socket except `repair`
-//! and `uninstall`, which must work when the daemon is gone (a software update wipes its unit from `/etc`).
+//! `rm-vpn`, the command line client of `rm-vpnd`. Everything goes through the daemon's socket except `repair`,
+//! `uninstall` and `diag` (which only adds the daemon's status when it answers), which must work when the daemon is gone (a software update wipes its unit from `/etc`).
 
 mod diag;
 
@@ -339,22 +339,21 @@ fn repair() -> Result<(), String> {
         Err(e @ unit::Error::NotDurable { .. }) => eprintln!("warning: {e}"),
         Err(e) => return Err(e.to_string()),
     }
-    systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", UNIT_NAME])?;
-    // An unchanged unit may belong to a running tunnel, and a restart would drop it: only start (a no-op when
-    // running). A changed unit needs the restart for the daemon to pick it up.
-    systemctl(&[if unchanged { "start" } else { "restart" }, UNIT_NAME])?;
-    // After a software update the kernel can be one the installed modules were not built for. The daemon then
-    // reports it too, but only a message here reaches someone who just ran the repair.
+    // After a software update the kernel can be one the installed modules were not built for. Said before the
+    // systemctl steps: when one of them fails, this is the likely reason, and it must not be lost.
     match kernel_release() {
-        Ok(rel) if !kmods_present(&rel) => println!(
+        Ok(rel) if !kmods_present(&rel) => eprintln!(
             "warning: no kernel modules for kernel {rel}: install a plugin release for this software version \
              (your keys and profile are kept)"
         ),
         Ok(_) => {}
         Err(e) => eprintln!("warning: kernel release: {e}"),
     }
-    Ok(())
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", UNIT_NAME])?;
+    // An unchanged unit may belong to a running tunnel, and a restart would drop it: only start (a no-op when
+    // running). A changed unit needs the restart for the daemon to pick it up.
+    systemctl(&[if unchanged { "start" } else { "restart" }, UNIT_NAME])
 }
 
 fn kernel_release() -> io::Result<String> {
@@ -384,7 +383,8 @@ fn daemon_log() -> Vec<String> {
 }
 
 fn diag() -> Result<(), String> {
-    let kernel = kernel_release().map_err(|e| format!("kernel release: {e}"))?;
+    // A bundle is most needed when things are broken, so an unreadable kernel release does not stop it.
+    let kernel = kernel_release().unwrap_or_else(|_| "unknown".to_owned());
     let local = diag::Local {
         cli_version: env!("CARGO_PKG_VERSION"),
         kernel_release: &kernel,
@@ -393,19 +393,22 @@ fn diag() -> Result<(), String> {
         kmods_for_kernel: kmods_present(&kernel),
     };
     let reply = ask(Command::Status);
-    let status = match &reply {
-        Ok(Reply::Status { status }) => Ok(status),
-        Ok(other) => Err(format!("unexpected reply {other:?}")),
-        Err(e) => Err(e.clone()),
+    // Only used to know what to redact.
+    let homes = match ask(Command::ListHomes) {
+        Ok(Reply::Homes { homes }) => homes,
+        _ => Vec::new(),
     };
-    print!(
-        "{}",
-        diag::render(
+    let text = match &reply {
+        Ok(Reply::Status { status }) => diag::render(&local, Ok(status), &homes, &daemon_log()),
+        Ok(other) => diag::render(
             &local,
-            status.as_ref().map(|s| &***s).map_err(String::as_str),
-            &daemon_log()
-        )
-    );
+            Err(&format!("unexpected reply {other:?}")),
+            &homes,
+            &daemon_log(),
+        ),
+        Err(e) => diag::render(&local, Err(e), &homes, &daemon_log()),
+    };
+    print!("{text}");
     Ok(())
 }
 
@@ -427,10 +430,9 @@ fn remove_path(path: &std::path::Path) -> Result<(), String> {
     result.map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The patches go first: if a removal fails partway, xochitl must not keep patches that point at a missing
+/// extension or tile.
 fn remove_installed(patch_dir: &std::path::Path, files: &[&str]) -> Result<(), String> {
-    for f in files {
-        remove_path(f.as_ref())?;
-    }
     // Only this plugin's patches, never other plugins' files in the same directory.
     if let Ok(entries) = fs::read_dir(patch_dir) {
         for entry in entries {
@@ -439,6 +441,9 @@ fn remove_installed(patch_dir: &std::path::Path, files: &[&str]) -> Result<(), S
                 remove_path(&entry.path())?;
             }
         }
+    }
+    for f in files {
+        remove_path(f.as_ref())?;
     }
     Ok(())
 }
@@ -452,6 +457,8 @@ fn uninstall(purge: bool) -> Result<(), String> {
     systemctl(&["daemon-reload"])?;
     remove_installed(XOVI_PATCH_DIR.as_ref(), &XOVI_FILES)?;
     remove_path(PLUGIN_DIR.as_ref())?;
+    // rm-vpn.so stays loaded in the running xochitl until it restarts.
+    println!("restart xochitl (or the tablet) for the VPN tile to disappear");
     if purge {
         remove_path(DATA_DIR.as_ref())?;
         println!("plugin removed, including keys and profile");
