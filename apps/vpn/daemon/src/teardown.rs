@@ -28,6 +28,9 @@ pub enum Change {
     Dns {
         ifindex: u32,
     },
+    /// The user turned the kill switch off while the tunnel stayed up: the kill switch entries before it are void
+    /// for [`recover`]. Nothing to undo.
+    KillSwitchOff,
 }
 
 impl Change {
@@ -37,6 +40,7 @@ impl Change {
             Change::Link | Change::LinkExisted => "wg0",
             Change::Route(_) => "route",
             Change::Dns { .. } => "DNS",
+            Change::KillSwitchOff => "kill switch",
         }
     }
 }
@@ -167,7 +171,7 @@ impl Undo for System<'_> {
                 }
                 _ => Ok(()),
             },
-            (Change::Dns { .. }, None) => Ok(()),
+            (Change::Dns { .. }, None) | (Change::KillSwitchOff, _) => Ok(()),
         }
     }
 
@@ -297,6 +301,16 @@ impl LinkDns for Resolved {
     }
 }
 
+/// Takes the kill switch away while the tunnel stays up. The marker is recorded first, so [`recover`] after a crash
+/// never brings back a kill switch the user turned off. Its route entries stay: deleting a gone route is harmless.
+pub fn remove_kill_switch(journal: &mut Journal, routes: &mut Routes) -> Result<(), Error> {
+    journal.record(&Change::KillSwitchOff)?;
+    for route in kill_switch() {
+        routes.delete(&route)?;
+    }
+    Ok(())
+}
+
 /// Points all DNS lookups at the profile's `servers` through `wg0` (`ifindex`), after journaling it. On an error
 /// the caller runs [`teardown`], which reverts the link whether or not resolved took part of it. Setting it again
 /// (after a resume) adds no second entry while one for this index is journaled.
@@ -339,7 +353,11 @@ pub fn teardown(journal: &mut Journal, undo: &mut impl Undo) -> Result<(), Error
 pub fn recover(journal: &mut Journal, undo: &mut impl Undo) -> Result<bool, Error> {
     let entries = journal.read_for_undo::<Change>()?;
     let kill = kill_switch().map(Change::Route);
-    let held = entries.iter().any(|c| kill.contains(c));
+    // The newer of a kill switch route and a `KillSwitchOff` marker decides.
+    let held = entries
+        .iter()
+        .find(|c| kill.contains(c) || **c == Change::KillSwitchOff)
+        .is_some_and(|c| *c != Change::KillSwitchOff);
     let rest = entries.into_iter().filter(|c| !kill.contains(c));
     let failed = match held {
         true => undo_all(rest, undo),
@@ -374,6 +392,7 @@ fn undo_all(
             // Newest first, so the void marker comes right before the `Link` entry it cancels.
             Change::Link => std::mem::take(&mut void_link),
             Change::Route(_) | Change::Dns { .. } => false,
+            Change::KillSwitchOff => true,
         };
         if skip {
             continue;
@@ -623,6 +642,24 @@ mod tests {
         undone.reverse();
         assert_eq!(undone, held);
         assert!(journal.read_for_undo::<Change>().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_kill_switch_turned_off_while_up_stays_off_after_a_crash() {
+        let tmp = TempDir::new("recover-off");
+        let mut journal = Journal::open(&tmp.0.join("journal")).unwrap();
+        let kill = kill_switch().map(Change::Route);
+        for change in kill.iter().chain([&Change::KillSwitchOff]) {
+            journal.record(change).unwrap();
+        }
+        let mut fake = Fake::default();
+        assert!(!recover(&mut journal, &mut fake).unwrap());
+        assert!(kill.iter().all(|c| fake.undone.contains(c)), "deleted");
+        assert!(fake.added.is_empty());
+        // Turned on again after the marker: the newer entries win.
+        journal.record(&Change::KillSwitchOff).unwrap();
+        kill.iter().for_each(|c| journal.record(c).unwrap());
+        assert!(recover(&mut journal, &mut Fake::default()).unwrap());
     }
 
     #[test]
