@@ -72,6 +72,41 @@ private slots:
         QCOMPARE(spy.first().at(0).toString(), QStringLiteral("no_profile"));
     }
 
+    void setProfileSendsOnlyKnownFields()
+    {
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        vpn.setProfile({{"endpoint", "vpn.example.com:51820"}, {"server_public_key", "K"},
+                        {"addresses", QStringList{"10.99.0.2/32"}}, {"dns", QStringList{"10.99.0.1"}},
+                        {"mtu", 1380}, {"junk", "x"}});
+        QTRY_VERIFY(!requests.isEmpty());
+        const QByteArray request = requests.first();
+        QVERIFY(request.contains("set_profile"));
+        QVERIFY(!request.contains("junk"));
+        QVERIFY(!request.contains("preshared_key"));
+        QVERIFY(request.contains("\"mtu\":1380"));
+    }
+
+    // An empty field means "daemon default"; text that is no whole number must reach the daemon as given so it is
+    // rejected there, not turned into 0 (keepalive 0 means "off").
+    void setProfileOptionalNumbers()
+    {
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        vpn.setProfile({{"endpoint", "e:1"}, {"mtu", ""}, {"persistent_keepalive", "25"}});
+        QTRY_VERIFY(!requests.isEmpty());
+        QVERIFY(!requests.first().contains("mtu"));
+        QVERIFY(requests.first().contains("\"persistent_keepalive\":25"));
+
+        requests.clear();
+        vpn.setProfile({{"endpoint", "e:1"}, {"mtu", "abc"}, {"persistent_keepalive", 1380.5}});
+        QTRY_VERIFY(!requests.isEmpty());
+        QVERIFY(requests.first().contains("\"mtu\":\"abc\""));
+        QVERIFY(requests.first().contains("\"persistent_keepalive\":1380.5"));
+    }
+
     void unreachableDaemonIsUnavailable()
     {
         RmVpn vpn;
@@ -149,6 +184,25 @@ private slots:
         QTRY_COMPARE(requests.size(), 1);
         delete vpn;
         QTest::qWait(50);
+    }
+
+    void listHomesRejectsWrongReplyType()
+    {
+        reply = R"({"v":1,"result":{"ok":{"type":"homes","args":{"homes":[{"gateway_ipv4":"192.168.1.1"}]}}}})" "\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        QSignalSpy failed(&vpn, &RmVpn::commandFailed);
+        QSignalSpy homes(&vpn, &RmVpn::homesChanged);
+        vpn.listHomes();
+        QVERIFY(homes.wait(2000));
+        QCOMPARE(vpn.homes().size(), 1);
+
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        vpn.listHomes();
+        QVERIFY(failed.wait(2000));
+        QCOMPARE(failed.first().at(0).toString(), QStringLiteral("client:malformed"));
+        QCOMPARE(homes.count(), 1);
+        QCOMPARE(vpn.homes().size(), 1);
     }
 
     void malformedReplyIsUnavailable()

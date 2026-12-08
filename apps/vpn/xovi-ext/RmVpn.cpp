@@ -1,5 +1,6 @@
 #include "RmVpn.h"
 
+#include <QJsonArray>
 #include <QLocalSocket>
 #include <memory>
 
@@ -73,9 +74,64 @@ void RmVpn::command(const QString &type, const QJsonObject &args)
     send(type, args, [this](const RmVpnProtocol::Result &) { refresh(); });
 }
 
+void RmVpn::setKillSwitch(bool enabled)
+{
+    command(QStringLiteral("set_kill_switch"), {{QStringLiteral("enabled"), enabled}});
+}
+
+void RmVpn::setProfile(const QVariantMap &profile)
+{
+    QJsonObject args{
+        {QStringLiteral("endpoint"), profile.value(QStringLiteral("endpoint")).toString()},
+        {QStringLiteral("server_public_key"), profile.value(QStringLiteral("server_public_key")).toString()},
+        {QStringLiteral("addresses"), QJsonArray::fromStringList(profile.value(QStringLiteral("addresses")).toStringList())},
+        {QStringLiteral("dns"), QJsonArray::fromStringList(profile.value(QStringLiteral("dns")).toStringList())},
+    };
+    const QString psk = profile.value(QStringLiteral("preshared_key")).toString();
+    if (!psk.isEmpty()) {
+        args.insert(QStringLiteral("preshared_key"), psk);
+    }
+    for (const char *key : {"mtu", "persistent_keepalive"}) {
+        const QVariant v = profile.value(QLatin1String(key));
+        // Unset or an empty field: leave it out (daemon default). A value that is no number goes as given, so the
+        // daemon rejects it instead of it silently becoming 0 (keepalive 0 means "off").
+        if (!v.isValid() || v.isNull() || v.toString().isEmpty()) {
+            continue;
+        }
+        bool ok = false;
+        // Through the string so a fractional number (1380.5) is not truncated into a valid-looking int.
+        const int n = v.toString().toInt(&ok);
+        args.insert(QLatin1String(key), ok ? QJsonValue(n) : QJsonValue::fromVariant(v));
+    }
+    command(QStringLiteral("set_profile"), args);
+}
+
 void RmVpn::importConf(const QString &path)
 {
     command(QStringLiteral("import_conf"), {{QStringLiteral("path"), path}});
+}
+
+void RmVpn::listHomes()
+{
+    send(QStringLiteral("list_homes"), QJsonObject(), [this](const RmVpnProtocol::Result &r) {
+        if (r.type != QLatin1String("homes")) {
+            fail(RmVpnProtocol::ClientError::Malformed, QStringLiteral("unexpected reply to list_homes"));
+            return;
+        }
+        m_homes = r.args.value(QStringLiteral("homes")).toArray().toVariantList();
+        emit homesChanged();
+    });
+}
+
+void RmVpn::removeHome(const QString &gatewayIpv4, const QString &gatewayMac, const QString &ssid)
+{
+    // The daemon matches on gateway and MAC, so a list changed meanwhile cannot make this remove another network.
+    const QJsonObject args{
+        {QStringLiteral("gateway_ipv4"), gatewayIpv4},
+        {QStringLiteral("gateway_mac"), gatewayMac},
+        {QStringLiteral("ssid"), ssid.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(ssid)},
+    };
+    send(QStringLiteral("remove_home"), args, [this](const RmVpnProtocol::Result &) { listHomes(); });
 }
 
 void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std::function<void()> onFail)
