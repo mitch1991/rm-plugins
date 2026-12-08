@@ -91,7 +91,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rm-vpn-${{ matrix.version }}
-          path: out/xovi-ext/${{ matrix.version }}/
+          # One directory, out/xovi-ext/<version>-<device>/: each leg runs on its own VM.
+          path: out/xovi-ext/
           if-no-files-found: error
       # Removes the installed SDK (out/cache/sdk-*), the build tree (out/xovi-work) and the labelled image.
       - name: cleanup

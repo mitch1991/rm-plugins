@@ -10,10 +10,11 @@ layer, which holds a key only while a request is being built and sent.
 - `tests/`: Qt Test suites, run without a display: `qmake6 tests/tests.pro && make check` (Qt 6). CI job `xovi-ext-test`.
 
 - `cross-build.sh <version>`: builds `rm-vpn.so` for the device with the SDK of that `firmware.toml` entry (the SDK's
-  `qmake6`, Qt 6, mkspec `linux-oe-g++`) into `out/xovi-ext/<version>/`. It checks the result: AArch64 shared object,
-  no INTERP, RPATH/RUNPATH or TEXTREL, xovi sections present, needed libraries all in the SDK's target sysroot. Run it in
+  `qmake6`, Qt 6, mkspec `linux-oe-g++`) into `out/xovi-ext/<version>-<device>/`. It checks the result: AArch64 shared object,
+  no INTERP, RPATH/RUNPATH or text relocations, xovi sections present, needed libraries all in the SDK's target sysroot. Run it in
   the `apps/vpn/kmods` image (`docker run ... --entrypoint apps/vpn/xovi-ext/cross-build.sh rm-kmods 3.29.1.0`), or in
   CI with the manual workflow `xovi-ext` (artifact `rm-vpn-<version>`).
 
-The QML type itself (`RmVpn`), the xovi entry points and `rm-vpn.pro` follow in T15b; until then `cross-build.sh` stops
+`cross-build.sh` passes the plugin naming (`rm-vpn.so`) and `-z text` to qmake itself; `rm-vpn.pro` only needs
+`TEMPLATE = lib` and `TARGET = rm-vpn`. The QML type itself (`RmVpn`), the xovi entry points and `rm-vpn.pro` follow in T15b; until then `cross-build.sh` stops
 with "rm-vpn.pro not found".
