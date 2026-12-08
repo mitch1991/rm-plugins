@@ -11,6 +11,8 @@ QtObject {
     property bool killSwitch: false
     property var profile: ({})
     property string publicKey: ""
+    property var publicKeyQr: []
+    property string version: ""
     property int rxBytes: 0
     property int txBytes: 0
     property var homes: []

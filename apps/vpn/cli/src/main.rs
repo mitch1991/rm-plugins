@@ -17,7 +17,8 @@ use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: rm-vpn <command>
   keygen                       generate the device key pair (keeps an existing one)
-  show-pubkey                  print the public key to enter on the server
+  show-pubkey [--qr]           print the public key to enter on the server (--qr: also as a QR code, drawn
+                               for a dark terminal background)
   setup --endpoint HOST:PORT --server-key KEY --address CIDR... --dns IP...
         [--mtu N] [--keepalive SECS] [--psk-stdin | --remove-psk]
                                store the profile (a pre-shared key is read from stdin, never from arguments;
@@ -27,7 +28,8 @@ const USAGE: &str = "usage: rm-vpn <command>
   mark-home                    treat the current network as home (no tunnel needed there)
   homes                        list home networks
   repair                       reinstall the systemd unit and start the daemon
-  uninstall                    stop the daemon and remove the unit (keys and profile are kept)";
+  uninstall                    stop the daemon and remove the unit (keys and profile are kept)
+  version                      print the versions of rm-vpn and rm-vpnd";
 
 /// A systemd unit started at boot can still be binding its socket when the CLI runs.
 const CONNECT_ATTEMPTS: u32 = 10;
@@ -40,8 +42,12 @@ const MAX_PSK_INPUT: u64 = 1024;
 #[derive(Debug)]
 enum Action {
     Ask(Command),
-    /// `Status`, but only the public key is printed.
-    PubKey,
+    /// `Status`, but only the public key is printed, with `qr` also as a QR code.
+    PubKey {
+        qr: bool,
+    },
+    /// The CLI's own version, then the daemon's from `Status`.
+    Version,
     Repair,
     Uninstall,
 }
@@ -57,7 +63,12 @@ fn parse(
     };
     match name.as_str() {
         "keygen" => no_args(Action::Ask(Command::GenerateKeys)),
-        "show-pubkey" => no_args(Action::PubKey),
+        "show-pubkey" => match rest {
+            [] => Ok(Action::PubKey { qr: false }),
+            [flag] if flag == "--qr" => Ok(Action::PubKey { qr: true }),
+            _ => Err("show-pubkey takes only --qr".into()),
+        },
+        "version" => no_args(Action::Version),
         "status" => no_args(Action::Ask(Command::Status)),
         "up" => no_args(Action::Ask(Command::Up)),
         "down" => no_args(Action::Ask(Command::Down)),
@@ -242,6 +253,53 @@ fn print_status(s: &Status) {
         if s.home_network { "yes" } else { "no" }
     );
     println!("kill switch: {}", if s.kill_switch { "on" } else { "off" });
+    println!("daemon: rm-vpnd {}", version_text(&s.version));
+}
+
+/// A daemon older than the `version` field sends none.
+fn version_text(version: &str) -> &str {
+    if version.is_empty() {
+        "unknown (older than this rm-vpn)"
+    } else {
+        version
+    }
+}
+
+/// Two modules per character with half blocks, light modules drawn (terminals are usually light text on dark),
+/// inside a 2-module quiet zone. The daemon's matrix is checked like rm-vpn.so does: a QR code side is 21 + 4k
+/// (21..=177) modules, every row that long, only `0` and `1`.
+fn qr_text(rows: &[String]) -> Result<String, String> {
+    const QUIET: usize = 2;
+    let side = rows.len();
+    let valid = (21..=177).contains(&side)
+        && (side - 21).is_multiple_of(4)
+        && rows
+            .iter()
+            .all(|r| r.len() == side && r.bytes().all(|b| b == b'0' || b == b'1'));
+    if !valid {
+        return Err("the daemon sent no valid QR code (update rm-vpnd)".into());
+    }
+    let width = side + 2 * QUIET;
+    let blank = "0".repeat(width);
+    let pad = "0".repeat(QUIET);
+    let mut padded: Vec<String> = vec![blank.clone(); QUIET];
+    padded.extend(rows.iter().map(|r| format!("{pad}{r}{pad}")));
+    padded.extend(vec![blank.clone(); QUIET + rows.len() % 2]);
+    Ok(padded
+        .chunks(2)
+        .map(|pair| {
+            let light = |row: &str, i| row.as_bytes()[i] == b'0';
+            let line: String = (0..width)
+                .map(|i| match (light(&pair[0], i), light(&pair[1], i)) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    (false, false) => ' ',
+                })
+                .collect();
+            line + "\n"
+        })
+        .collect())
 }
 
 fn systemctl(args: &[&str]) -> Result<(), String> {
@@ -306,7 +364,23 @@ fn read_psk() -> io::Result<Zeroizing<String>> {
 fn run(action: Action) -> Result<(), String> {
     match action {
         Action::Ask(cmd) => show(&ask(cmd)?, false),
-        Action::PubKey => show(&ask(Command::Status)?, true),
+        Action::PubKey { qr } => {
+            let reply = ask(Command::Status)?;
+            show(&reply, true)?;
+            match reply {
+                Reply::Status { status } if qr => print!("{}", qr_text(&status.public_key_qr)?),
+                _ => {}
+            }
+            Ok(())
+        }
+        Action::Version => {
+            println!("rm-vpn {}", env!("CARGO_PKG_VERSION"));
+            match ask(Command::Status)? {
+                Reply::Status { status } => println!("rm-vpnd {}", version_text(&status.version)),
+                other => return Err(format!("unexpected reply {other:?}")),
+            }
+            Ok(())
+        }
         Action::Repair => repair(),
         Action::Uninstall => uninstall(),
     }
@@ -351,7 +425,9 @@ mod tests {
     fn simple_commands_map_to_ipc() {
         for (text, expect) in [
             ("keygen", "GenerateKeys"),
-            ("show-pubkey", "PubKey"),
+            ("show-pubkey", "PubKey { qr: false }"),
+            ("show-pubkey --qr", "PubKey { qr: true }"),
+            ("version", "Version"),
             ("status", "Status"),
             ("up", "Up"),
             ("down", "Down"),
@@ -370,6 +446,7 @@ mod tests {
             Ok(Action::Uninstall)
         ));
         assert!(parse(&args("up now"), no_stdin).is_err());
+        assert!(parse(&args("show-pubkey --svg"), no_stdin).is_err());
         assert!(parse(&args("frobnicate"), no_stdin).is_err());
         assert!(parse(&[], no_stdin).is_err());
     }
@@ -428,5 +505,32 @@ mod tests {
         ] {
             assert!(parse(&args(bad), no_stdin).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn qr_text_pads_a_quiet_zone_and_halves_the_rows() {
+        // Top row dark, the rest light: 21 rows + 2 × 2 quiet + 1 filler = 26 module rows → 13 lines of 25.
+        let mut rows = vec!["0".repeat(21); 21];
+        rows[0] = "1".repeat(21);
+        let light = format!("{}\n", "█".repeat(25));
+        let top = format!("██{}██\n", "▄".repeat(21));
+        let expected = [light.clone(), top]
+            .into_iter()
+            .chain(vec![light; 11])
+            .collect::<String>();
+        assert_eq!(qr_text(&rows).unwrap(), expected);
+    }
+
+    #[test]
+    fn qr_text_rejects_a_matrix_that_is_no_qr_code() {
+        let square = |n| vec!["0".repeat(n); n];
+        let mut ragged = square(21);
+        ragged[5].pop();
+        let mut other = square(21);
+        other[0] = "2".repeat(21);
+        for bad in [vec![], square(3), square(22), square(181), ragged, other] {
+            assert!(qr_text(&bad).is_err(), "{}", bad.len());
+        }
+        assert!(qr_text(&square(177)).is_ok());
     }
 }

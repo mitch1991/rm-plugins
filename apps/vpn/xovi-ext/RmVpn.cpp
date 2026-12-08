@@ -251,6 +251,27 @@ void RmVpn::setUnavailable(const QString &message)
     emit changed();
 }
 
+// The QR matrix, or an empty list unless it has a QR code's shape: a side of 21 + 4k modules (21..177), every row
+// that long, only '0' / '1'. Also bounds what the page draws.
+static QStringList qrRows(const QJsonArray &rows)
+{
+    const qsizetype side = rows.size();
+    if (side < 21 || side > 177 || (side - 21) % 4 != 0)
+        return {};
+    QStringList out;
+    for (const QJsonValue &row : rows) {
+        const QString text = row.toString();
+        if (text.size() != side)
+            return {};
+        for (const QChar c : text) {
+            if (c != u'0' && c != u'1')
+                return {};
+        }
+        out.append(text);
+    }
+    return out;
+}
+
 void RmVpn::applyStatus(const QJsonObject &status)
 {
     m_state = status.value(QStringLiteral("state")).toString(QStringLiteral("unknown"));
@@ -264,5 +285,7 @@ void RmVpn::applyStatus(const QJsonObject &status)
     m_txBytes = static_cast<qlonglong>(status.value(QStringLiteral("tx_bytes")).toDouble());
     m_homeNetwork = status.value(QStringLiteral("home_network")).toBool();
     m_killSwitch = status.value(QStringLiteral("kill_switch")).toBool();
+    m_publicKeyQr = qrRows(status.value(QStringLiteral("public_key_qr")).toArray());
+    m_version = status.value(QStringLiteral("version")).toString();
     emit changed();
 }

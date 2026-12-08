@@ -136,7 +136,7 @@ re-pointing and moves the WireGuard peer to a new address; T12c the stale-handsh
 that a crash restart keeps the kill switch in place (the journal is on `/run`, so entries at start mean a crash in
 this boot); T12c2 home detection; T12c3 logind sleep/resume.
 
-**T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
+**T13 CLI and unit.** `rm-vpn keygen|show-pubkey [--qr]|setup|import|up|down|status|mark-home|homes|repair|uninstall|version`.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.
 The daemon's event loop calls `Watcher::set_tunnel` once `wg0` exists and runs `roam::on_network_change` on the
 watcher's own thread (a hostname lookup can block for the 10 s D-Bus deadline), retrying after a back-off on error.
@@ -177,10 +177,16 @@ server/tunnel fields with live validation (`VpnValidate.js`) and Save through `R
 `persistent_keepalive` changed (25 s or off; no pre-shared key is sent, so the daemon keeps it, and Save carries the
 saved keepalive along) and the USB SSH commands for the log, status, repair and uninstall. Repair and uninstall stay
 CLI-only on purpose: they are needed when the daemon or (after an update) xovi and the page are gone, and a QProcess
-in xochitl would let a UI plugin start root commands. Still to do (T17f): the public key as a QR code and version
-info, both from rm-vpnd (the Rust `qrcode` crate renders the module matrix, sent over IPC and drawn by QML, which
-cannot encode QR itself; vendoring a C++ encoder into `rm-vpn.so` would be larger and a second copy of the key
-logic). T18 must install the CLI as `/home/root/rm-plugins/vpn/bin/rm-vpn`, the path the page shows. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
+in xochitl would let a UI plugin start root commands. **T17f:** the public key as a QR code and the daemon version.
+QML cannot encode a QR code and a C++ encoder in `rm-vpn.so` would be a second copy of the key logic, so rm-vpnd
+renders it (`qr::rows`, the `qrcode` crate without default features, level M) and sends the module matrix in
+`Status::public_key_qr` next to `Status::version` (`rm_vpnd::VERSION`). In the status rather than a request of its
+own, so it can never show another key than `public_key`; it adds about 1.2 KB to a poll. Both fields default when
+absent, so a newer client still reads an older daemon's status. `rm-vpn.so` and the CLI drop a matrix without a QR
+code's shape (side 21 + 4k up to 177, `0`/`1` rows); the page paints it once per key on a `Canvas`, black on white
+with a 4-module quiet zone (8 px modules, ~36 mm), and `rm-vpn show-pubkey --qr` and `rm-vpn version` print the same
+in a terminal. The T13 dispatcher must fill both fields (an encoding error is `internal`) and cache the matrix next
+to the public key, rebuilding it only after `generate_keys` or `import_conf`, since the tile polls `status` too. T18 must install the CLI as `/home/root/rm-plugins/vpn/bin/rm-vpn`, the path the page shows. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
 and page look right. Also check whether the Settings `Loader` unloads the page when Settings closes: a test connection
 running then cannot send its `down` (rm-vpn.so's request socket goes with the page), so the tunnel it started stays up.
 

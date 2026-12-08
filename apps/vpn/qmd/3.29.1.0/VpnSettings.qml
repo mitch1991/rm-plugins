@@ -429,6 +429,48 @@ Flickable {
             font.family: "monospace"
             text: page.vpn.publicKey
         }
+        // The QR code of the same key for a phone camera, black on white with the standard 4-module quiet zone.
+        // About 330 px (8 px modules, ~36 mm on the 229 ppi screen): big enough to scan at arm's length on e-ink.
+        // One Canvas painted once per key: `changed` fires on every status poll, and the matrix is a string, so it
+        // only notifies (and repaints) when the rows really differ. rm-vpn.so caps the side at 177 modules.
+        Canvas {
+            id: qr
+            objectName: "rmVpnPublicKeyQr"
+            readonly property string matrix: page.vpn.publicKeyQr.join("\n")
+            // Rows are square, so the side is the length of the first one.
+            readonly property int count: matrix.indexOf("\n") < 0 ? matrix.length : matrix.indexOf("\n")
+            readonly property int module: count > 0 ? Math.max(2, Math.floor(Math.min(column.width, 360) / (count + 8))) : 0
+            visible: page.vpn.publicKey !== "" && count > 0
+            Layout.preferredWidth: (count + 8) * module
+            Layout.preferredHeight: Layout.preferredWidth
+            onMatrixChanged: requestPaint()
+            onModuleChanged: requestPaint()
+            onCanvasSizeChanged: requestPaint()
+            // One rectangle [x, y, width] in modules (height 1) per run of dark modules in a row, quiet zone included.
+            function darkRuns() {
+                const rows = matrix === "" ? [] : matrix.split("\n");
+                const runs = [];
+                for (let r = 0; r < rows.length; ++r) {
+                    for (let c = 0; c < rows[r].length; ++c) {
+                        if (rows[r][c] !== "1")
+                            continue;
+                        const start = c;
+                        while (c + 1 < rows[r].length && rows[r][c + 1] === "1")
+                            ++c;
+                        runs.push([start + 4, r + 4, c - start + 1]);
+                    }
+                }
+                return runs;
+            }
+            onPaint: {
+                const ctx = getContext("2d");
+                ctx.fillStyle = "white";
+                ctx.fillRect(0, 0, width, height);
+                ctx.fillStyle = "black";
+                for (const [x, y, w] of darkRuns())
+                    ctx.fillRect(x * module, y * module, w * module, module);
+            }
+        }
         ArkControls.Button {
             objectName: "rmVpnGenerateKeys"
             enabled: page.available
@@ -580,6 +622,11 @@ Flickable {
         }
 
         Section { text: qsTr("Advanced") }
+        ArkControls.Label {
+            objectName: "rmVpnVersion"
+            visible: page.vpn.version !== ""
+            text: qsTr("VPN service version: %1").arg(page.vpn.version)
+        }
         ArkControls.Label {
             objectName: "rmVpnKillSwitch"
             Layout.fillWidth: true

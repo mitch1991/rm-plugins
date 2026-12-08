@@ -97,6 +97,37 @@ TestCase {
         compare(textOf(page, "rmVpnPublicKey"), key);
     }
 
+    function test_public_key_qr_code() {
+        const page = makePage({ publicKey: key, publicKeyQr: [] });
+        const qr = findChild(page, "rmVpnPublicKeyQr");
+        verify(!qr.visible);
+        page.vpn.publicKeyQr = ["101", "010", "111"];
+        verify(qr.visible);
+        // 3 modules plus a 4-module quiet zone on each side, capped at 360 px.
+        compare(qr.module, 32);
+        tryCompare(qr, "width", 11 * 32);
+        compare(qr.height, qr.width);
+        compare(qr.darkRuns(), [[4, 4, 1], [6, 4, 1], [5, 5, 1], [4, 6, 3]]);
+        // Pixels are not compared: in qmltestrunner grabImage of this nested item comes out offset by the margin.
+        tryVerify(() => qr.available);
+        // A status poll with the same rows does not repaint.
+        const spy = createTemporaryQmlObject("import QtTest; SignalSpy { signalName: \"matrixChanged\" }", testCase);
+        spy.target = qr;
+        page.vpn.publicKeyQr = ["101", "010", "111"];
+        page.vpn.changed();
+        compare(spy.count, 0);
+        page.vpn.publicKey = "";
+        verify(!qr.visible);
+    }
+
+    function test_version_in_advanced() {
+        const page = makePage({ version: "" });
+        verify(!findChild(page, "rmVpnVersion").visible);
+        page.vpn.version = "0.1.0";
+        verify(findChild(page, "rmVpnVersion").visible);
+        compare(textOf(page, "rmVpnVersion"), "VPN service version: 0.1.0");
+    }
+
     function test_replacing_keys_needs_a_second_tap() {
         const page = makePage({ publicKey: key });
         const button = findChild(page, "rmVpnGenerateKeys");
