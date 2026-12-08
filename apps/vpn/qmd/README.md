@@ -20,9 +20,8 @@ unknown version loads no patches.
   `SettingsModel.SettingsPage` does not use; the tile's long press opens Settings with `{ index: 1000 }`.
 - `VpnSettings.qml`: the VPN tab. Status (state, server, handshake, traffic, home network), key pair (generate on the
   tablet, public key as text; replacing it needs a second tap), server and tunnel fields with live validation
-  (`VpnValidate.js`, the daemon's rules from `profile.rs` and `keys.rs`) and Save. The pre-shared key is never shown;
-  the page warns that saving with an empty field removes a saved one. Test connection, home networks and advanced
-  settings follow (docs/vpn/TASKS.md T17c, T17d).
+  (`VpnValidate.js`, the daemon's rules from `profile.rs` and `keys.rs`) and Save. The pre-shared key is never shown.
+  Test connection, home networks and advanced settings follow (docs/vpn/TASKS.md T17c, T17d).
 
 Installed paths on the tablet (`tools/deploy.sh`, T18). The tile path carries the software version like the patch,
 because the tile uses that version's xochitl types; T18 installs each version's tile next to the others:

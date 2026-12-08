@@ -71,7 +71,10 @@ void RmVpn::refresh()
 
 void RmVpn::command(const QString &type, const QJsonObject &args)
 {
-    send(type, args, [this](const RmVpnProtocol::Result &) { refresh(); });
+    send(type, args, [this, type](const RmVpnProtocol::Result &) {
+        emit commandSucceeded(type);
+        refresh();
+    });
 }
 
 void RmVpn::setKillSwitch(bool enabled)

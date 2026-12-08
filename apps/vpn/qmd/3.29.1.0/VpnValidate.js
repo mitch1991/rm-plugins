@@ -94,7 +94,8 @@ function key(text, optional) {
     return /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(t) ? "" : qsTr("Must be 44 base64 characters ending in '='");
 }
 
-function list(text, check) {
+// `same` gives the form compared for duplicates; the daemon compares parsed values.
+function list(text, check, same = s => s.toLowerCase()) {
     const items = splitList(text);
     if (items.length === 0)
         return qsTr("At least one entry is required");
@@ -104,7 +105,7 @@ function list(text, check) {
         const error = check(items[i]);
         if (error !== "")
             return qsTr("Entry %1: %2").arg(i + 1).arg(error);
-        if (items.indexOf(items[i]) !== i)
+        if (items.slice(0, i).some(other => same(other) === same(items[i])))
             return qsTr("Entry %1: duplicate").arg(i + 1);
     }
     return "";
@@ -113,14 +114,16 @@ function list(text, check) {
 // Tunnel addresses: address/prefix, or a bare address for a single host. Prefix 0 is refused like in the daemon.
 function addresses(text) {
     return list(text, item => {
-        const [addr, prefix] = item.split("/", 2);
+        const [addr, prefix, extra] = item.split("/");
+        if (extra !== undefined)
+            return qsTr("invalid IP address");
         const max = ipv4(addr) ? 32 : ipv6(addr) ? 128 : 0;
         if (max === 0)
             return qsTr("invalid IP address");
         if (prefix !== undefined && (!/^[0-9]+$/.test(prefix) || Number(prefix) < 1 || Number(prefix) > max))
             return qsTr("prefix length must be 1-%1").arg(max);
         return "";
-    });
+    }, item => (item.includes("/") ? item : item + (ipv4(item) ? "/32" : "/128")).toLowerCase());
 }
 
 function dns(text) {

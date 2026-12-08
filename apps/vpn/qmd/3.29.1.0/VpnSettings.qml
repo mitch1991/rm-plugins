@@ -31,7 +31,8 @@ Flickable {
     // A page property, so the key changing (RmVpn only has one `changed` signal) can disarm the confirmation.
     readonly property string shownKey: vpn.publicKey
     onShownKeyChanged: confirmReplaceKeys = false
-    onAvailableChanged: if (!available) confirmReplaceKeys = false
+    // A save the daemon never answered (it went away) must not leave the button on "Saving…".
+    onAvailableChanged: if (!available) confirmReplaceKeys = savePending = false
     readonly property bool formValid: endpointField.error === "" && serverKeyField.error === ""
         && pskField.error === "" && addressesField.error === "" && dnsField.error === "" && mtuField.error === ""
 
@@ -53,13 +54,16 @@ Flickable {
     function loadForm() {
         if (formLoaded || !vpn.hasProfile || !vpn.profile)
             return;
+        // The first status reply may come after the user started typing; their text wins.
+        formLoaded = true;
+        if ([endpointField, serverKeyField, pskField, addressesField, dnsField, mtuField].some(f => f.text !== ""))
+            return;
         const p = vpn.profile;
         endpointField.text = p.endpoint ?? "";
         serverKeyField.text = p.server_public_key ?? "";
         addressesField.text = (p.addresses ?? []).join(", ");
         dnsField.text = (p.dns ?? []).join(", ");
-        mtuField.text = p.mtu !== undefined ? String(p.mtu) : "";
-        formLoaded = true;
+        mtuField.text = p.mtu != null ? String(p.mtu) : "";
     }
 
     function generateKeys() {
@@ -88,8 +92,6 @@ Flickable {
             dns: Validate.splitList(dnsField.text),
             mtu: mtuField.text.trim()
         });
-        // Not kept in the page after it went to the daemon.
-        pskField.text = "";
     }
 
     contentWidth: width
@@ -122,10 +124,15 @@ Flickable {
         }
         function onChanged() {
             page.loadForm();
-            if (page.savePending) {
-                page.savePending = false;
-                page.notice = qsTr("Profile saved");
-            }
+        }
+        // Only the reply to set_profile ends a save: a status poll in flight may answer first.
+        function onCommandSucceeded(type) {
+            if (type !== "set_profile" || !page.savePending)
+                return;
+            page.savePending = false;
+            page.notice = qsTr("Profile saved");
+            // Kept until now so a rejected save does not need the key typed again.
+            pskField.text = "";
         }
     }
 
@@ -153,7 +160,9 @@ Flickable {
             id: input
             objectName: parent.objectName + "Input"
             Layout.fillWidth: true
+            // Secrets must not reach the input method's dictionary or suggestions.
             inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+                | (echoMode === TextInput.Password ? Qt.ImhSensitiveData | Qt.ImhHiddenText : 0)
         }
         ArkControls.Label {
             objectName: parent.objectName + "Error"
@@ -300,6 +309,14 @@ Flickable {
             enabled: page.available && page.formValid && !page.savePending
             text: page.savePending ? qsTr("Saving…") : qsTr("Save")
             onClicked: page.save()
+        }
+        // Errors are hidden on empty fields, so say why Save is off on a fresh page.
+        ArkControls.Label {
+            objectName: "rmVpnSaveHint"
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            visible: [endpointField, serverKeyField, addressesField, dnsField].some(f => f.text.trim() === "")
+            text: qsTr("Fill in the endpoint, server public key, tablet address and DNS server to save.")
         }
     }
 }

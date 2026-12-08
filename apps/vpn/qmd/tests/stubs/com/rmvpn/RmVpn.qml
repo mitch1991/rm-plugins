@@ -18,6 +18,7 @@ QtObject {
 
     signal changed()
     signal commandFailed(string code, string message)
+    signal commandSucceeded(string type)
 
     function refresh() { calls.push("refresh"); }
     function up() { calls.push("up"); }
