@@ -61,3 +61,6 @@ rm-plugins/
 ## License
 
 To be decided (GPL-compatible licensing is likely, since kernel modules are built from GPL-2.0 sources).
+
+The `split` plugin is decided: GPL-2.0, because it builds on ingatellent's GPL-2.0 patch (see
+[docs/split/TASKS.md](docs/split/TASKS.md)). Design task S4 reconciles this with the project-wide licence.
