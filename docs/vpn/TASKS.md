@@ -41,7 +41,9 @@ Target: Paper Pro, software **3.29.1.0** only. Other versions are added later th
 | T12 | Daemon: roaming and sleep/resume, home-network detection, leak protection | 1 | T11 |
 | T12b | Daemon: rtnetlink watcher and hostname endpoint lookup through the uplink (split from T12 for the PR size limit) | 1 | T12 |
 | T12b2 | Daemon: roaming on network changes: hostname re-lookup moves the WireGuard peer and its route (split from T12b for the PR size limit) | 1 | T12b |
-| T12c | Daemon: sleep/resume, home detection, stale-handshake error (split from T12 for the PR size limit) | 1 | T12b |
+| T12c | Daemon: stale-handshake error, kill switch kept on a crash restart (split from T12 for the PR size limit) | 1 | T12b |
+| T12c2 | Daemon: home-network detection (gateway IPv4 + MAC from the neighbour table) (split from T12c) | 1 | T12c |
+| T12c3 | Daemon: logind sleep/resume re-applies routes and DNS (split from T12c) | 1 | T12c |
 | T13 | CLI `rm-vpn` and systemd unit, `repair` | 1 | T12 |
 | T14 | **DEVICE**: install xovi on 3.29.1.0 and dump xochitl's QML for patching | 2 | – |
 | T15 | xovi extension `rm-vpn.so` (QML type `RmVpn`) | 2 | T13 |
@@ -130,18 +132,28 @@ Split because of the PR size limit: T12 the kill switch routes (`blackhole`, hig
 journaled re-pointing of the endpoint route, which picks the uplink from a routing table dump because the kernel's
 own lookup answers with `wg0` or a blackhole once the tunnel is up; T12b the rtnetlink watcher (ignoring the
 daemon's own route events) and the hostname lookup through the uplink; T12b2 the handler that ties them to the
-re-pointing and moves the WireGuard peer to a new address; T12c logind sleep/resume, home detection and
-the stale-handshake error, plus the start-up rule that a crash restart keeps the kill switch in place.
+re-pointing and moves the WireGuard peer to a new address; T12c the stale-handshake error and the start-up rule
+that a crash restart keeps the kill switch in place (the journal is on `/run`, so entries at start mean a crash in
+this boot); T12c2 home detection; T12c3 logind sleep/resume.
 
 **T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.
 The daemon's event loop calls `Watcher::set_tunnel` once `wg0` exists and runs `roam::on_network_change` on the
 watcher's own thread (a hostname lookup can block for the 10 s D-Bus deadline), retrying after a back-off on error.
+**T13 status:** the `rm-vpn` CLI (`apps/vpn/cli`, a socket client plus `repair`/`uninstall`), the hardened unit and the
+static aarch64 musl `musl-build` CI job are in. The daemon's `main` (socket server and event loop) is not: **T13b**.
+**T13b / T21 on-device checks for the unit:** a fresh `repair` starts the daemon (`ReadWritePaths=-/home/root`); an
+import from `/home/root` and from `/tmp` works and the `.conf` is deleted; nothing in the daemon writes `/proc/sys` or
+`/sys` (`ProtectKernelTunables`); `/run` is still fully writable (a `RuntimeDirectory` would need `SOCKET_PATH` and
+`JOURNAL_PATH` to move).
 
 **T14 DEVICE: xovi and QML dump.** The maintainer installs xovi + qt-resource-rebuilder by following xovi's own
 instructions, and notes each step for the T20 guide. They then export xochitl's QML for the quick settings panel and the Settings page. This is required input
 for T16 and T17. It stays private if the QML is not redistributable, in which case only file and object paths are
 noted.
+**T14 status:** done on 3.29.1.0. Install steps and the QML map (paths and object names only, the QML is not
+committed) are in `docs/vpn/XOVI-DEVICE.md`. Open for T16/T17: where the quick settings widgets and the
+`SettingsModel` are defined.
 
 **T15 rm-vpn.so.** C++/Qt xovi extension, built with the SDK. It registers `RmVpn 1.0` with properties (state,
 stats, profile summary, home) and invokable methods. Socket client only, with no network logic. A CI build job is
@@ -151,6 +163,12 @@ added.
 opens Settings, disabled without a profile, home hint. Settings tab: status, setup (on-device keygen, public key as
 text + QR), server and tunnel fields with live validation, test connection, home networks, advanced (kill switch,
 keepalive, diagnostics, repair, uninstall). An unknown version loads no patches.
+**T16 status:** `apps/vpn/qmd/3.29.1.0/` has the patch and the tile (see its README). The patch was applied with
+qmldiff to the `QuickSettingsWindow.qml` carved from the 3.29.1.0 `xochitl`, and is dropped on other versions. The
+toggle grid is filled in C++, so the tile is a row below it, loaded from disk so a missing file or `rm-vpn.so` never
+breaks the panel; it is installed per version (`rm-vpn/<version>/VpnTile.qml`). Long press opens Settings' first page until T17 passes the VPN tab's index. **T21:** the tile
+shows up and looks right, `QuickSettingsToggle` ignores input when `enabled` is false, a `file://` QML load works
+inside xochitl, and the polling stops when the panel closes (rm-vpnd gets no `status` requests every 5 s).
 
 **T18 Releases.** The tag workflow builds the binaries, kmods and `rm-vpn.so`, then zips them per software version
 with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with `if: always()` cleanup steps.

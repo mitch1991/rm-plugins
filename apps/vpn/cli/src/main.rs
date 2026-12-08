@@ -1,0 +1,405 @@
+//! `rm-vpn`, the command line client of `rm-vpnd`. Everything goes through the daemon's socket except `repair`
+//! and `uninstall`, which must work when the daemon is gone (a software update wipes its unit from `/etc`).
+
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::net::UnixStream;
+use std::process::{Command as Process, ExitCode};
+use std::time::Duration;
+use std::{env, fs, thread};
+
+use rm_common::ipc::{
+    self, Command, ErrorCode, Outcome, ProfileInput, Reply, Request, Response, Secret, Status,
+    VpnState,
+};
+use rm_common::paths::{DAEMON_BIN, SOCKET_PATH, UNIT_NAME, UNIT_PATH};
+use rm_common::unit;
+use zeroize::Zeroizing;
+
+const USAGE: &str = "usage: rm-vpn <command>
+  keygen                       generate the device key pair (keeps an existing one)
+  show-pubkey                  print the public key to enter on the server
+  setup --endpoint HOST:PORT --server-key KEY --address CIDR... --dns IP...
+        [--mtu N] [--keepalive SECS] [--psk-stdin]
+                               store the profile (a pre-shared key is read from stdin, never from arguments)
+  import FILE.conf             import a WireGuard .conf (the file is deleted afterwards)
+  up | down | status
+  mark-home                    treat the current network as home (no tunnel needed there)
+  homes                        list home networks
+  repair                       reinstall the systemd unit and start the daemon
+  uninstall                    stop the daemon and remove the unit (keys and profile are kept)";
+
+/// A systemd unit started at boot can still be binding its socket when the CLI runs.
+const CONNECT_ATTEMPTS: u32 = 10;
+const CONNECT_PAUSE: Duration = Duration::from_millis(500);
+/// Turning the tunnel on resolves the endpoint, which can take the daemon's whole 10 s D-Bus deadline.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// A pre-shared key is 44 characters; anything longer on stdin is a mistake.
+const MAX_PSK_INPUT: u64 = 1024;
+
+#[derive(Debug)]
+enum Action {
+    Ask(Command),
+    /// `Status`, but only the public key is printed.
+    PubKey,
+    Repair,
+    Uninstall,
+}
+
+fn parse(
+    args: &[String],
+    read_psk: impl FnOnce() -> io::Result<Zeroizing<String>>,
+) -> Result<Action, String> {
+    let (name, rest) = args.split_first().ok_or("missing command")?;
+    let no_args = |action| match rest {
+        [] => Ok(action),
+        _ => Err(format!("{name} takes no arguments")),
+    };
+    match name.as_str() {
+        "keygen" => no_args(Action::Ask(Command::GenerateKeys)),
+        "show-pubkey" => no_args(Action::PubKey),
+        "status" => no_args(Action::Ask(Command::Status)),
+        "up" => no_args(Action::Ask(Command::Up)),
+        "down" => no_args(Action::Ask(Command::Down)),
+        "mark-home" => no_args(Action::Ask(Command::MarkHome)),
+        "homes" => no_args(Action::Ask(Command::ListHomes)),
+        "repair" => no_args(Action::Repair),
+        "uninstall" => no_args(Action::Uninstall),
+        "import" => match rest {
+            // The daemon runs in another directory, so it needs an absolute path.
+            [file] => {
+                let path = env::current_dir()
+                    .map_err(|e| format!("current directory: {e}"))?
+                    .join(file);
+                let path = path.to_str().ok_or("path is not valid UTF-8")?.to_owned();
+                Ok(Action::Ask(Command::ImportConf { path }))
+            }
+            _ => Err("import takes exactly one file".into()),
+        },
+        "setup" => parse_setup(rest, read_psk).map(|p| Action::Ask(Command::SetProfile(p))),
+        other => Err(format!("unknown command {other:?}")),
+    }
+}
+
+fn parse_setup(
+    args: &[String],
+    read_psk: impl FnOnce() -> io::Result<Zeroizing<String>>,
+) -> Result<ProfileInput, String> {
+    let mut endpoint = None;
+    let mut server_public_key = None;
+    let mut addresses = Vec::new();
+    let mut dns = Vec::new();
+    let (mut mtu, mut persistent_keepalive, mut psk) = (None, None, false);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        if flag == "--psk-stdin" {
+            psk = true;
+            continue;
+        }
+        let value = it.next().ok_or(format!("{flag} needs a value"))?;
+        let number = |v: &str| {
+            v.parse::<u16>()
+                .map_err(|_| format!("{flag}: not a number"))
+        };
+        match flag.as_str() {
+            "--endpoint" => endpoint = Some(value.clone()),
+            "--server-key" => server_public_key = Some(value.clone()),
+            "--address" => addresses.push(value.clone()),
+            "--dns" => dns.push(value.clone()),
+            "--mtu" => mtu = Some(number(value)?),
+            "--keepalive" => persistent_keepalive = Some(number(value)?),
+            other => return Err(format!("setup: unknown option {other:?}")),
+        }
+    }
+    // Checked before stdin is read, so a mistyped command does not wait for input.
+    let endpoint = endpoint.ok_or("setup: --endpoint is required")?;
+    let server_public_key = server_public_key.ok_or("setup: --server-key is required")?;
+    let preshared_key = if psk {
+        let key = read_psk().map_err(|e| format!("reading the pre-shared key: {e}"))?;
+        Some(Secret::new(key.trim().to_owned()))
+    } else {
+        None
+    };
+    Ok(ProfileInput {
+        endpoint,
+        server_public_key,
+        preshared_key,
+        addresses,
+        dns,
+        mtu,
+        persistent_keepalive,
+    })
+}
+
+fn connect() -> io::Result<UnixStream> {
+    let mut attempt = 1;
+    loop {
+        match UnixStream::connect(SOCKET_PATH) {
+            Err(e)
+                if attempt < CONNECT_ATTEMPTS
+                    && match e.kind() {
+                        io::ErrorKind::ConnectionRefused => true,
+                        // Without a unit there is nothing to wait for (for example after a software update).
+                        io::ErrorKind::NotFound => fs::metadata(UNIT_PATH).is_ok(),
+                        _ => false,
+                    } =>
+            {
+                attempt += 1;
+                thread::sleep(CONNECT_PAUSE);
+            }
+            other => return other,
+        }
+    }
+}
+
+fn ask(cmd: Command) -> Result<Reply, String> {
+    let stream = connect().map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied => {
+            format!("{SOCKET_PATH}: {e} (rm-vpn must be run as root)")
+        }
+        _ => format!("cannot reach the daemon at {SOCKET_PATH}: {e} (try `rm-vpn repair`)"),
+    })?;
+    let timeouts = stream
+        .set_read_timeout(Some(REPLY_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(REPLY_TIMEOUT)));
+    timeouts.map_err(|e| format!("socket: {e}"))?;
+    let mut writer = &stream;
+    ipc::write_message(&mut writer, &Request::new(cmd)).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(&stream);
+    let msg = ipc::read_message(&mut reader)
+        .map_err(|e| e.to_string())?
+        .ok_or("the daemon closed the connection without a reply")?;
+    let response: Response = ipc::decode(&msg).map_err(|e| e.to_string())?;
+    match response.result {
+        Outcome::Ok(reply) => Ok(reply),
+        Outcome::Error(e) => Err(match e.code {
+            ErrorCode::KernelNotSupported => {
+                format!("not supported on this software version: {}", e.message)
+            }
+            _ => e.message,
+        }),
+    }
+}
+
+fn show(reply: &Reply, pubkey_only: bool) -> Result<(), String> {
+    match reply {
+        Reply::Done => {}
+        Reply::PublicKey { public_key } => println!("{public_key}"),
+        Reply::Status { status } if pubkey_only => println!(
+            "{}",
+            status
+                .public_key
+                .as_deref()
+                .ok_or("no key yet, run `rm-vpn keygen`")?
+        ),
+        Reply::Status { status } => print_status(status),
+        Reply::Homes { homes } if homes.is_empty() => println!("no home networks"),
+        Reply::Homes { homes } => {
+            for h in homes {
+                println!(
+                    "{} {} {}",
+                    h.gateway_ipv4,
+                    h.gateway_mac,
+                    h.ssid.as_deref().unwrap_or("-")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_status(s: &Status) {
+    let state = match s.state {
+        VpnState::Off => "off",
+        VpnState::Connecting => "connecting",
+        VpnState::On => "on",
+        VpnState::Error => "error",
+        VpnState::Unknown => "unknown",
+    };
+    println!("state: {state}");
+    if let Some(reason) = &s.reason {
+        println!("reason: {reason}");
+    }
+    match &s.profile {
+        Some(p) => println!("endpoint: {}", p.endpoint),
+        None => println!("profile: none"),
+    }
+    if let Some(secs) = s.last_handshake_secs {
+        println!("last handshake: {secs}s ago");
+    }
+    println!("rx: {} bytes, tx: {} bytes", s.rx_bytes, s.tx_bytes);
+    println!(
+        "home network: {}",
+        if s.home_network { "yes" } else { "no" }
+    );
+    println!("kill switch: {}", if s.kill_switch { "on" } else { "off" });
+}
+
+fn systemctl(args: &[&str]) -> Result<(), String> {
+    let status = Process::new("systemctl")
+        .args(args)
+        .status()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    status
+        .success()
+        .then_some(())
+        .ok_or(format!("systemctl {} failed: {status}", args.join(" ")))
+}
+
+fn repair() -> Result<(), String> {
+    let text = unit::render(DAEMON_BIN).map_err(|e| e.to_string())?;
+    fs::metadata(DAEMON_BIN)
+        .map_err(|e| format!("{DAEMON_BIN}: {e} (reinstall the plugin first)"))?;
+    let unchanged = fs::read_to_string(UNIT_PATH).is_ok_and(|old| old == text);
+    // `NotDurable` means the unit is in place, so the next steps still apply and the warning is shown.
+    match unit::write(UNIT_PATH.as_ref(), &text) {
+        Ok(()) => {}
+        Err(e @ unit::Error::NotDurable { .. }) => eprintln!("warning: {e}"),
+        Err(e) => return Err(e.to_string()),
+    }
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", UNIT_NAME])?;
+    // An unchanged unit may belong to a running tunnel, and a restart would drop it: only start (a no-op when
+    // running). A changed unit needs the restart for the daemon to pick it up.
+    systemctl(&[if unchanged { "start" } else { "restart" }, UNIT_NAME])
+}
+
+fn uninstall() -> Result<(), String> {
+    // The daemon undoes its network changes when it stops, so stop it first. A unit that is not installed is fine.
+    if fs::metadata(UNIT_PATH).is_ok() {
+        systemctl(&["disable", "--now", UNIT_NAME])?;
+    }
+    match fs::remove_file(UNIT_PATH) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{UNIT_PATH}: {e}")),
+    }
+    systemctl(&["daemon-reload"])?;
+    println!(
+        "daemon removed; keys and profile are kept, delete the plugin directories to remove them"
+    );
+    Ok(())
+}
+
+/// One line from stdin, wiped on drop. More than [`MAX_PSK_INPUT`] bytes is an error, not a truncated key.
+fn read_psk() -> io::Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
+    io::stdin()
+        .lock()
+        .take(MAX_PSK_INPUT + 1)
+        .read_line(&mut line)?;
+    if line.len() as u64 > MAX_PSK_INPUT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "input too long"));
+    }
+    Ok(line)
+}
+
+fn run(action: Action) -> Result<(), String> {
+    match action {
+        Action::Ask(cmd) => show(&ask(cmd)?, false),
+        Action::PubKey => show(&ask(Command::Status)?, true),
+        Action::Repair => repair(),
+        Action::Uninstall => uninstall(),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    // Every parse error is a usage error; everything after is a runtime error.
+    let action = match parse(&args, read_psk) {
+        Ok(action) => action,
+        Err(msg) => {
+            eprintln!("rm-vpn: {msg}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(action) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("rm-vpn: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn no_stdin() -> io::Result<Zeroizing<String>> {
+        panic!("stdin must not be read")
+    }
+
+    #[test]
+    fn simple_commands_map_to_ipc() {
+        for (text, expect) in [
+            ("keygen", "GenerateKeys"),
+            ("show-pubkey", "PubKey"),
+            ("status", "Status"),
+            ("up", "Up"),
+            ("down", "Down"),
+            ("mark-home", "MarkHome"),
+            ("homes", "ListHomes"),
+        ] {
+            let action = parse(&args(text), no_stdin).unwrap();
+            assert!(format!("{action:?}").contains(expect), "{text}");
+        }
+        assert!(matches!(
+            parse(&args("repair"), no_stdin),
+            Ok(Action::Repair)
+        ));
+        assert!(matches!(
+            parse(&args("uninstall"), no_stdin),
+            Ok(Action::Uninstall)
+        ));
+        assert!(parse(&args("up now"), no_stdin).is_err());
+        assert!(parse(&args("frobnicate"), no_stdin).is_err());
+        assert!(parse(&[], no_stdin).is_err());
+    }
+
+    #[test]
+    fn import_sends_an_absolute_path() {
+        let Ok(Action::Ask(Command::ImportConf { path })) = parse(&args("import a.conf"), no_stdin)
+        else {
+            panic!("not an import");
+        };
+        assert!(path.starts_with('/') && path.ends_with("/a.conf"));
+        assert!(parse(&args("import"), no_stdin).is_err());
+    }
+
+    #[test]
+    fn setup_collects_options_and_reads_the_psk_from_stdin() {
+        let line = "setup --endpoint vpn.example:51820 --server-key K --address 10.0.0.2/32 \
+                    --address fd00::2/128 --dns 10.0.0.1 --mtu 1380 --keepalive 25 --psk-stdin";
+        let Ok(Action::Ask(Command::SetProfile(p))) =
+            parse(&args(line), || Ok(Zeroizing::new("secret\n".into())))
+        else {
+            panic!("not a profile");
+        };
+        assert_eq!(p.endpoint, "vpn.example:51820");
+        assert_eq!(p.addresses, ["10.0.0.2/32", "fd00::2/128"]);
+        assert_eq!(p.dns, ["10.0.0.1"]);
+        assert_eq!((p.mtu, p.persistent_keepalive), (Some(1380), Some(25)));
+        assert_eq!(p.preshared_key.unwrap().expose(), "secret");
+    }
+
+    #[test]
+    fn setup_rejects_bad_input_without_reading_stdin() {
+        for bad in [
+            "setup --server-key K --psk-stdin",
+            "setup --endpoint E --psk-stdin",
+            "setup --endpoint E --server-key K --mtu big",
+            "setup --endpoint E --server-key K --dns",
+            "setup --endpoint E --server-key K --preshared-key abc",
+        ] {
+            assert!(parse(&args(bad), no_stdin).is_err(), "{bad}");
+        }
+    }
+}

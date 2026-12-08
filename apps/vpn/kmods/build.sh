@@ -19,42 +19,21 @@ die() { echo "build.sh: $*" >&2; exit 1; }
 
 fw_vars=$("${helper[@]}" fw "$repo/firmware.toml" "$@") || die "cannot read firmware.toml"
 eval "$fw_vars"
+# shellcheck source=SCRIPTDIR/sdk.sh
+. "$here/sdk.sh"
 [ "$fw_arch" = aarch64 ] || die "unsupported arch $fw_arch"
-
-# Downloads into the cache and verifies the SHA-256, also for files cached by an earlier run.
-fetch() {
-  local url=$1 sha=$2 dest=$3
-  if [ -f "$dest" ] && echo "$sha  $dest" | sha256sum -c --status; then
-    return
-  fi
-  rm -f "$dest" "$dest.part"
-  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dest.part" "$url"
-  echo "$sha  $dest.part" | sha256sum -c --quiet || { rm -f "$dest.part"; die "checksum mismatch: $url"; }
-  mv "$dest.part" "$dest"
-}
 
 mkdir -p "$cache"
 # Parallel builds (T4 matrix) share the cache: serialise downloads and the SDK install.
 exec 9>"$cache/.lock"
 flock 9
-fetch "$fw_sdk_url" "$fw_sdk_sha256" "$cache/$fw_sdk_installer"
+sdk_install "$cache"
 fetch "$fw_kernel_tarball_url" "$fw_kernel_tarball_sha256" "$cache/$fw_kernel_tarball"
-
-# Installed once per installer checksum. The installer writes absolute paths into the SDK, so the marker holds
-# the install path and a moved cache (host run, then Docker) reinstalls. It is written last.
-sdk="$(cd "$cache" && pwd -P)/sdk-$fw_sdk_sha256"
-if [ "$(cat "$sdk/.installed" 2>/dev/null)" != "$sdk" ]; then
-  rm -rf "$sdk"
-  sh "$cache/$fw_sdk_installer" -y -d "$sdk"
-  echo "$sdk" >"$sdk/.installed"
-fi
 exec 9>&-
-env_setup=("$sdk"/environment-setup-*)
-[ ${#env_setup[@]} -eq 1 ] && [ -f "${env_setup[0]}" ] || die "expected one environment-setup-* in $sdk"
 # The Yocto setup script reads unset variables.
 set +u
 # shellcheck disable=SC1090
-. "${env_setup[0]}"
+. "$sdk_env"
 set -u
 [ "${ARCH:-}" = arm64 ] && [ -n "${CROSS_COMPILE:-}" ] || die "SDK did not set ARCH=arm64 and CROSS_COMPILE"
 # Userspace flags from the SDK must not leak into the kernel build (KCFLAGS is read by kbuild).
