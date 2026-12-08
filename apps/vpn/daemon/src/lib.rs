@@ -9,6 +9,7 @@ pub mod keys;
 pub mod kmod;
 pub mod netlink;
 pub mod profile;
+pub mod qr;
 pub mod roam;
 pub mod route;
 pub mod sleep;
@@ -18,3 +19,6 @@ pub mod teardown;
 pub(crate) mod test_util;
 pub mod watch;
 pub mod wg;
+
+/// Sent in `Status::version`, so Settings → VPN can show which daemon is installed.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

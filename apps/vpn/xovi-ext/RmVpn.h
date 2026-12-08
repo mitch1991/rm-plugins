@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
@@ -24,6 +25,9 @@ class RmVpn : public QObject
     // Profile without secrets (endpoint, server_public_key, has_preshared_key, addresses, dns, mtu, ...).
     Q_PROPERTY(QVariantMap profile READ profile NOTIFY changed)
     Q_PROPERTY(QString publicKey READ publicKey NOTIFY changed)
+    // QR code of publicKey: square rows of '1' (dark) and '0' (light) modules without the quiet zone. Empty without a
+    // key, and when the daemon sent anything else (no QR is better than an unscannable one).
+    Q_PROPERTY(QStringList publicKeyQr READ publicKeyQr NOTIFY changed)
     // Seconds since the last handshake, -1 when there was none.
     Q_PROPERTY(qlonglong lastHandshakeSecs READ lastHandshakeSecs NOTIFY changed)
     Q_PROPERTY(qlonglong rxBytes READ rxBytes NOTIFY changed)
@@ -31,6 +35,8 @@ class RmVpn : public QObject
     Q_PROPERTY(bool homeNetwork READ homeNetwork NOTIFY changed)
     Q_PROPERTY(bool killSwitch READ killSwitch NOTIFY changed)
     Q_PROPERTY(QVariantList homes READ homes NOTIFY homesChanged)
+    // Version of rm-vpnd, empty until a status arrives.
+    Q_PROPERTY(QString version READ version NOTIFY changed)
     // Status refresh interval in milliseconds, 0 (default) means only on `refresh()`.
     Q_PROPERTY(int pollIntervalMs READ pollIntervalMs WRITE setPollIntervalMs NOTIFY pollIntervalMsChanged)
 
@@ -43,12 +49,14 @@ public:
     bool hasProfile() const { return !m_profile.isEmpty(); }
     QVariantMap profile() const { return m_profile; }
     QString publicKey() const { return m_publicKey; }
+    QStringList publicKeyQr() const { return m_publicKeyQr; }
     qlonglong lastHandshakeSecs() const { return m_lastHandshakeSecs; }
     qlonglong rxBytes() const { return m_rxBytes; }
     qlonglong txBytes() const { return m_txBytes; }
     bool homeNetwork() const { return m_homeNetwork; }
     bool killSwitch() const { return m_killSwitch; }
     QVariantList homes() const { return m_homes; }
+    QString version() const { return m_version; }
     int pollIntervalMs() const { return m_timer.interval() > 0 && m_timer.isActive() ? m_timer.interval() : 0; }
     void setPollIntervalMs(int ms);
     // For tests; production always uses the daemon's fixed socket path.
@@ -97,12 +105,14 @@ private:
     QString m_reason;
     QVariantMap m_profile;
     QString m_publicKey;
+    QStringList m_publicKeyQr;
     qlonglong m_lastHandshakeSecs = -1;
     qlonglong m_rxBytes = 0;
     qlonglong m_txBytes = 0;
     bool m_homeNetwork = false;
     bool m_killSwitch = false;
     QVariantList m_homes;
+    QString m_version;
     QTimer m_timer;
     QString m_socketPath;
     int m_requestTimeoutMs = 10000;

@@ -44,7 +44,8 @@ private slots:
     {
         reply = R"({"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"on","reason":null,)"
                 R"("profile":{"endpoint":"vpn.example.com:51820"},"public_key":"PUB","last_handshake_secs":12,)"
-                R"("rx_bytes":100,"tx_bytes":200,"home_network":true,"kill_switch":false}}}}})"
+                R"("rx_bytes":100,"tx_bytes":200,"home_network":true,"kill_switch":false,)"
+                R"("public_key_qr":["10","01"],"version":"0.1.0"}}}}})"
                 "\n";
         RmVpn vpn;
         vpn.setSocketPath(server.fullServerName());
@@ -58,6 +59,8 @@ private slots:
         QCOMPARE(vpn.lastHandshakeSecs(), 12);
         QCOMPARE(vpn.rxBytes(), 100);
         QVERIFY(vpn.homeNetwork());
+        QCOMPARE(vpn.publicKeyQr(), QStringList({"10", "01"}));
+        QCOMPARE(vpn.version(), QStringLiteral("0.1.0"));
         QCOMPARE(requests.last(), QByteArray("{\"cmd\":{\"type\":\"status\"},\"v\":1}\n"));
     }
 
@@ -299,6 +302,30 @@ private slots:
         QCOMPARE(failed.first().at(2).toString(), QStringLiteral("list_homes"));
         QCOMPARE(homes.count(), 1);
         QCOMPARE(vpn.homes().size(), 1);
+    }
+
+    void badQrMatrixIsDropped_data()
+    {
+        QTest::addColumn<QByteArray>("qr");
+        QTest::newRow("not square") << QByteArray(R"(["10","01","11"])");
+        QTest::newRow("ragged") << QByteArray(R"(["10","1"])");
+        QTest::newRow("other characters") << QByteArray(R"(["1x","01"])");
+        QTest::newRow("not strings") << QByteArray(R"([1,0])");
+        QTest::newRow("not a list") << QByteArray(R"("10")");
+    }
+
+    void badQrMatrixIsDropped()
+    {
+        QFETCH(QByteArray, qr);
+        reply = R"({"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"off","public_key":"PUB",)"
+                R"("public_key_qr":)" + qr + "}}}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        QSignalSpy spy(&vpn, &RmVpn::changed);
+        vpn.refresh();
+        QVERIFY(spy.wait(2000));
+        QCOMPARE(vpn.publicKey(), QStringLiteral("PUB"));
+        QVERIFY(vpn.publicKeyQr().isEmpty());
     }
 
     void malformedReplyIsUnavailable()

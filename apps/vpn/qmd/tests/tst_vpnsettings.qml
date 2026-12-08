@@ -97,6 +97,32 @@ TestCase {
         compare(textOf(page, "rmVpnPublicKey"), key);
     }
 
+    function test_public_key_qr_code() {
+        const page = makePage({ publicKey: key, publicKeyQr: [] });
+        const qr = findChild(page, "rmVpnPublicKeyQr");
+        verify(!qr.visible);
+        page.vpn.publicKeyQr = ["101", "010", "111"];
+        verify(qr.visible);
+        // 3 modules plus a 4-module quiet zone on each side, capped at 360 px.
+        compare(qr.module, 32);
+        tryCompare(qr, "width", 11 * 32);
+        compare(qr.height, qr.width);
+        const dark = qr.children.filter(c => c.row !== undefined && c.visible);
+        compare(dark.length, 6);
+        compare([dark[0].x, dark[0].y, dark[0].width], [4 * 32, 4 * 32, 32]);
+        compare([dark[2].x, dark[2].y], [5 * 32, 5 * 32]);
+        page.vpn.publicKey = "";
+        verify(!qr.visible);
+    }
+
+    function test_version_in_advanced() {
+        const page = makePage({ version: "" });
+        verify(!findChild(page, "rmVpnVersion").visible);
+        page.vpn.version = "0.1.0";
+        verify(findChild(page, "rmVpnVersion").visible);
+        compare(textOf(page, "rmVpnVersion"), "VPN service version: 0.1.0");
+    }
+
     function test_replacing_keys_needs_a_second_tap() {
         const page = makePage({ publicKey: key });
         const button = findChild(page, "rmVpnGenerateKeys");

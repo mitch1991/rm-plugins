@@ -429,6 +429,32 @@ Flickable {
             font.family: "monospace"
             text: page.vpn.publicKey
         }
+        // The QR code of the same key for a phone camera, black on white with the standard 4-module quiet zone.
+        // About 330 px (8 px modules, ~36 mm on the 229 ppi screen): big enough to scan at arm's length on e-ink.
+        Rectangle {
+            id: qr
+            objectName: "rmVpnPublicKeyQr"
+            readonly property var rows: page.vpn.publicKeyQr
+            readonly property int count: rows.length
+            readonly property int module: count > 0 ? Math.max(2, Math.floor(Math.min(column.width, 360) / (count + 8))) : 0
+            visible: page.vpn.publicKey !== "" && count > 0
+            Layout.preferredWidth: (count + 8) * module
+            Layout.preferredHeight: Layout.preferredWidth
+            color: "white"
+            Repeater {
+                model: qr.count * qr.count
+                Rectangle {
+                    readonly property int row: Math.floor(index / qr.count)
+                    readonly property int col: index % qr.count
+                    x: (col + 4) * qr.module
+                    y: (row + 4) * qr.module
+                    width: qr.module
+                    height: qr.module
+                    color: "black"
+                    visible: qr.rows[row].charAt(col) === "1"
+                }
+            }
+        }
         ArkControls.Button {
             objectName: "rmVpnGenerateKeys"
             enabled: page.available
@@ -580,6 +606,11 @@ Flickable {
         }
 
         Section { text: qsTr("Advanced") }
+        ArkControls.Label {
+            objectName: "rmVpnVersion"
+            visible: page.vpn.version !== ""
+            text: qsTr("VPN service version: %1").arg(page.vpn.version)
+        }
         ArkControls.Label {
             objectName: "rmVpnKillSwitch"
             Layout.fillWidth: true

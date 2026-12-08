@@ -9,6 +9,8 @@ description = "VPN daemon for the reMarkable Paper Pro"
 [dependencies]
 base64 = "0.23.1"
 libc = "0.2.191"
+# Only the module matrix (`to_colors`): no image, SVG or EPS renderers.
+qrcode = { version = "0.15.0", default-features = false }
 rm-common = { path = "../../../crates/rm-common", default-features = false }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 serde = { version = "1.0.229", features = ["derive"] }

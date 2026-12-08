@@ -147,7 +147,7 @@ impl Response {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Done,
-    Status { status: Status },
+    Status { status: Box<Status> },
     PublicKey { public_key: String },
     Homes { homes: Vec<HomeNetwork> },
 }
@@ -160,11 +160,16 @@ pub struct Status {
     pub reason: Option<String>,
     pub profile: Option<ProfileSummary>,
     pub public_key: Option<String>,
+    /// QR code of `public_key` as rows of `'1'` (dark) and `'0'` (light) modules without the quiet zone; empty when
+    /// there is no key. In the status rather than its own request so it can never disagree with `public_key`.
+    pub public_key_qr: Vec<String>,
     pub last_handshake_secs: Option<u64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub home_network: bool,
     pub kill_switch: bool,
+    /// Version of `rm-vpnd`.
+    pub version: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -427,7 +432,7 @@ mod tests {
         }
         let done = Response::ok(Reply::Done);
         assert_eq!(line(&done), r#"{"v":1,"result":{"ok":{"type":"done"}}}"#);
-        let status = r#"{"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"error","reason":"no handshake","profile":null,"public_key":null,"last_handshake_secs":180,"rx_bytes":1,"tx_bytes":2,"home_network":false,"kill_switch":true}}}}}"#;
+        let status = r#"{"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"error","reason":"no handshake","profile":null,"public_key":"K","public_key_qr":["10","01"],"last_handshake_secs":180,"rx_bytes":1,"tx_bytes":2,"home_network":false,"kill_switch":true,"version":"0.1.0"}}}}}"#;
         let decoded = decode::<Response>(status.as_bytes()).unwrap();
         assert_eq!(line(&decoded), status);
         let err = Response::error(ErrorCode::NoProfile, "set up a profile first");
