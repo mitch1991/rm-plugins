@@ -408,7 +408,9 @@ mod tests {
     use crate::route::{kill_switch, PROTOCOL};
     use crate::store::tests::TempDir;
     use crate::teardown::Change;
-    use crate::test_util::{add_foreign, dummy, fib_match, in_network_namespace, netns_required};
+    use crate::test_util::{
+        add_foreign, blackholed, dummy, fib_match, in_network_namespace, netns_required,
+    };
 
     /// A store with the test profile, a journal, and a bus that does not exist.
     fn setup(name: &str) -> (TempDir, Store, Net) {
@@ -484,9 +486,11 @@ mod tests {
         .0
     }
 
+    /// What [`teardown::recover`] would hold after a crash now, by the same rule: a removal keeps the route entries
+    /// and records a `KillSwitchOff` marker after them, so a route entry alone does not mean it is on.
     fn journaled_kill_switch(net: &mut Net) -> bool {
         let entries = net.journal.read_for_undo::<Change>().unwrap();
-        entries.contains(&Change::Route(kill_switch()[0]))
+        teardown::kill_switch_held(&entries)
     }
 
     /// Up with a hostname endpoint, the kill switch turned on and off while up, a failed down and the up that retries
@@ -602,7 +606,7 @@ mod tests {
             e.message
         );
         assert!(net.kill_switch() && journaled_kill_switch(&mut net));
-        assert_eq!(fib_match(&mut sock, elsewhere), (1, PROTOCOL), "blackholed");
+        assert!(blackholed(&mut sock, elsewhere));
         net.set_kill_switch(&store, false).unwrap();
         assert!(!net.kill_switch());
         assert_eq!(fib_match(&mut sock, elsewhere), (0, 3));
