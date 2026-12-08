@@ -151,6 +151,9 @@ import from `/home/root` and from `/tmp` works and the `.conf` is deleted; nothi
 instructions, and notes each step for the T20 guide. They then export xochitl's QML for the quick settings panel and the Settings page. This is required input
 for T16 and T17. It stays private if the QML is not redistributable, in which case only file and object paths are
 noted.
+**T14 status:** done on 3.29.1.0. Install steps and the QML map (paths and object names only, the QML is not
+committed) are in `docs/vpn/XOVI-DEVICE.md`. Open for T16/T17: where the quick settings widgets and the
+`SettingsModel` are defined.
 
 **T15 rm-vpn.so.** C++/Qt xovi extension, built with the SDK. It registers `RmVpn 1.0` with properties (state,
 stats, profile summary, home) and invokable methods. Socket client only, with no network logic. A CI build job is
