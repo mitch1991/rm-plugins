@@ -213,4 +213,6 @@ jobs:
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
-        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
+        run: |
+          rm -f "$RUNNER_TEMP/qmd-test.log"
+          if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
