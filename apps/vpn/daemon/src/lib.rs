@@ -3,6 +3,7 @@
 pub mod conf;
 pub mod dbus;
 pub mod dns;
+pub mod events;
 pub mod health;
 pub mod home;
 pub mod keys;

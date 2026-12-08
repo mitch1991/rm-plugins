@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rm_common::journal::Journal;
 use rm_common::paths::{JOURNAL_PATH, SOCKET_PATH};
+use rm_vpnd::events;
 use rm_vpnd::server::{self, Daemon};
 use rm_vpnd::store::Store;
 use rm_vpnd::tunnel::Net;
@@ -31,5 +32,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut net = Net::new(Journal::open(Path::new(JOURNAL_PATH))?);
     net.recover();
     let listener = server::bind(Path::new(SOCKET_PATH))?;
-    server::serve(listener, Arc::new(Daemon::new(store, net)))
+    let daemon = Arc::new(Daemon::new(store, net));
+    events::spawn(Arc::clone(&daemon))?;
+    server::serve(listener, daemon)
 }
