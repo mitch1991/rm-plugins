@@ -269,6 +269,36 @@ TestCase {
         compare(findChild(page, "rmVpnPsk").hint, "A pre-shared key is saved and kept. Type a new one to replace it.");
     }
 
+    function test_removal_is_disarmed_when_the_saved_profile_changes_data() {
+        return [
+            { tag: "key removed elsewhere", change: { has_preshared_key: false } },
+            // Another client saved (for example a .conf import): the key may be a new one.
+            { tag: "profile replaced", change: { endpoint: "other.example.com:51820" } },
+        ];
+    }
+
+    function test_removal_is_disarmed_when_the_saved_profile_changes(data) {
+        const page = savedPskPage();
+        mouseClick(findChild(page, "rmVpnRemovePsk"));
+        verify(page.removePsk);
+        // A status poll with the same profile keeps the choice.
+        page.vpn.profile = Object.assign({}, page.vpn.profile);
+        page.vpn.changed();
+        verify(page.removePsk);
+        page.vpn.profile = Object.assign({}, page.vpn.profile, data.change);
+        page.vpn.changed();
+        verify(!page.removePsk);
+    }
+
+    function test_new_server_key_asks_about_the_saved_psk() {
+        const page = savedPskPage();
+        input(page, "rmVpnServerKey").text = otherKey;
+        verify(findChild(page, "rmVpnPsk").hint.startsWith("The saved pre-shared key belongs to the old server"));
+        verify(findChild(page, "rmVpnRemovePsk").visible);
+        input(page, "rmVpnServerKey").text = key;
+        compare(findChild(page, "rmVpnPsk").hint, "A pre-shared key is saved and kept. Type a new one to replace it.");
+    }
+
     function test_remove_psk_needs_the_daemon() {
         const page = savedPskPage();
         page.vpn.state = "unavailable";

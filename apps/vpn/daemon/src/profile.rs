@@ -232,20 +232,37 @@ impl Profile {
         })
     }
 
-    /// The profile `set_profile` stores, given the one saved now. Clients never get the pre-shared key back, so one
-    /// that is absent (or blank) keeps the saved key; only `remove_preshared_key` removes it. A `.conf` import
-    /// replaces the whole profile instead and uses [`Profile::from_input`].
-    pub fn update(input: &ProfileInput, saved: Option<Profile>) -> Result<Profile, ProfileError> {
+    /// Whether `input` relies on the saved pre-shared key: it gives none and does not ask to remove it.
+    pub fn keeps_saved_preshared_key(input: &ProfileInput) -> bool {
+        let given = input.preshared_key.as_ref();
+        !input.remove_preshared_key && given.is_none_or(|psk| psk.expose().trim().is_empty())
+    }
+
+    /// The profile `set_profile` stores, given the one saved now; reached through
+    /// [`crate::store::Store::update_profile`]. Clients never get the pre-shared key back, so one that is absent (or
+    /// blank) keeps the saved key; only `remove_preshared_key` removes it. A `.conf` import replaces the whole profile
+    /// instead and uses [`Profile::from_input`].
+    pub(crate) fn update(
+        input: &ProfileInput,
+        saved: Option<Profile>,
+    ) -> Result<Profile, ProfileError> {
         let mut profile = Profile::from_input(input)?;
-        match (input.remove_preshared_key, &profile.preshared_key) {
-            (true, Some(_)) => {
+        if input.remove_preshared_key && profile.preshared_key.is_some() {
+            return Err(invalid(
+                "preshared_key",
+                "cannot be set and removed at once",
+            ));
+        }
+        let saved = saved.filter(|_| Profile::keeps_saved_preshared_key(input));
+        if let Some(saved) = saved.filter(|s| s.preshared_key.is_some()) {
+            // A pre-shared key belongs to one peer pair; carried over to another server it only breaks the handshake.
+            if saved.server_public_key != profile.server_public_key {
                 return Err(invalid(
                     "preshared_key",
-                    "cannot be set and removed at once",
-                ))
+                    "the server public key changed: give the new server's pre-shared key or remove the saved one",
+                ));
             }
-            (false, None) => profile.preshared_key = saved.and_then(|s| s.preshared_key),
-            _ => {}
+            profile.preshared_key = saved.preshared_key;
         }
         Ok(profile)
     }
@@ -417,6 +434,7 @@ pub(crate) mod tests {
         // Changing the DNS without typing the key again, with the field left out or left empty.
         for blank in [None, Some("")] {
             let mut typed = input();
+            typed.server_public_key = stored.server_public_key.clone();
             typed.preshared_key = blank.map(|b| Secret::new(b.into()));
             typed.dns = vec!["10.8.0.53".into()];
             let updated = Profile::update(&typed, saved()).unwrap();
@@ -457,6 +475,37 @@ pub(crate) mod tests {
         typed.mtu = Some(1);
         let saved = Some(Profile::from_input(&input()).unwrap());
         assert_eq!(Profile::update(&typed, saved).unwrap_err().field, "mtu");
+    }
+
+    #[test]
+    fn update_does_not_carry_the_key_to_another_server() {
+        let saved = || Some(Profile::from_input(&input()).unwrap());
+        // `input()` has a new server key on each call: a different peer.
+        let mut typed = input();
+        typed.preshared_key = None;
+        let err = Profile::update(&typed, saved()).unwrap_err();
+        assert_eq!(err.field, "preshared_key");
+        assert!(err.reason.contains("server public key changed"), "{err}");
+        // The new server's key, or the removal, is accepted.
+        let with_key = input();
+        assert!(Profile::update(&with_key, saved())
+            .unwrap()
+            .preshared_key
+            .is_some());
+        typed.remove_preshared_key = true;
+        assert!(Profile::update(&typed, saved())
+            .unwrap()
+            .preshared_key
+            .is_none());
+        // Nothing to carry over: a saved profile without a key does not stand in the way.
+        let mut keyless = input();
+        keyless.preshared_key = None;
+        let keyless = Some(Profile::from_input(&keyless).unwrap());
+        typed.remove_preshared_key = false;
+        assert!(Profile::update(&typed, keyless)
+            .unwrap()
+            .preshared_key
+            .is_none());
     }
 
     #[test]

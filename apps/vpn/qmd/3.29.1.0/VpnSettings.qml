@@ -23,7 +23,14 @@ Flickable {
     property bool savePending: false
     // The next save removes the saved pre-shared key; an empty field keeps it (the daemon never sends it back).
     property bool removePsk: false
+    // The saved profile the removal was chosen for: another client saving meanwhile disarms it, so a later save does
+    // not remove a key the user has not seen.
+    property string removePskFor: ""
     readonly property bool hasSavedPsk: vpn.profile?.has_preshared_key === true
+    onHasSavedPskChanged: removePsk = false
+    // The daemon keeps a saved key only for the same server; for another one it asks for a key or the removal.
+    readonly property bool serverKeyChanged: hasSavedPsk
+        && serverKeyField.text.trim() !== (vpn.profile?.server_public_key ?? "")
     // The form is filled from the saved profile once; later status updates must not overwrite what is being typed.
     property bool formLoaded: false
     // Replacing a key pair locks the tablet out until the server's peer entry is updated, so it takes a second tap.
@@ -81,6 +88,11 @@ Flickable {
         vpn.generateKeys();
     }
 
+    function toggleRemovePsk() {
+        removePsk = !removePsk;
+        removePskFor = JSON.stringify(vpn.profile);
+    }
+
     function save() {
         failure = "";
         notice = "";
@@ -128,6 +140,8 @@ Flickable {
         }
         function onChanged() {
             page.loadForm();
+            if (page.removePsk && JSON.stringify(page.vpn.profile) !== page.removePskFor)
+                page.removePsk = false;
         }
         // Only the reply to set_profile ends a save: a status poll in flight may answer first.
         function onCommandSucceeded(type) {
@@ -288,6 +302,8 @@ Flickable {
             onTextChanged: if (text !== "") page.removePsk = false
             hint: !page.hasSavedPsk || text !== "" ? ""
                 : page.removePsk ? qsTr("The saved pre-shared key is removed when you save.")
+                : page.serverKeyChanged
+                ? qsTr("The saved pre-shared key belongs to the old server. Type the new server's key, or remove it.")
                 : qsTr("A pre-shared key is saved and kept. Type a new one to replace it.")
         }
         ArkControls.Button {
@@ -295,7 +311,7 @@ Flickable {
             visible: page.hasSavedPsk && pskField.text === ""
             enabled: page.available && !page.savePending
             text: page.removePsk ? qsTr("Keep pre-shared key") : qsTr("Remove pre-shared key")
-            onClicked: page.removePsk = !page.removePsk
+            onClicked: page.toggleRemovePsk()
         }
 
         Section { text: qsTr("Tunnel") }

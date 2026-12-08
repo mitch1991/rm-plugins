@@ -7,7 +7,9 @@
 //! No secrets in responses: [`Secret`] has no `Serialize` impl, so a response type holding one does not compile.
 //! A request field in this module opts in with `serialize_with = "expose_secret"`, which is private for that reason.
 //!
-//! Adding a field or command needs a [`PROTOCOL_VERSION`] bump; only new error codes and states decode as `Unknown`.
+//! Adding a field or command needs a [`PROTOCOL_VERSION`] bump once a release has shipped; only new error codes and
+//! states decode as `Unknown`. Until the first release, daemon and clients always ship together, so additions stay at
+//! version 1 (for example `remove_preshared_key`).
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};

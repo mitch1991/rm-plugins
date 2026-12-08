@@ -70,6 +70,30 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+/// Why [`Store::update_profile`] stored nothing.
+#[derive(Debug)]
+pub enum UpdateProfileError {
+    Invalid(ProfileError),
+    /// The saved profile, whose pre-shared key the input relies on, cannot be read.
+    SavedUnreadable(StoreError),
+    Store(StoreError),
+}
+
+impl fmt::Display for UpdateProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UpdateProfileError::Invalid(e) => e.fmt(f),
+            UpdateProfileError::SavedUnreadable(e) => write!(
+                f,
+                "{e}; give the pre-shared key again, or remove it, to replace the saved profile"
+            ),
+            UpdateProfileError::Store(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for UpdateProfileError {}
+
 fn io_err<'a>(op: &'static str, path: &'a Path) -> impl FnOnce(io::Error) -> StoreError + 'a {
     move |source| match source.raw_os_error() {
         // O_NOFOLLOW on a symlink, O_DIRECTORY on a file.
@@ -131,6 +155,8 @@ pub struct Store {
     fd: File,
     /// Held across load, change and save of `homes.json`, so concurrent home changes cannot lose one another.
     homes: Mutex<()>,
+    /// Held across load, merge and save in [`Store::update_profile`].
+    profile: Mutex<()>,
 }
 
 impl Store {
@@ -164,6 +190,7 @@ impl Store {
             dir: dir.to_path_buf(),
             fd,
             homes: Mutex::new(()),
+            profile: Mutex::new(()),
         };
         store.remove_leftovers()?;
         Ok(store)
@@ -249,6 +276,23 @@ impl Store {
         })?;
         let len = PROFILE_BUF - rest.len();
         self.write(PROFILE_FILE, &buf[..len])
+    }
+
+    /// Stores a profile sent with `set_profile`: the only way to it, so the saved pre-shared key is kept unless the
+    /// input gives a new one or removes it ([`Profile::update`]). Returns what was stored.
+    pub fn update_profile(&self, input: &ProfileInput) -> Result<Profile, UpdateProfileError> {
+        // The lock guards no data, so a panic while it was held leaves nothing inconsistent.
+        let _guard = self.profile.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved = match self.load_profile() {
+            Ok(saved) => saved,
+            // Not needed when a key is given or removed; storing a new profile is how the user gets past a bad file.
+            Err(_) if !Profile::keeps_saved_preshared_key(input) => None,
+            Err(e) => return Err(UpdateProfileError::SavedUnreadable(e)),
+        };
+        let profile = Profile::update(input, saved).map_err(UpdateProfileError::Invalid)?;
+        self.save_profile(&profile)
+            .map_err(UpdateProfileError::Store)?;
+        Ok(profile)
     }
 
     /// `None` when no profile was stored yet. The file is validated again, as if typed in Settings → VPN.
@@ -496,6 +540,60 @@ pub(crate) mod tests {
         assert_eq!(again.summary(), profile.summary());
         let psk = |p: &Profile| p.preshared_key.as_ref().unwrap().to_base64();
         assert_eq!(*psk(&again), *psk(&profile));
+    }
+
+    #[test]
+    fn update_profile_keeps_the_saved_preshared_key() {
+        let tmp = TempDir::new("store-update");
+        let store = Store::open(&tmp.0).unwrap();
+        let first = input();
+        let saved = store.update_profile(&first).unwrap();
+        let psk = |p: &Profile| p.preshared_key.as_ref().map(|k| k.to_base64().to_string());
+        let mut dns_only = input();
+        dns_only.server_public_key = first.server_public_key.clone();
+        dns_only.preshared_key = None;
+        dns_only.dns = vec!["10.8.0.53".into()];
+        store.update_profile(&dns_only).unwrap();
+        let loaded = store.load_profile().unwrap().unwrap();
+        assert_eq!(psk(&loaded), psk(&saved));
+        assert_eq!(loaded.summary().dns, ["10.8.0.53"]);
+        // A rejected update leaves the file as it was.
+        dns_only.mtu = Some(1);
+        let err = store.update_profile(&dns_only).unwrap_err();
+        assert!(matches!(err, UpdateProfileError::Invalid(_)), "{err:?}");
+        assert_eq!(store.load_profile().unwrap().unwrap().mtu, loaded.mtu);
+        dns_only.mtu = None;
+        dns_only.remove_preshared_key = true;
+        store.update_profile(&dns_only).unwrap();
+        assert_eq!(psk(&store.load_profile().unwrap().unwrap()), None);
+    }
+
+    #[test]
+    fn update_profile_over_a_corrupt_file_needs_the_key_decided() {
+        let tmp = TempDir::new("store-update-corrupt");
+        let store = Store::open(&tmp.0).unwrap();
+        fs::write(tmp.0.join(PROFILE_FILE), "{").unwrap();
+        fs::set_permissions(tmp.0.join(PROFILE_FILE), Permissions::from_mode(0o600)).unwrap();
+        let mut keep = input();
+        keep.preshared_key = None;
+        let err = store.update_profile(&keep).unwrap_err();
+        assert!(
+            matches!(err, UpdateProfileError::SavedUnreadable(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().ends_with("to replace the saved profile"),
+            "{err}"
+        );
+        // Removing the key, or giving one, replaces the bad file.
+        keep.remove_preshared_key = true;
+        store.update_profile(&keep).unwrap();
+        assert!(store
+            .load_profile()
+            .unwrap()
+            .unwrap()
+            .preshared_key
+            .is_none());
     }
 
     #[test]

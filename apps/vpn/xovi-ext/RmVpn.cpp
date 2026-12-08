@@ -87,7 +87,7 @@ void RmVpn::setProfile(const QVariantMap &profile)
     // Keys the caller did not give are left out, and values go as given (no toString()/toStringList() coercion), so
     // the daemon names the exact field and problem instead of seeing an empty string.
     QJsonObject args;
-    for (const char *key : {"endpoint", "server_public_key", "remove_preshared_key", "addresses", "dns"}) {
+    for (const char *key : {"endpoint", "server_public_key", "addresses", "dns"}) {
         const QVariant v = profile.value(QLatin1String(key));
         if (v.isValid() && !v.isNull()) {
             args.insert(QLatin1String(key), QJsonValue::fromVariant(v));
@@ -97,6 +97,13 @@ void RmVpn::setProfile(const QVariantMap &profile)
     const QVariant psk = profile.value(QStringLiteral("preshared_key"));
     if (psk.isValid() && !psk.isNull() && !(psk.typeId() == QMetaType::QString && psk.toString().isEmpty())) {
         args.insert(QStringLiteral("preshared_key"), QJsonValue::fromVariant(psk));
+    }
+    // Sent only when true, like the Rust client, so a plain save carries no new field. Anything not a bool goes as
+    // given, so the daemon rejects it instead of it being read as false.
+    const QVariant remove = profile.value(QStringLiteral("remove_preshared_key"));
+    const bool isBool = remove.typeId() == QMetaType::Bool;
+    if (remove.isValid() && !remove.isNull() && (!isBool || remove.toBool())) {
+        args.insert(QStringLiteral("remove_preshared_key"), QJsonValue::fromVariant(remove));
     }
     for (const char *key : {"mtu", "persistent_keepalive"}) {
         const QVariant v = profile.value(QLatin1String(key));
