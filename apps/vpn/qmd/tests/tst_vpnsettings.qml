@@ -344,7 +344,9 @@ TestCase {
     }
 
     function test_test_leaves_a_tunnel_the_user_started_data() {
-        return [{ tag: "connecting", state: "connecting" }, { tag: "on without handshake", state: "on" }];
+        return [{ tag: "connecting", state: "connecting" }, { tag: "on without handshake", state: "on" },
+                // A stale handshake with the kill switch on: turning it off would drop the leak protection.
+                { tag: "error", state: "error" }];
     }
 
     function test_test_leaves_a_tunnel_the_user_started(data) {
@@ -363,11 +365,13 @@ TestCase {
               result: "Failed", calls: ["up", "down"] },
             { tag: "up rejected", act: page => { page.vpn.commandFailed("no_profile", "no profile saved"); },
               result: "Failed: no profile saved", calls: ["up"] },
-            { tag: "turned off elsewhere", act: page => { page.vpn.commandSucceeded("up"); page.vpn.changed(); },
-              result: "Test stopped: the VPN went off.", calls: ["up"] },
+            { tag: "turned off elsewhere", act: page => { page.vpn.commandSucceeded("up"); page.vpn.state = "connecting";
+                                                          page.vpn.changed(); page.vpn.state = "off";
+                                                          page.vpn.changed(); },
+              result: "Test stopped: the VPN went off.", calls: ["up", "down"] },
             { tag: "timeout", act: page => { page.vpn.commandSucceeded("up"); page.vpn.state = "on";
-                                             wait(200); },
-              result: "Failed: no handshake with the server within 20 s.", calls: ["up", "down"], timeoutMs: 50 },
+                                             wait(1300); },
+              result: "Failed: no handshake with the server within 1 s.", calls: ["up", "down"], timeoutMs: 1000 },
         ];
     }
 
@@ -377,6 +381,36 @@ TestCase {
         verify(!page.testing);
         compare(textOf(page, "rmVpnTestResult"), data.result);
         compare(page.vpn.calls, data.calls);
+    }
+
+    function test_test_ignores_a_stale_off_after_up() {
+        const page = testPage({ state: "off" });
+        page.vpn.commandSucceeded("up");
+        // A `changed` without a new status still shows the state from before `up`.
+        page.vpn.changed();
+        verify(page.testing);
+    }
+
+    function test_up_acknowledged_after_a_failure_is_taken_down() {
+        const page = testPage({ state: "off" });
+        page.vpn.commandFailed("client:unreachable", "the VPN service did not answer");
+        verify(!page.testing);
+        compare(page.vpn.calls, ["up"]);
+        page.vpn.commandSucceeded("up");
+        compare(page.vpn.calls, ["up", "down"]);
+        compare(textOf(page, "rmVpnTestResult"), "Failed: the VPN service did not answer");
+        page.vpn.commandSucceeded("up");
+        compare(page.vpn.calls, ["up", "down"]);
+    }
+
+    function test_test_waits_for_a_save() {
+        const page = makePage({ hasProfile: false });
+        validForm(page);
+        mouseClick(findChild(page, "rmVpnSave"));
+        page.vpn.hasProfile = true;
+        verify(!findChild(page, "rmVpnTest").enabled);
+        page.vpn.commandSucceeded("set_profile");
+        verify(findChild(page, "rmVpnTest").enabled);
     }
 
     function test_test_needs_a_saved_profile() {

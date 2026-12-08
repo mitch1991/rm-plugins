@@ -175,7 +175,8 @@ server/tunnel fields with live validation (`VpnValidate.js`) and Save through `R
 (up, 20 s for a handshake, down only if the test started it) and home networks (mark, list, remove). Still to do:
 QR code, advanced settings and repair/uninstall from the UI (T17d), which need new support in `rm-vpn.so` or the
 daemon. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
-and page look right.
+and page look right. Also check whether the Settings `Loader` unloads the page when Settings closes: a test connection
+running then cannot send its `down` (rm-vpn.so's request socket goes with the page), so the tunnel it started stays up.
 
 **T18 Releases.** The tag workflow builds the binaries, kmods and `rm-vpn.so`, then zips them per software version
 with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with `if: always()` cleanup steps.
