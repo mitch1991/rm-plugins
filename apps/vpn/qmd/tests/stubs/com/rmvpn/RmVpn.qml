@@ -1,4 +1,5 @@
-// Test double of rm-vpn.so's RmVpn (apps/vpn/xovi-ext/RmVpn.h): the same properties, records the commands.
+// Test double of rm-vpn.so's RmVpn (apps/vpn/xovi-ext/RmVpn.h): the properties and methods the QML uses, same names;
+// records the commands.
 import QtQuick
 
 QtObject {
@@ -7,6 +8,10 @@ QtObject {
     property bool hasProfile: true
     property int lastHandshakeSecs: -1
     property bool homeNetwork: false
+    property var profile: ({})
+    property string publicKey: ""
+    property int rxBytes: 0
+    property int txBytes: 0
     property int pollIntervalMs: 0
     property var calls: []
 
@@ -16,4 +21,5 @@ QtObject {
     function refresh() { calls.push("refresh"); }
     function up() { calls.push("up"); }
     function down() { calls.push("down"); }
+    function generateKeys() { calls.push("generateKeys"); }
 }

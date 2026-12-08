@@ -62,5 +62,6 @@ stored without names, so files were identified by content. Do this per firmware 
 - API the T16 tile uses, each seen in stock QML: `QuickSettingsToggle` `iconSource`, `selected`, `enabled`,
   `onClicked`, `onPressAndHold` (orientation lock toggle); `ArkControls.Label` `accessibility`, `elide` (Wi-Fi info);
   `ArkControls.Values.spacing.small` (`ToggleGrid.qml`); icon `qrc:/ark/icons/padlock`.
-- Find the `SettingsModel` definition and whether a `.qmd` can add a row.
+- `SettingsModel` was not found in QML, so T17 adds no model row. It inserts a `SidebarItem` and a page `Loader` into
+  `/qml/device/view/settings/Settings.qml` (resource name found next to `General.qml`, `Cloud.qml` and `Security.qml`).
 - Neither tile nor tab was tested on the device yet: xovi only starts with the stock UI so far.

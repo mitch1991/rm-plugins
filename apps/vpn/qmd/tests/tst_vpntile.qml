@@ -16,7 +16,8 @@ TestCase {
         id: navigator
         property var opened: []
         property var closed: []
-        function open(path) { opened.push(path); }
+        property var lastArgs: null
+        function open(path, args) { opened.push(path); lastArgs = args; }
         function close(path) { closed.push(path); }
     }
 
@@ -104,10 +105,12 @@ TestCase {
         compare(navigator.opened, ["settings/window/main"]);
     }
 
-    function test_long_press_opens_settings() {
+    function test_long_press_opens_vpn_tab() {
         const tile = makeTile({ state: "on" });
         longPress(toggleOf(tile));
         compare(navigator.opened, ["settings/window/main"]);
+        // The page number of the VPN tab in rm-vpn.qmd.
+        compare(navigator.lastArgs.index, 1000);
         compare(navigator.closed, ["settings/window/quicksettings"]);
         compare(tile.vpn.calls, []);
     }

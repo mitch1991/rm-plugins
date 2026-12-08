@@ -1,3 +1,5 @@
 module ark.controls
+Button 1.0 Button.qml
 Label 1.0 Label.qml
+Title 1.0 Title.qml
 singleton Values 1.0 Values.qml
