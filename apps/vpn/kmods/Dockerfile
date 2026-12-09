@@ -6,7 +6,10 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 
 # Host tools for kbuild (gcc for scripts/, flex/bison for kconfig, bc, libelf/libssl headers, openssl for the module signing key), python3 >= 3.11
 # for tomllib in kmods.py, and file/xz/zstd for the Yocto SDK installer.
+# The upgrade pulls bookworm-security fixes the pinned base image predates (zlib, glibc, pam), since Debian does not
+# republish the digest for every security update.
 RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends \
       bc bison ca-certificates cpio curl file flex gcc libc6-dev libelf-dev libssl-dev make openssl perl python3 xz-utils zstd \
  && rm -rf /var/lib/apt/lists/*
