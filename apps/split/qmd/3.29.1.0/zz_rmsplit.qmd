@@ -1,0 +1,12 @@
+VERSION 3.29.1.0
+
+; SPDX-License-Identifier: GPL-2.0-only
+; Split view for the reMarkable Paper Pro (DESIGN.md in docs/split). qt-resource-rebuilder loads every .qmd in its
+; folder but not its subfolders, so only this file is loaded directly. VERSION is an exact string match in qmldiff,
+; and the LOADed files inherit it: on any other software version, none of them changes anything. The pinned qmldiff
+; (25681c3) has no IF VERSION MATCHES.
+; "zz_" makes it load after other patches to the same files.
+LOAD rmsplit/settings.qmd
+LOAD rmsplit/panes.qmd
+LOAD rmsplit/quicksettings.qmd
+LOAD rmsplit/chrome.qmd
