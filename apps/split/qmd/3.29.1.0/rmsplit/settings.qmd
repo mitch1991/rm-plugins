@@ -8,6 +8,12 @@ AFFECT [[1658694193319203921]]
         LOCATE AFTER ALL
         INSERT {
             property ~&6503679477&~ rmSplitActive: ~&214625660372&~
+            // Active pane (DESIGN §4): true when the second pane last got pen or touch input. Read by the indicator,
+            // the toolbars and the open path, so they cannot disagree.
+            property ~&6503679477&~ rmSplitSecondActive: ~&214625660372&~
+            // Each pane's showableToolsCount (issue #15, DESIGN §4). Second is 0 while its toolbar does not exist.
+            property ~&197088788&~ rmSplitToolsFirst: 0
+            property ~&197088788&~ rmSplitToolsSecond: 0
             property ~&7712198086779994&~ rmSplitSettings: rmSplitSettings
             ~&7712198086779994&~ {
                 ~&5972374&~: rmSplitSettings

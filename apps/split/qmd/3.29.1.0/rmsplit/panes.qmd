@@ -3,6 +3,8 @@
 ; Second pane (stock DocumentView in a Loader), its navigator, "current document" rerouting (DESIGN §3). Replaced:
 ; REDEFINE [[7713401573498017]] (open: rmSplitView instead of stock [[15793094956877902211]] when rmSplitOpenInSplit),
 ; REBUILD Component.onCompleted (waits for the split document), stock view and root size/anchors. Sizes: parent fractions.
+; Active pane (DESIGN §4): each pane's MouseArea (touch) and PointHandler (pen, passive grab, so strokes still reach the
+; canvas) set Values.rmSplitSecondActive; rmSplitOpenInSplit follows it. A 4 px bar on the divider edge marks the pane.
 SLOT rmSplitConfigProperties
 INSERT {
 	property ~&197088788&~ secondToolbarHorizontalPosition: 1
@@ -16,7 +18,7 @@ AFFECT [[2328484894988065446]]
 TRAVERSE ?#[[6504254477]]
 LOCATE BEFORE ALL
 INSERT {
-property ~&6503679477&~ rmSplitOpenInSplit: ~&214625660372&~
+readonly property ~&6503679477&~ rmSplitOpenInSplit: ~&7082020628281&~.rmSplitSecondActive
 property ~&6503679477&~ rmSplitPortrait: ~&495572996767745525&~.~&14593461789319363686&~ ? ~&7082020628281&~.rmSplitSettings.splitInStandardOrientation : !~&7082020628281&~.rmSplitSettings.splitInStandardOrientation
 }
 REDEFINE [[7713401573498017]]
@@ -89,10 +91,18 @@ INSERT {
                 Connections {
                     target: ~&7082020628281&~
                     function onRmSplitActiveChanged() {
+                        if (!~&7082020628281&~.rmSplitActive) {
+                            ~&7082020628281&~.rmSplitSecondActive = ~&214625660372&~;
+                            ~&7082020628281&~.rmSplitToolsSecond = 0;
+                        }
                         if (!~&7082020628281&~.rmSplitActive && rmSplitView.~&6503936152&~?.~&6314931342349002257&~)
                             rmSplitView.~&6503936152&~.~&214622501183&~();
                     }
                 }
+                // Closing the second document shows the navigator again: the first pane gets focus back, so
+                // currentDocumentView never points at an empty pane.
+                readonly property ~&6503679477&~ rmSplitHasDocument: !!rmSplitView.~&6503936152&~?.~&6314931342349002257&~
+                onRmSplitHasDocumentChanged: if (!rmSplitHasDocument) ~&7082020628281&~.rmSplitSecondActive = ~&214625660372&~
                 property ~&197102514&~ ~&8210102505884208147&~: ~&6504117156&~
                 property ~&197102514&~ ~&4161736167111118684&~: () => { rmSplitView.~&6503936152&~.~&16350670950752674586&~(~&8210102505884208147&~); }
                 ~&7713401454751279&~: {
@@ -163,8 +173,18 @@ INSERT {
     ~&254542253295368380&~: (~&214625221355&~) => {
     	rmSplitRoot.~&9186019576827190292&~();
         ~&214625221355&~.~&7712791479213250&~ = ~&214625660372&~;
-	rmSplitOpenInSplit = ~&6504329801&~;
+	~&7082020628281&~.rmSplitSecondActive = ~&6504329801&~;
     }
+    PointHandler {
+        acceptedDevices: PointerDevice.Stylus
+        onActiveChanged: if (active) ~&7082020628281&~.rmSplitSecondActive = ~&6504329801&~
+    }
+}
+Rectangle {
+    color: "black"
+    ~&233748328658231&~: ~&7082020628281&~.rmSplitActive && ~&7082020628281&~.rmSplitSecondActive
+    ~&214646099849&~: rmSplitPortrait ? ~&7083038346995&~.~&214646099849&~ : 4
+    ~&7082729686082&~: rmSplitPortrait ? 4 : ~&7083038346995&~.~&7082729686082&~
 }
     }
 }
@@ -174,6 +194,8 @@ LOCATE BEFORE [[233721384511543.6503816592]]
 REMOVE [[233721384511543.6503816592]]
 INSERT {
 readonly property ~&6503679477&~ rmSplitSecondView: ~&214625660372&~
+// The first pane is really split (not full size): split on, and not the navigator without a split document.
+readonly property ~&6503679477&~ rmSplitFirstSplit: ~&7082020628281&~.rmSplitActive && !(!rmSplitView.~&6503936152&~?.~&6314931342349002257&~ && ~&456860916926733567&~.~&6503241380&~.~&7081907567135&~ === ~&456860916926733567&~.~&8399230650759125120&~)
 ~&214646099849&~: rmSplitPortrait || !~&7082020628281&~.rmSplitActive || (!rmSplitView.~&6503936152&~?.~&6314931342349002257&~ && ~&456860916926733567&~.~&6503241380&~.~&7081907567135&~ === ~&456860916926733567&~.~&8399230650759125120&~) ? ~&7083038346995&~.~&214646099849&~ : ~&7083038346995&~.~&214646099849&~*~&7082020628281&~.rmSplitSettings.horizontalSplitQuotient
 ~&7082729686082&~: rmSplitPortrait && ~&7082020628281&~.rmSplitActive && !(!rmSplitView.~&6503936152&~?.~&6314931342349002257&~ && ~&456860916926733567&~.~&6503241380&~.~&7081907567135&~ === ~&456860916926733567&~.~&8399230650759125120&~) ? ~&7083038346995&~.~&7082729686082&~*~&7082020628281&~.rmSplitSettings.portraitSplitQuotient : ~&7083038346995&~.~&7082729686082&~
 }
@@ -185,8 +207,20 @@ INSERT {
     ~&254542253295368380&~: (~&214625221355&~) => {
     	~&7713694313857736&~.~&9186019576827190292&~();
         ~&214625221355&~.~&7712791479213250&~ = ~&214625660372&~;
-	rmSplitOpenInSplit = ~&214625660372&~;
+	~&7082020628281&~.rmSplitSecondActive = ~&214625660372&~;
     }
+    PointHandler {
+        acceptedDevices: PointerDevice.Stylus
+        onActiveChanged: if (active) ~&7082020628281&~.rmSplitSecondActive = ~&214625660372&~
+    }
+}
+Rectangle {
+    color: "black"
+    ~&233748328658231&~: ~&7713694313857736&~.rmSplitFirstSplit && !~&7082020628281&~.rmSplitSecondActive
+    ~&180993&~: rmSplitPortrait ? 0 : ~&7083038346995&~.~&214646099849&~ - 4
+    ~&180994&~: rmSplitPortrait ? ~&7083038346995&~.~&7082729686082&~ - 4 : 0
+    ~&214646099849&~: rmSplitPortrait ? ~&7083038346995&~.~&214646099849&~ : 4
+    ~&7082729686082&~: rmSplitPortrait ? 4 : ~&7083038346995&~.~&7082729686082&~
 }
 }
 END TRAVERSE
