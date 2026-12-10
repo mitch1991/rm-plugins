@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: GPL-2.0-only
-; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
+; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0), modified by rm-plugins; see apps/split/NOTICE.
 ; Enter/exit (DESIGN §4): one toggle slot for both panels. Long press flips the saved splitInStandardOrientation,
 ; swapping left/right and top/bottom in BOTH orientations (per orientation comes with the swap and presets task).
 SLOT rmSplitQsToggle

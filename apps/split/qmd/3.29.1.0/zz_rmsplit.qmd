@@ -1,6 +1,7 @@
 VERSION 3.29.1.0
 ; SPDX-License-Identifier: GPL-2.0-only. Split view (docs/split/DESIGN.md). The loader skips subfolders, so rmsplit/
 ; loads only from here, and inherits this exact VERSION (the pinned qmldiff has no IF VERSION MATCHES).
+; Based on ingatellent/xovi-qmd-extensions (GPL-2.0), modified by rm-plugins; see apps/split/NOTICE.
 LOAD rmsplit/settings.qmd
 LOAD rmsplit/panes.qmd
 LOAD rmsplit/quicksettings.qmd

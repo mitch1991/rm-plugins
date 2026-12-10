@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: GPL-2.0-only
-; Based on ingatellent/xovi-qmd-extensions 3.29/ingatellentSettings.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
+; Based on ingatellent/xovi-qmd-extensions 3.29/ingatellentSettings.qmd at d8d50987 (GPL-2.0), modified by rm-plugins; see apps/split/NOTICE.
 ; rmSplitActive is not a setting: split view always starts off (DESIGN §4). rmSplitSettings is our own category, keys
 ; from the rmSplitConfigProperties slot, in xochitl's default file until S9 checks an own file on the device (§6).
 AFFECT [[1658694193319203921]]

@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: GPL-2.0-only
-; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
+; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0), modified by rm-plugins; see apps/split/NOTICE.
 ; Everything around the panes: popups, gestures, side menus and the toolbar of the second pane.
 AFFECT [[6722609618937832156]]
 TRAVERSE ?#[[6504254477]] > [[6502786168]]:[[6144132522167405889]]
