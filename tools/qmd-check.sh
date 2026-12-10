@@ -1,6 +1,8 @@
 #!/bin/sh
-# Syntax check of every .qmd under apps/*/qmd/ with qmldiff's check-compatibility, which parses the diffs and compares
-# their hashes with a hashtab. The hashtab is empty, so no device file is needed and unhashed patches pass.
+# Syntax check of every .qmd under apps/*/qmd/. The hashtab is generated on the device from xochitl's QML, which CI
+# does not have, so each file gets a stand-in hashtab: check-compatibility lists the hashes the file (and what it
+# LOADs) needs, and each one is mapped to a placeholder name. apply-diffs then parses the whole file against it and
+# only stops at the first target QML file, which CI does not have either.
 # SYNTAX ONLY: whether a hash or identifier exists in xochitl is verified on the device (docs/split/TASKS.md S3, S13).
 # Usage: tools/qmd-check.sh <path to qmldiff>
 set -eu
@@ -12,11 +14,28 @@ mkdir "$dir/root"
 "$qmldiff" create-hashtab "$dir/root" "$dir/hashtab" >/dev/null
 
 # Guards the check itself: a parser that accepted everything would turn this job green for broken patches.
-"$qmldiff" check-compatibility "$dir/hashtab" tools/qmd-check/ok.qmd >/dev/null
-if "$qmldiff" check-compatibility "$dir/hashtab" tools/qmd-check/broken.qmd >/dev/null 2>&1; then
-  echo "qmd-check: the broken fixture was accepted, the check is not working" >&2
-  exit 1
-fi
+# Parses $1 with a stand-in hashtab. qmldiff parses every block of the file (and what it LOADs) before it applies any,
+# so a pass means the whole file parsed: it exits 0, or fails only because the first target QML file is missing.
+# qmldiff accepts a TRAVERSE that END AFFECT closes implicitly; that is fragile, so TRAVERSE and END TRAVERSE must pair.
+parse() {
+  [ "$(grep -c '^[[:space:]]*TRAVERSE ' "$1")" -eq "$(grep -c '^[[:space:]]*END TRAVERSE' "$1")" ] ||
+    { echo "unbalanced TRAVERSE / END TRAVERSE"; return 1; }
+  "$qmldiff" check-compatibility "$dir/hashtab" "$1" 2>&1 | sed -n 's/^ *- \([0-9][0-9]*\) required by .*/\1/p' |
+    perl -ne 'chomp; my $s = "h$_"; print pack("Q>N", $_, length $s), $s' > "$dir/fake"
+  if out=$("$qmldiff" apply-diffs --hashtab "$dir/fake" "$dir/root" "$dir/out" "$1" 2>&1); then return 0; fi
+  if ! echo "$out" | grep -q 'Error while parsing' && echo "$out" | grep -q ' - file .* does not exist'; then return 0; fi
+  echo "$out" | tail -n 5
+  return 1
+}
+
+parse tools/qmd-check/ok.qmd >/dev/null
+# broken.qmd: a parse error in its second block. unclosed.qmd: a TRAVERSE closed only by END AFFECT.
+for fixture in broken unclosed; do
+  if parse "tools/qmd-check/$fixture.qmd" >/dev/null 2>&1; then
+    echo "qmd-check: the $fixture fixture was accepted, the check is not working" >&2
+    exit 1
+  fi
+done
 
 # A file list instead of `for f in $(find ...)`, so paths with spaces or glob characters stay intact; the loop reads
 # it without a pipe, so `failed` and `count` survive it. Test fixtures under qmd/tests/ are not patches and are skipped.
@@ -25,9 +44,9 @@ failed=0
 count=0
 while IFS= read -r f; do
   count=$((count + 1))
-  if ! out=$("$qmldiff" check-compatibility "$dir/hashtab" "$f" 2>&1); then
+  if ! out=$(parse "$f"); then
     echo "FAIL $f"
-    echo "$out" | tail -n 5
+    echo "$out"
     failed=1
   fi
 done < "$dir/list"

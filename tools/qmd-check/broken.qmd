@@ -1,3 +1,11 @@
 VERSION 0.0.0
-AFFECT @@fixture/Example.qml
-  INSERT {
+AFFECT /fixture/Example.qml
+  TRAVERSE Item
+    LOCATE AFTER ALL
+  END TRAVERSE
+END AFFECT
+AFFECT /fixture/Other.qml
+  TRAVERSE Item
+    LOCATE AFTR ALL
+  END TRAVERSE
+END AFFECT
