@@ -266,3 +266,43 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/qmd-test.log"
           if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
+
+  # Parses every .qmd under apps/*/qmd/ (tools/qmd-check.sh). On the tablet one patch that fails to load rolls back the
+  # other patches to the same file, so a broken patch must not ship. SYNTAX ONLY: hashes and identifiers are checked
+  # against xochitl on the device (docs/split/TASKS.md S3, S13).
+  qmd-syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The qmldiff commit of the `qmldiff` submodule of qt-resource-rebuilder in the pinned release (docs/split/SPIKE.md
+      # section 2), so the parser is the one the tablet runs. Update both together.
+      QMLDIFF_COMMIT: 25681c3cc7addb93fdbb41ceac1f1bdce8b2625d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: out/cache/qmldiff
+          key: qmldiff-${{ env.QMLDIFF_COMMIT }}-${{ env.RUST_IMAGE }}
+      - name: build qmldiff
+        if: steps.cache.outputs.cache-hit != 'true'
+        # The source and the build tree stay in the container (removed with --rm); only the binary reaches out/cache.
+        run: |
+          mkdir -p out/cache/qmldiff
+          docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
+            --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e QMLDIFF_COMMIT \
+            -v "$PWD/out/cache/qmldiff:/dest" "$RUST_IMAGE" sh -c '
+              set -eu
+              mkdir /tmp/src && cd /tmp/src && git init -q . &&
+              git fetch -q --depth 1 https://github.com/asivery/qmldiff "$QMLDIFF_COMMIT" &&
+              git checkout -q FETCH_HEAD &&
+              cargo build --release --locked --bin qmldiff &&
+              cp target/release/qmldiff /dest/qmldiff'
+      - name: check .qmd syntax
+        run: sh tools/qmd-check.sh out/cache/qmldiff/qmldiff
+      - name: cleanup
+        if: always()
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi

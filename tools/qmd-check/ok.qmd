@@ -1,0 +1,8 @@
+VERSION 0.0.0
+AFFECT @@fixture/Example.qml
+  TRAVERSE Item
+    INSERT {
+      Rectangle { color: "black" }
+    }
+  END TRAVERSE
+END AFFECT
