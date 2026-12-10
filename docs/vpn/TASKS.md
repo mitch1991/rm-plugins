@@ -136,12 +136,13 @@ re-pointing and moves the WireGuard peer to a new address; T12c the stale-handsh
 that a crash restart keeps the kill switch in place (the journal is on `/run`, so entries at start mean a crash in
 this boot); T12c2 home detection; T12c3 logind sleep/resume.
 
-**T13 CLI and unit.** `rm-vpn keygen|show-pubkey|setup|import|up|down|status|mark-home|homes|repair|uninstall`.
+**T13 CLI and unit.** `rm-vpn keygen|show-pubkey [--qr]|setup|import|up|down|status|mark-home|homes|repair|uninstall|version`.
 `repair` reinstalls the unit in `/etc` and starts it. Unit hardening is kept as far as root netlink allows.
 The daemon's event loop calls `Watcher::set_tunnel` once `wg0` exists and runs `roam::on_network_change` on the
 watcher's own thread (a hostname lookup can block for the 10 s D-Bus deadline), retrying after a back-off on error.
 **T13 status:** the `rm-vpn` CLI (`apps/vpn/cli`, a socket client plus `repair`/`uninstall`), the hardened unit and the
-static aarch64 musl `musl-build` CI job are in. The daemon's `main` (socket server and event loop) is not: **T13b**.
+static aarch64 musl `musl-build` CI job are in. T13b too: `rm-vpnd` serves the socket and runs the event loop
+(`events.rs`: roaming, resume, health every 10 s, gateway for `mark-home`, which stores no SSID). A roam answers `busy`.
 **T13b / T21 on-device checks for the unit:** a fresh `repair` starts the daemon (`ReadWritePaths=-/home/root`); an
 import from `/home/root` and from `/tmp` works and the `.conf` is deleted; nothing in the daemon writes `/proc/sys` or
 `/sys` (`ProtectKernelTunables`); `/run` is still fully writable (a `RuntimeDirectory` would need `SOCKET_PATH` and
@@ -169,15 +170,34 @@ toggle grid is filled in C++, so the tile is a row below it, loaded from disk so
 breaks the panel; it is installed per version (`rm-vpn/<version>/VpnTile.qml`). Long press opens the VPN tab. **T21:** the tile
 shows up and looks right, `QuickSettingsToggle` ignores input when `enabled` is false, a `file://` QML load works
 inside xochitl, and the polling stops when the panel closes (rm-vpnd gets no `status` requests every 5 s).
-**T17 status (parts 1, 2):** the patch adds a "VPN" sidebar entry and a disk-loaded page (`1000`, see the qmd README)
+**T17 status (parts 1–3):** the patch adds a "VPN" sidebar entry and a disk-loaded page (`1000`, see the qmd README)
 to the 3.29.1.0 `Settings.qml`. `VpnSettings.qml` has status, on-device keygen with the public key as text, and
-server/tunnel fields with live validation (`VpnValidate.js`) and Save through `RmVpn.setProfile`. Still to do: test connection and home networks (T17c);
-QR code, advanced settings and repair/uninstall from the UI (T17d), which need new support in `rm-vpn.so` or the
-daemon. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
-and page look right.
+server/tunnel fields with live validation (`VpnValidate.js`) and Save through `RmVpn.setProfile`, test connection
+(up, 20 s for a handshake, down only if the test started it), home networks (mark, list, remove) and Advanced
+(T17d): a kill switch toggle (`setKillSwitch`), a keepalive toggle that saves the *saved* profile with only
+`persistent_keepalive` changed (25 s or off; no pre-shared key is sent, so the daemon keeps it, and Save carries the
+saved keepalive along) and the USB SSH commands for the log, status, repair and uninstall. Repair and uninstall stay
+CLI-only on purpose: they are needed when the daemon or (after an update) xovi and the page are gone, and a QProcess
+in xochitl would let a UI plugin start root commands. **T17f:** the public key as a QR code and the daemon version.
+QML cannot encode a QR code and a C++ encoder in `rm-vpn.so` would be a second copy of the key logic, so rm-vpnd
+renders it (`qr::rows`, the `qrcode` crate without default features, level M) and sends the module matrix in
+`Status::public_key_qr` next to `Status::version` (`rm_vpnd::VERSION`). In the status rather than a request of its
+own, so it can never show another key than `public_key`; it adds about 1.2 KB to a poll. Both fields default when
+absent, so a newer client still reads an older daemon's status. `rm-vpn.so` and the CLI drop a matrix without a QR
+code's shape (side 21 + 4k up to 177, `0`/`1` rows); the page paints it once per key on a `Canvas`, black on white
+with a 4-module quiet zone (8 px modules, ~36 mm), and `rm-vpn show-pubkey --qr` and `rm-vpn version` print the same
+in a terminal. The T13 dispatcher must fill both fields (an encoding error is `internal`) and cache the matrix next
+to the public key, rebuilding it only after `generate_keys` or `import_conf`, since the tile polls `status` too. T18 must install the CLI as `/home/root/rm-plugins/vpn/bin/rm-vpn`, the path the page shows. **T21:** `{ index: 1000 }` reaches `Settings.onOpened` through `settings/window/main`, and the sidebar entry
+and page look right. Also check whether the Settings `Loader` unloads the page when Settings closes: a test connection
+running then cannot send its `down` (rm-vpn.so's request socket goes with the page), so the tunnel it started stays up.
 
 **T18 Releases.** The tag workflow builds the binaries, kmods and `rm-vpn.so`, then zips them per software version
 with `SHA256SUMS`. `tools/deploy.sh` installs or updates over USB SSH. Ends with `if: always()` cleanup steps.
+Done: `release.yml` (tag `v*`, reuses `kmods.yml` and `xovi-ext.yml` through `workflow_call`) publishes
+`rm-vpn-<tag>-fw<version>.zip` per software version plus `SHA256SUMS`; `tools/package-release.sh` lays out `plugin/`
+(→ `/home/root/rm-plugins/vpn/`) and `xovi/` (→ `/home/root/xovi/`); `tools/deploy.sh <zip> [host]` checks the
+checksums and the tablet's `IMG_VERSION`, unpacks over ssh and runs `rm-vpn repair`. Not run for real yet: the first
+tag run and the device install belong to T21.
 
 **T19 Hardening.** Diagnostics bundle with redaction tests (no keys, endpoint, SSIDs or MACs). Post-update flow:
 unit missing → `rm-vpn repair`. Unknown version → clear message, keys kept. Uninstall removes everything except the
@@ -199,7 +219,7 @@ go in `SPIKE.md` / release notes.
 |---|---|---|
 | Merging | PRs auto-merge after the review window, once required checks are green and no feedback is open (HANDOVER §1.2) | Maintainer's choice, 2026-12-06 |
 | Device work | At the end, except T6 (go/no-go load test) and T14 (QML needed for UI) | Agents can't reach the tablet. Only work that would be wasted without them comes early. |
-| Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. nftables over netlink can be evaluated in T19 for the remaining gaps. |
+| Kill switch | Route-based: `blackhole` routes that do not depend on `wg0` and stay until the user turns the VPN off (DESIGN §8). No iptables. | Avoids depending on the tablet's `iptables` binary. T19 evaluated nftables and kept routes (DESIGN §8). |
 | Recovery path | The kill switch never blocks `usb0`, and `rm-vpn` over USB SSH is always the recovery path | After an update both xovi and the unit are gone, so the UI can't repair itself |
 | `rm-vpn.so` language | C++/Qt (everything else Rust) | Registering a QML type needs Qt's C++ API |
 | CI | `ubuntu-latest`, Docker builds, run-labelled `always()` cleanup per job | Switched from self-hosted runners (HANDOVER §1.3) |

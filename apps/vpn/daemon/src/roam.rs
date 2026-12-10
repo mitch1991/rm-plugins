@@ -145,7 +145,7 @@ pub fn on_network_change(
 /// The address to use from a lookup, the first one an uplink can reach in this order: the current one while the
 /// name still has it, so round-robin answers do not move the tunnel on every change; then the current family; then
 /// the other family. `None` keeps the last known address.
-fn pick(
+pub(crate) fn pick(
     routes: &mut impl EndpointRoutes,
     found: &[IpAddr],
     current: IpAddr,

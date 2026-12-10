@@ -27,7 +27,8 @@ env:
   RUST_IMAGE: rust:1.100.1@sha256:81a87d0b3d296888fc77f27fa8cd09a17b211a77f029254cbd6e67d148ec4539
   PYTHON_IMAGE: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
   # Qt 6 tests of the xovi extension (xovi-ext-test). The image is pinned; the packages are whatever noble ships when the
-  # job runs, so this job is not bit-for-bit reproducible (it only runs unit tests).
+  # job runs, so this job is not bit-for-bit reproducible (it only runs unit tests). The jobs also `apt-get upgrade`
+  # the image's own packages (openssl, glibc) to noble's security fixes.
   UBUNTU_IMAGE: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
   # Containers carry a run label and a per-job label (used by each job's own cleanup).
   RUN_LABEL: ci.run=${{ github.run_id }}-${{ github.run_attempt }}
@@ -83,12 +84,12 @@ jobs:
             -v "$PWD:/work:ro" -w /work "$RUST_IMAGE" \
             cargo test -p rm-vpnd --lib --locked -- --exact --test-threads 1 --nocapture \
             wg::tests::wireguard_in_network_namespace route::tests::routes_in_network_namespace \
-            teardown::tests::teardown_in_network_namespace \
+            teardown::tests::teardown_in_network_namespace tunnel::tests::up_and_down_in_network_namespace \
             netlink::tests::datagrams_from_other_processes_are_dropped_and_wiped \
             home::tests::gateway_in_network_namespace \
             2>&1 | tee "$RUNNER_TEMP/netlink-test.log"
-          # A renamed test matches nothing and cargo still exits 0: require that exactly these five ran.
-          grep -q 'test result: ok. 5 passed' "$RUNNER_TEMP/netlink-test.log"
+          # A renamed test matches nothing and cargo still exits 0: require that exactly these six ran.
+          grep -q 'test result: ok. 6 passed' "$RUNNER_TEMP/netlink-test.log"
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
@@ -132,11 +133,29 @@ jobs:
           docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
             --user "$(id -u):$(id -g)" -e CARGO_HOME=/work/.cargo-home \
             -v "$PWD:/work" -w /work "$RUST_IMAGE" sh -c '
-              rustup target add aarch64-unknown-linux-musl &&
-              cargo build --release --locked --target aarch64-unknown-linux-musl -p rm-vpn &&
-              bin=target/aarch64-unknown-linux-musl/release/rm-vpn &&
-              readelf -h "$bin" | grep -q AArch64 &&
-              ! readelf -lW "$bin" | grep -q INTERP'
+              set -e
+              rustup target add aarch64-unknown-linux-musl
+              cargo build --release --locked --target aarch64-unknown-linux-musl -p rm-vpn -p rm-vpnd
+              for b in rm-vpn rm-vpnd; do
+                bin=target/aarch64-unknown-linux-musl/release/$b
+                readelf -h "$bin" | grep -q AArch64
+                if readelf -lW "$bin" | grep -q INTERP; then echo "$b is not static" >&2; exit 1; fi
+              done'
+      - name: cleanup
+        if: always()
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
+
+  # Tests of the release packaging and the argument checks of the deploy script (tools/test-release.sh).
+  release-tools-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: package-release.sh and deploy.sh
+        run: sh tools/test-release.sh
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
@@ -152,11 +171,16 @@ jobs:
         with:
           persist-credentials: false
       - name: python unittest
+        # Starts as root only to pull bookworm-security fixes the pinned image predates (zlib, glibc, pam), then drops
+        # to the runner user, so nothing written to the workspace is root-owned.
         run: |
           docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
-            --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 \
-            -v "$PWD:/work" -w /work "$PYTHON_IMAGE" \
-            python3 -m unittest discover -s apps/vpn/kmods -v
+            -e PYTHONDONTWRITEBYTECODE=1 -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -v "$PWD:/work" -w /work "$PYTHON_IMAGE" sh -c '
+              apt-get update -qq &&
+              DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq --no-install-recommends &&
+              exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups \
+                python3 -m unittest discover -s apps/vpn/kmods -v'
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.
@@ -177,6 +201,7 @@ jobs:
           docker run --rm --label "$RUN_LABEL" --label "$JOB_LABEL" \
             -v "$PWD/apps/vpn/xovi-ext:/src:ro" "$UBUNTU_IMAGE" sh -c '
               apt-get update -qq &&
+              DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq --no-install-recommends &&
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
                 g++ make qmake6 qt6-base-dev &&
               mkdir /build && cd /build &&
@@ -204,6 +229,23 @@ jobs:
           tile_page=$(sed -n 's/.*settings\/window\/main", { index: \([0-9]*\) }.*/\1/p' apps/vpn/qmd/3.29.1.0/VpnTile.qml)
           echo "patch: $patch_page, tile: $tile_page"
           [ -n "$patch_page" ] && [ "$patch_page" = "$tile_page" ]
+      - name: RmVpn test double matches RmVpn.h
+        # The QML tests run against a stub; a name it has but rm-vpn.so lacks would only fail on the device.
+        run: |
+          stub=apps/vpn/qmd/tests/stubs/com/rmvpn/RmVpn.qml
+          header=apps/vpn/xovi-ext/RmVpn.h
+          missing=0
+          for name in $(sed -n 's/^ *function \([a-zA-Z]*\)(.*/\1/p' "$stub"); do
+            grep -q "Q_INVOKABLE .* $name(" "$header" || { echo "method $name not in $header"; missing=1; }
+          done
+          # `calls` and `sentProfile` are the stub's own records.
+          for name in $(sed -n 's/^ *property [a-z]* \([a-zA-Z]*\):.*/\1/p' "$stub" | grep -vx 'calls\|sentProfile'); do
+            grep -q "Q_PROPERTY(.* $name READ" "$header" || { echo "property $name not in $header"; missing=1; }
+          done
+          for name in $(sed -n 's/^ *signal \([a-zA-Z]*\)(.*/\1/p' "$stub"); do
+            grep -q "void $name(" "$header" || { echo "signal $name not in $header"; missing=1; }
+          done
+          exit "$missing"
       - name: qmltestrunner
         run: |
           set -o pipefail
@@ -211,12 +253,13 @@ jobs:
             -e QT_QPA_PLATFORM=offscreen -e LC_ALL=C.UTF-8 \
             -v "$PWD/apps/vpn/qmd:/src:ro" -w /src "$UBUNTU_IMAGE" sh -c '
               apt-get update -qq &&
+              DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq --no-install-recommends &&
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
                 qt6-declarative-dev-tools qml6-module-qttest qml6-module-qtquick qml6-module-qtquick-layouts \
                 qml6-module-qtquick-window qml6-module-qtqml-workerscript &&
               /usr/lib/qt6/bin/qmltestrunner -import tests/stubs -input tests' | tee "$RUNNER_TEMP/qmd-test.log"
           # Fails if the tests were not found or the count changed without updating this line.
-          grep -q 'Totals: 76 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
+          grep -q 'Totals: 103 passed, 0 failed' "$RUNNER_TEMP/qmd-test.log"
       - name: cleanup
         if: always()
         # Skipped when checkout failed: then nothing was started and the script is not there.

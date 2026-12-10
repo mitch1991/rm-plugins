@@ -212,6 +212,8 @@ pub fn parse(text: &str) -> Result<Imported, ConfError> {
         endpoint: required("Endpoint")?.to_string(),
         server_public_key: required("PublicKey")?.to_string(),
         preshared_key: one("PresharedKey").map(|v| Secret::new(v.to_string())),
+        // Unused: an import is a whole profile, so a file without a key has none.
+        remove_preshared_key: false,
         addresses: many("Address"),
         dns: many("DNS"),
         mtu: number_of("MTU", false)?,

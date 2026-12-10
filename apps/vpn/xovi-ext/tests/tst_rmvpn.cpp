@@ -15,6 +15,13 @@ class RmVpnTest : public QObject
     // Every request, in order: a command is followed by a status refresh.
     QList<QByteArray> requests;
 
+    // A JSON list of `side` rows of `side` dark modules.
+    static QByteArray qrJson(int side)
+    {
+        QByteArrayList rows(side, '"' + QByteArray(side, '1') + '"');
+        return '[' + rows.join(',') + ']';
+    }
+
     void serve()
     {
         connect(&server, &QLocalServer::newConnection, this, [this] {
@@ -44,7 +51,8 @@ private slots:
     {
         reply = R"({"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"on","reason":null,)"
                 R"("profile":{"endpoint":"vpn.example.com:51820"},"public_key":"PUB","last_handshake_secs":12,)"
-                R"("rx_bytes":100,"tx_bytes":200,"home_network":true,"kill_switch":false}}}}})"
+                R"("rx_bytes":100,"tx_bytes":200,"home_network":true,"kill_switch":false,)"
+                R"("public_key_qr":)" + qrJson(21) + R"(,"version":"0.1.0"}}}}})"
                 "\n";
         RmVpn vpn;
         vpn.setSocketPath(server.fullServerName());
@@ -58,6 +66,9 @@ private slots:
         QCOMPARE(vpn.lastHandshakeSecs(), 12);
         QCOMPARE(vpn.rxBytes(), 100);
         QVERIFY(vpn.homeNetwork());
+        QCOMPARE(vpn.publicKeyQr().size(), 21);
+        QCOMPARE(vpn.publicKeyQr().first(), QString(21, u'1'));
+        QCOMPARE(vpn.version(), QStringLiteral("0.1.0"));
         QCOMPARE(requests.last(), QByteArray("{\"cmd\":{\"type\":\"status\"},\"v\":1}\n"));
     }
 
@@ -70,6 +81,7 @@ private slots:
         vpn.up();
         QVERIFY(spy.wait(2000));
         QCOMPARE(spy.first().at(0).toString(), QStringLiteral("no_profile"));
+        QCOMPARE(spy.first().at(2).toString(), QStringLiteral("up"));
     }
 
     // The request of one type. Each request has its own connection, so a command and its follow-up refresh can
@@ -98,6 +110,33 @@ private slots:
         QVERIFY(!request.contains("preshared_key"));
         QVERIFY(request.contains("\"addresses\":[\"10.99.0.2/32\"]"));
         QVERIFY(request.contains("\"mtu\":1380"));
+        // Left out, so the daemon keeps a saved key.
+        QVERIFY(!request.contains("remove_preshared_key"));
+    }
+
+    // Only `true` is sent; `false` is left out like in the Rust client, and a non-bool goes as given to be rejected.
+    void setProfilePassesThePresharedKeyRemoval_data()
+    {
+        QTest::addColumn<QVariant>("remove");
+        QTest::addColumn<QByteArray>("expected");
+        QTest::newRow("true") << QVariant(true) << QByteArray("\"remove_preshared_key\":true");
+        QTest::newRow("false") << QVariant(false) << QByteArray();
+        QTest::newRow("text") << QVariant(QStringLiteral("yes")) << QByteArray("\"remove_preshared_key\":\"yes\"");
+    }
+
+    void setProfilePassesThePresharedKeyRemoval()
+    {
+        QFETCH(QVariant, remove);
+        QFETCH(QByteArray, expected);
+        reply = "{\"v\":1,\"result\":{\"ok\":{\"type\":\"done\"}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        vpn.setProfile({{"endpoint", "e:1"}, {"preshared_key", ""}, {"remove_preshared_key", remove}});
+        QTRY_VERIFY(!sent("set_profile").isEmpty());
+        const QByteArray request = sent("set_profile");
+        QCOMPARE(request.contains("remove_preshared_key"), !expected.isEmpty());
+        QVERIFY(expected.isEmpty() || request.contains(expected));
+        QVERIFY(!request.contains("\"preshared_key\""));
     }
 
     // An empty field means "daemon default"; anything that is no whole number must reach the daemon as given so it
@@ -183,6 +222,7 @@ private slots:
         vpn.importConf(QString(RmVpnProtocol::MaxMessageSize, QLatin1Char('a')));
         QCOMPARE(failed.count(), 1);
         QCOMPARE(failed.first().at(0).toString(), QStringLiteral("client:too_long"));
+        QCOMPARE(failed.first().at(2).toString(), QStringLiteral("import_conf"));
         QCOMPARE(changed.count(), 0);
         // Give a connection that should not exist the chance to arrive.
         QTest::qWait(100);
@@ -198,6 +238,7 @@ private slots:
         vpn.refresh();
         QVERIFY(spy.wait(2000));
         QCOMPARE(spy.first().at(0).toString(), QStringLiteral("client:too_long"));
+        QCOMPARE(spy.first().at(2).toString(), QStringLiteral("status"));
         QCOMPARE(vpn.state(), QStringLiteral("unavailable"));
     }
 
@@ -266,8 +307,37 @@ private slots:
         vpn.listHomes();
         QVERIFY(failed.wait(2000));
         QCOMPARE(failed.first().at(0).toString(), QStringLiteral("client:malformed"));
+        QCOMPARE(failed.first().at(2).toString(), QStringLiteral("list_homes"));
         QCOMPARE(homes.count(), 1);
         QCOMPARE(vpn.homes().size(), 1);
+    }
+
+    void badQrMatrixIsDropped_data()
+    {
+        QTest::addColumn<QByteArray>("qr");
+        QTest::newRow("too small") << QByteArray(R"(["10","01"])");
+        QTest::newRow("not a QR size") << qrJson(23);
+        QTest::newRow("too large") << qrJson(181);
+        QByteArray ragged = qrJson(21);
+        ragged.replace("\"111111111111111111111\"]", "\"11111111111111111111\"]");
+        QTest::newRow("ragged") << ragged;
+        QTest::newRow("other characters") << QByteArray(qrJson(21)).replace("\"1", "\"x");
+        QTest::newRow("not strings") << QByteArray(R"([1,0])");
+        QTest::newRow("not a list") << QByteArray(R"("10")");
+    }
+
+    void badQrMatrixIsDropped()
+    {
+        QFETCH(QByteArray, qr);
+        reply = R"({"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"off","public_key":"PUB",)"
+                R"("public_key_qr":)" + qr + "}}}}}\n";
+        RmVpn vpn;
+        vpn.setSocketPath(server.fullServerName());
+        QSignalSpy spy(&vpn, &RmVpn::changed);
+        vpn.refresh();
+        QVERIFY(spy.wait(2000));
+        QCOMPARE(vpn.publicKey(), QStringLiteral("PUB"));
+        QVERIFY(vpn.publicKeyQr().isEmpty());
     }
 
     void malformedReplyIsUnavailable()

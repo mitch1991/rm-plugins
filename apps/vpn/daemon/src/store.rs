@@ -1,4 +1,4 @@
-//! The protected store (DESIGN §6): the private key, the profile and the home networks (DESIGN §7), `0600` files in
+//! The protected store (DESIGN §6): the private key, the profile, the home networks (DESIGN §7) and the settings, `0600` files in
 //! a `0700` directory under [`rm_common::paths::DATA_DIR`].
 
 use std::ffi::{CString, OsStr};
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rm_common::ipc::{HomeNetwork, ProfileInput};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::home::{Gateway, Home, HomeError, MAX_HOMES};
@@ -23,6 +23,7 @@ use crate::profile::{Cidr, Profile, ProfileError};
 pub const PRIVATE_KEY_FILE: &str = "private.key";
 pub const PROFILE_FILE: &str = "profile.json";
 pub const HOMES_FILE: &str = "homes.json";
+pub const SETTINGS_FILE: &str = "settings.json";
 /// All files are far smaller; a bigger one was not written by the daemon and is not read into memory.
 const MAX_FILE_SIZE: u64 = 64 * 1024;
 /// Fixed encoding buffer for the profile. The canonical profile, even with every list full, is under 2 KiB.
@@ -69,6 +70,30 @@ impl fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+/// Why [`Store::update_profile`] stored nothing.
+#[derive(Debug)]
+pub enum UpdateProfileError {
+    Invalid(ProfileError),
+    /// The saved profile, whose pre-shared key the input relies on, cannot be read.
+    SavedUnreadable(StoreError),
+    Store(StoreError),
+}
+
+impl fmt::Display for UpdateProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UpdateProfileError::Invalid(e) => e.fmt(f),
+            UpdateProfileError::SavedUnreadable(e) => write!(
+                f,
+                "{e}; give the pre-shared key again, or remove it, to replace the saved profile"
+            ),
+            UpdateProfileError::Store(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for UpdateProfileError {}
 
 fn io_err<'a>(op: &'static str, path: &'a Path) -> impl FnOnce(io::Error) -> StoreError + 'a {
     move |source| match source.raw_os_error() {
@@ -123,6 +148,14 @@ struct StoredProfile<'a> {
     persistent_keepalive: Option<u16>,
 }
 
+/// The user's choices that are not part of the profile. A missing field takes its default and an unknown one is
+/// ignored, so a file written by an older or a newer daemon (after a downgrade) still loads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub kill_switch: bool,
+}
+
 pub struct Store {
     /// Only for error messages and listing leftovers.
     dir: PathBuf,
@@ -131,6 +164,8 @@ pub struct Store {
     fd: File,
     /// Held across load, change and save of `homes.json`, so concurrent home changes cannot lose one another.
     homes: Mutex<()>,
+    /// Held across load, merge and save in [`Store::update_profile`].
+    profile: Mutex<()>,
 }
 
 impl Store {
@@ -164,6 +199,7 @@ impl Store {
             dir: dir.to_path_buf(),
             fd,
             homes: Mutex::new(()),
+            profile: Mutex::new(()),
         };
         store.remove_leftovers()?;
         Ok(store)
@@ -174,7 +210,7 @@ impl Store {
         for entry in fs::read_dir(&self.dir).map_err(io_err("list", &self.dir))? {
             let name = entry.map_err(io_err("list", &self.dir))?.file_name();
             let text = name.to_string_lossy();
-            let ours = [PRIVATE_KEY_FILE, PROFILE_FILE, HOMES_FILE]
+            let ours = [PRIVATE_KEY_FILE, PROFILE_FILE, HOMES_FILE, SETTINGS_FILE]
                 .iter()
                 .any(|f| text.starts_with(f));
             match (ours && text.ends_with(TMP_SUFFIX)).then(|| self.unlinkat(&name)) {
@@ -249,6 +285,23 @@ impl Store {
         })?;
         let len = PROFILE_BUF - rest.len();
         self.write(PROFILE_FILE, &buf[..len])
+    }
+
+    /// Stores a profile sent with `set_profile`: the only way to it, so the saved pre-shared key is kept unless the
+    /// input gives a new one or removes it ([`Profile::update`]). Returns what was stored.
+    pub fn update_profile(&self, input: &ProfileInput) -> Result<Profile, UpdateProfileError> {
+        // The lock guards no data, so a panic while it was held leaves nothing inconsistent.
+        let _guard = self.profile.lock().unwrap_or_else(PoisonError::into_inner);
+        let saved = match self.load_profile() {
+            Ok(saved) => saved,
+            // Not needed when a key is given or removed; storing a new profile is how the user gets past a bad file.
+            Err(_) if !Profile::keeps_saved_preshared_key(input) => None,
+            Err(e) => return Err(UpdateProfileError::SavedUnreadable(e)),
+        };
+        let profile = Profile::update(input, saved).map_err(UpdateProfileError::Invalid)?;
+        self.save_profile(&profile)
+            .map_err(UpdateProfileError::Store)?;
+        Ok(profile)
     }
 
     /// `None` when no profile was stored yet. The file is validated again, as if typed in Settings → VPN.
@@ -330,6 +383,26 @@ impl Store {
             source: e.into(),
         })?;
         self.write(HOMES_FILE, &json)
+    }
+
+    /// The defaults when nothing was saved yet.
+    pub fn load_settings(&self) -> Result<Settings, StoreError> {
+        let Some(json) = self.read(SETTINGS_FILE)? else {
+            return Ok(Settings::default());
+        };
+        serde_json::from_slice(&json).map_err(|e| {
+            let at = format!("not settings (line {}, column {})", e.line(), e.column());
+            self.corrupt(SETTINGS_FILE, at)
+        })
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
+        let json = serde_json::to_vec(settings).map_err(|e| StoreError::Io {
+            op: "encode",
+            path: self.dir.join(SETTINGS_FILE),
+            source: e.into(),
+        })?;
+        self.write(SETTINGS_FILE, &json)
     }
 
     fn corrupt(&self, name: &str, reason: String) -> StoreError {
@@ -499,6 +572,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn update_profile_keeps_the_saved_preshared_key() {
+        let tmp = TempDir::new("store-update");
+        let store = Store::open(&tmp.0).unwrap();
+        let first = input();
+        let saved = store.update_profile(&first).unwrap();
+        let psk = |p: &Profile| p.preshared_key.as_ref().map(|k| k.to_base64().to_string());
+        let mut dns_only = input();
+        dns_only.server_public_key = first.server_public_key.clone();
+        dns_only.preshared_key = None;
+        dns_only.dns = vec!["10.8.0.53".into()];
+        store.update_profile(&dns_only).unwrap();
+        let loaded = store.load_profile().unwrap().unwrap();
+        assert_eq!(psk(&loaded), psk(&saved));
+        assert_eq!(loaded.summary().dns, ["10.8.0.53"]);
+        // A rejected update leaves the file as it was.
+        dns_only.mtu = Some(1);
+        let err = store.update_profile(&dns_only).unwrap_err();
+        assert!(matches!(err, UpdateProfileError::Invalid(_)), "{err:?}");
+        assert_eq!(store.load_profile().unwrap().unwrap().mtu, loaded.mtu);
+        dns_only.mtu = None;
+        dns_only.remove_preshared_key = true;
+        store.update_profile(&dns_only).unwrap();
+        assert_eq!(psk(&store.load_profile().unwrap().unwrap()), None);
+    }
+
+    #[test]
+    fn update_profile_over_a_corrupt_file_needs_the_key_decided() {
+        let tmp = TempDir::new("store-update-corrupt");
+        let store = Store::open(&tmp.0).unwrap();
+        fs::write(tmp.0.join(PROFILE_FILE), "{").unwrap();
+        fs::set_permissions(tmp.0.join(PROFILE_FILE), Permissions::from_mode(0o600)).unwrap();
+        let mut keep = input();
+        keep.preshared_key = None;
+        let err = store.update_profile(&keep).unwrap_err();
+        assert!(
+            matches!(err, UpdateProfileError::SavedUnreadable(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().ends_with("to replace the saved profile"),
+            "{err}"
+        );
+        // Removing the key, or giving one, replaces the bad file.
+        keep.remove_preshared_key = true;
+        store.update_profile(&keep).unwrap();
+        assert!(store
+            .load_profile()
+            .unwrap()
+            .unwrap()
+            .preshared_key
+            .is_none());
+    }
+
+    #[test]
     fn corrupt_files_are_errors_without_content() {
         let tmp = TempDir::new("store-corrupt");
         let store = Store::open(&tmp.0).unwrap();
@@ -591,5 +718,22 @@ pub(crate) mod tests {
         fs::write(&leftover, "x").unwrap();
         Store::open(&moved).unwrap();
         assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn settings_default_to_off_and_are_saved_0600() {
+        let tmp = TempDir::new("store-settings");
+        let store = Store::open(&tmp.0).unwrap();
+        assert_eq!(store.load_settings().unwrap(), Settings::default());
+        let on = Settings { kill_switch: true };
+        store.save_settings(&on).unwrap();
+        assert_eq!(store.load_settings().unwrap(), on);
+        assert_eq!(mode(&tmp.0.join(SETTINGS_FILE)), 0o600);
+        // An older or newer file loads; a garbled one is an error, not the default.
+        fs::write(tmp.0.join(SETTINGS_FILE), "{\"x\":1}").unwrap();
+        assert_eq!(store.load_settings().unwrap(), Settings::default());
+        fs::write(tmp.0.join(SETTINGS_FILE), "{\"kill_switch\":1}").unwrap();
+        let err = store.load_settings().unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt { .. }), "{err:?}");
     }
 }

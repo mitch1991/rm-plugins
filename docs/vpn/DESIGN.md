@@ -99,7 +99,9 @@ A new tab in Settings with these sections:
 2. **Setup / Profile** (on-device credential entry, see 6):
    - *Generate key pair on this tablet* (default). The private key never leaves the device. Shows the **public key**
      on screen, as text and as a QR code, to add as a peer on the server.
-   - *Server*: endpoint host/IP and port, server public key, optional pre-shared key.
+   - *Server*: endpoint host/IP and port, server public key, optional pre-shared key. The saved key is never shown
+     and an empty field keeps it, for the same server public key only; *Remove pre-shared key* removes it on save
+     (`remove_preshared_key` in `set_profile`, merged by `Store::update_profile`).
    - *Tunnel*: tablet address(es) inside the tunnel, DNS server(s), MTU (default 1420).
    - *Test connection* (brings the tunnel up once, reports handshake and DNS).
 3. **Home network** (on-device identification, see 7): "Mark the current network as home", list and remove home
@@ -170,7 +172,8 @@ The VPN changes state **only** when the user taps the quick settings toggle, use
   depend on `wg0`, so they stay even when `wg0` is gone. They are journalled and removed only when the user turns
   the VPN off (or by `rm-vpn down` after a crash). The exceptions follow from the routing table: the endpoint host
   route, the connected Wi-Fi subnet (needed for DHCP and the gateway) and `usb0` (USB SSH). Known gaps: sockets bound
-  to `wlan0` and traffic to the local subnet. If these must be closed, T19 evaluates nftables over netlink.
+  to `wlan0` and traffic to the local subnet. T19 revisited this and kept the route-based design: nftables over netlink would add a second rule set to undo and depends on
+  nf_tables being in the stock kernel (not checked), for gaps that only matter to software that binds to `wlan0`.
 - A hostname endpoint is resolved before the tunnel comes up and again on every gateway or link change. The lookup
   goes **through the physical uplink**, not the tunnel: systemd-resolved `ResolveHostname` with the uplink's
   ifindex. Until a new lookup succeeds, the last known IP stays in use. A new IP replaces the old host route
@@ -225,7 +228,7 @@ the cloud-sync proxy only (no full tunnel).
 
 A WireGuard server with a peer for the tablet (its public key comes from the tablet's Settings → VPN screen), UDP port
 forward, firewall and outbound NAT for the tunnel subnet, and the server's DNS resolver allowed for the tunnel subnet.
-An OPNsense walkthrough will be added with placeholders only.
+OPNsense walkthrough: [guides/SERVER.md](guides/SERVER.md). Install and user guides: [XOVI](guides/XOVI.md), [USER](guides/USER.md).
 
 ## 13. Risks
 

@@ -7,7 +7,9 @@
 //! No secrets in responses: [`Secret`] has no `Serialize` impl, so a response type holding one does not compile.
 //! A request field in this module opts in with `serialize_with = "expose_secret"`, which is private for that reason.
 //!
-//! Adding a field or command needs a [`PROTOCOL_VERSION`] bump; only new error codes and states decode as `Unknown`.
+//! Adding a field or command needs a [`PROTOCOL_VERSION`] bump once a release has shipped; only new error codes and
+//! states decode as `Unknown`. Until the first release, daemon and clients always ship together, so additions stay at
+//! version 1 (for example `remove_preshared_key`).
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
@@ -52,13 +54,21 @@ pub enum Command {
 pub struct ProfileInput {
     pub endpoint: String,
     pub server_public_key: String,
+    /// In `set_profile`, absent or blank keeps the saved key: clients never see it, so they cannot send it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(serialize_with = "expose_secret")]
     pub preshared_key: Option<Secret>,
+    /// Removes the saved pre-shared key; an error together with a `preshared_key`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remove_preshared_key: bool,
     pub addresses: Vec<String>,
     pub dns: Vec<String>,
     pub mtu: Option<u16>,
     pub persistent_keepalive: Option<u16>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 /// A secret sent by a client. `Debug` is redacted and there is deliberately no `Serialize`.
@@ -137,7 +147,7 @@ impl Response {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Done,
-    Status { status: Status },
+    Status { status: Box<Status> },
     PublicKey { public_key: String },
     Homes { homes: Vec<HomeNetwork> },
 }
@@ -150,11 +160,19 @@ pub struct Status {
     pub reason: Option<String>,
     pub profile: Option<ProfileSummary>,
     pub public_key: Option<String>,
+    /// QR code of `public_key` as rows of `'1'` (dark) and `'0'` (light) modules without the quiet zone; empty when
+    /// there is no key. In the status rather than its own request so it can never disagree with `public_key`.
+    /// Defaults (like `version`) so a client can still read the status of a daemon older than these fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_key_qr: Vec<String>,
     pub last_handshake_secs: Option<u64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub home_network: bool,
     pub kill_switch: bool,
+    /// Version of `rm-vpnd`, empty from a daemon older than this field.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -417,15 +435,39 @@ mod tests {
         }
         let done = Response::ok(Reply::Done);
         assert_eq!(line(&done), r#"{"v":1,"result":{"ok":{"type":"done"}}}"#);
-        let status = r#"{"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"error","reason":"no handshake","profile":null,"public_key":null,"last_handshake_secs":180,"rx_bytes":1,"tx_bytes":2,"home_network":false,"kill_switch":true}}}}}"#;
+        let status = r#"{"v":1,"result":{"ok":{"type":"status","args":{"status":{"state":"error","reason":"no handshake","profile":null,"public_key":"K","public_key_qr":["10","01"],"last_handshake_secs":180,"rx_bytes":1,"tx_bytes":2,"home_network":false,"kill_switch":true,"version":"0.1.0"}}}}}"#;
         let decoded = decode::<Response>(status.as_bytes()).unwrap();
         assert_eq!(line(&decoded), status);
+        // A daemon older than `public_key_qr` and `version` still decodes, with both empty.
+        let old = status
+            .replace(r#","public_key_qr":["10","01"]"#, "")
+            .replace(r#","version":"0.1.0""#, "");
+        let Outcome::Ok(Reply::Status { status: old }) =
+            decode::<Response>(old.as_bytes()).unwrap().result
+        else {
+            panic!("not a status");
+        };
+        assert!(old.public_key_qr.is_empty() && old.version.is_empty());
         let err = Response::error(ErrorCode::NoProfile, "set up a profile first");
         let err_json = r#"{"v":1,"result":{"error":{"code":"no_profile","message":"set up a profile first"}}}"#;
         assert_eq!(line(&err), err_json);
         let newer = decode::<Response>(err_json.replace("no_profile", "new_code").as_bytes());
         let unknown = Response::error(ErrorCode::Unknown, "set up a profile first");
         assert_eq!(newer.unwrap(), unknown);
+    }
+
+    #[test]
+    fn preshared_key_removal_is_explicit_and_optional() {
+        // Absent in older requests and in the stored profile file, so it defaults to keeping the key.
+        assert!(!profile().remove_preshared_key);
+        let removal = PROFILE.replace(
+            r#""preshared_key":"hunter2-psk""#,
+            r#""remove_preshared_key":true"#,
+        );
+        let input: ProfileInput = serde_json::from_str(&removal).unwrap();
+        assert!(input.remove_preshared_key && input.preshared_key.is_none());
+        assert_eq!(line(&input), removal);
+        assert!(!line(&profile()).contains("remove_preshared_key"));
     }
 
     #[test]

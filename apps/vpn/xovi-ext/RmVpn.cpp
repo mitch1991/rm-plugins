@@ -93,10 +93,17 @@ void RmVpn::setProfile(const QVariantMap &profile)
             args.insert(QLatin1String(key), QJsonValue::fromVariant(v));
         }
     }
-    // An empty pre-shared key field means "none".
+    // An empty pre-shared key field is left out, which keeps the saved key; only remove_preshared_key removes it.
     const QVariant psk = profile.value(QStringLiteral("preshared_key"));
     if (psk.isValid() && !psk.isNull() && !(psk.typeId() == QMetaType::QString && psk.toString().isEmpty())) {
         args.insert(QStringLiteral("preshared_key"), QJsonValue::fromVariant(psk));
+    }
+    // Sent only when true, like the Rust client, so a plain save carries no new field. Anything not a bool goes as
+    // given, so the daemon rejects it instead of it being read as false.
+    const QVariant remove = profile.value(QStringLiteral("remove_preshared_key"));
+    const bool isBool = remove.typeId() == QMetaType::Bool;
+    if (remove.isValid() && !remove.isNull() && (!isBool || remove.toBool())) {
+        args.insert(QStringLiteral("remove_preshared_key"), QJsonValue::fromVariant(remove));
     }
     for (const char *key : {"mtu", "persistent_keepalive"}) {
         const QVariant v = profile.value(QLatin1String(key));
@@ -139,7 +146,8 @@ void RmVpn::listHomes()
         }
         const QJsonValue homes = r.args.value(QStringLiteral("homes"));
         if (r.type != QLatin1String("homes") || !homes.isArray()) {
-            fail(RmVpnProtocol::ClientError::Malformed, QStringLiteral("unexpected reply to list_homes"));
+            fail(QStringLiteral("list_homes"), RmVpnProtocol::ClientError::Malformed,
+                 QStringLiteral("unexpected reply to list_homes"));
             return;
         }
         m_homes = homes.toArray().toVariantList();
@@ -168,7 +176,7 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
     // Too long for the daemon to accept (for example a huge profile field). The daemon is not at fault, so the
     // state stays as it is; only the command fails.
     if (payload.isEmpty()) {
-        fail(RmVpnProtocol::ClientError::TooLong, QStringLiteral("the request is too long for the VPN service"));
+        fail(type, RmVpnProtocol::ClientError::TooLong, QStringLiteral("the request is too long for the VPN service"));
         if (onFail) {
             onFail();
         }
@@ -180,7 +188,7 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
     auto done = std::make_shared<bool>(false);
 
     // Runs once: the first of reply, error, timeout or disconnect wins.
-    auto finish = [this, socket, done, onOk, onFail](const RmVpnProtocol::Result &r) {
+    auto finish = [this, type, socket, done, onOk, onFail](const RmVpnProtocol::Result &r) {
         if (*done) {
             return;
         }
@@ -191,7 +199,7 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
             if (r.isClientError()) {
                 setUnavailable(r.errorMessage);
             }
-            fail(r.errorCode, r.errorMessage);
+            fail(type, r.errorCode, r.errorMessage);
             if (onFail) {
                 onFail();
             }
@@ -231,9 +239,9 @@ void RmVpn::send(const QString &type, const QJsonObject &args, Handler onOk, std
     socket->connectToServer(m_socketPath);
 }
 
-void RmVpn::fail(const QString &code, const QString &message)
+void RmVpn::fail(const QString &type, const QString &code, const QString &message)
 {
-    emit commandFailed(code, message);
+    emit commandFailed(code, message, type);
 }
 
 void RmVpn::setUnavailable(const QString &message)
@@ -241,6 +249,27 @@ void RmVpn::setUnavailable(const QString &message)
     m_state = QStringLiteral("unavailable");
     m_reason = message;
     emit changed();
+}
+
+// The QR matrix, or an empty list unless it has a QR code's shape: a side of 21 + 4k modules (21..177), every row
+// that long, only '0' / '1'. Also bounds what the page draws.
+static QStringList qrRows(const QJsonArray &rows)
+{
+    const qsizetype side = rows.size();
+    if (side < 21 || side > 177 || (side - 21) % 4 != 0)
+        return {};
+    QStringList out;
+    for (const QJsonValue &row : rows) {
+        const QString text = row.toString();
+        if (text.size() != side)
+            return {};
+        for (const QChar c : text) {
+            if (c != u'0' && c != u'1')
+                return {};
+        }
+        out.append(text);
+    }
+    return out;
 }
 
 void RmVpn::applyStatus(const QJsonObject &status)
@@ -256,5 +285,7 @@ void RmVpn::applyStatus(const QJsonObject &status)
     m_txBytes = static_cast<qlonglong>(status.value(QStringLiteral("tx_bytes")).toDouble());
     m_homeNetwork = status.value(QStringLiteral("home_network")).toBool();
     m_killSwitch = status.value(QStringLiteral("kill_switch")).toBool();
+    m_publicKeyQr = qrRows(status.value(QStringLiteral("public_key_qr")).toArray());
+    m_version = status.value(QStringLiteral("version")).toString();
     emit changed();
 }
