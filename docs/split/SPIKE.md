@@ -14,7 +14,8 @@ runs after `xovi/start`, and a reboot returns the tablet to stock. Never set it 
 
 ```sh
 DEV=root@10.11.99.1
-ssh $DEV 'grep ^IMG_VERSION= /etc/os-release'   # must print IMG_VERSION="3.29.1.0", otherwise STOP
+# must print IMG_VERSION="3.29.1.0", otherwise STOP
+ssh $DEV 'grep ^IMG_VERSION= /etc/os-release'
 ```
 
 **Licence.** Decided by the maintainer for this task: the **GPL-2.0 path**. The plugin builds on ingatellent's
@@ -30,7 +31,8 @@ free space (compare with `ssh $DEV 'du -sh /home/root/.local/share/remarkable/xo
 
 ```sh
 mkdir -p rm-backup && scp -O -r $DEV:/home/root/.local/share/remarkable/xochitl rm-backup/
-ls rm-backup/xochitl | head   # must list .metadata, .content and .pdf files; if empty, STOP
+# must list .metadata, .content and .pdf files; if empty, STOP
+ls rm-backup/xochitl | head
 ```
 
 The legacy protocol (`-O`) works on images without an SFTP server. Keep the backup until the spike is over and the
@@ -69,7 +71,8 @@ ssh $DEV 'ls -l /home/root/xovi/extensions.d /home/root/xovi/exthome/qt-resource
   ```sh
   scp -O xovi-pin/xovi-aarch64.tar.gz $DEV:/home/root/
   ssh $DEV 'tar -xzf /home/root/xovi-aarch64.tar.gz -C /home/root && rm /home/root/xovi-aarch64.tar.gz'
-  ssh -t $DEV 'xovi/rebuild_hashtable'   # needs the device password; run again after every firmware update
+  # needs the device password; run again after every firmware update
+  ssh -t $DEV 'xovi/rebuild_hashtable'
   ```
 - **Installed:** the two hashes must equal the pinned values above. **On any mismatch, STOP.** Report the hashes. Do
   not mix versions: ask for the pin to be updated, or remove xovi and reinstall it from the pinned bundle after
@@ -126,7 +129,8 @@ d6fd1802a66e5752e2623a72a45fb00085b7d6bcb7577d3e73f84e80ce8c2718  splitView.qmd
 d783f2a5f1ef9ac126ed1558ab9fa0bc309208b915509600edf76f19d7e412f5  ingatellentHelpers.qmd
 81bcd4aa3c4020d610daf44a3d4cd412277c04c1ca13b177d4893e5d4a16775a  ingatellentResources.rcc
 EOF
-sha256sum -c SHA256SUMS   # every line must say OK, otherwise STOP
+# every line must say OK, otherwise STOP
+sha256sum -c SHA256SUMS
 ```
 
 Remove the AppLoad lines: line 71 (`~{appLoadRequiredProperties}~`, which uses a slot) and everything from line 417
@@ -134,10 +138,13 @@ Remove the AppLoad lines: line 71 (`~{appLoadRequiredProperties}~`, which uses a
 the `SLOT appLoadRequiredProperties` it fills). The `sed` only deletes after you have checked the line text:
 
 ```sh
-sed -n '71p;417p' splitView.qmd   # must print the two lines named above, otherwise STOP and report it
-sed -i -e '417,$d' -e '71d' splitView.qmd
-grep -n -i apploa splitView.qmd   # must print nothing
-wc -l splitView.qmd               # 415 lines
+# must print the two lines named above, otherwise STOP and report it
+sed -n '71p;417p' splitView.qmd
+sed -e '417,$d' -e '71d' splitView.qmd > splitView.qmd.new && mv splitView.qmd.new splitView.qmd
+# must print nothing
+grep -n -i apploa splitView.qmd
+# 415 lines
+wc -l splitView.qmd
 cd ..
 ```
 
