@@ -275,3 +275,36 @@ Paste into the S3 task or a PR:
   Also remove WireGuard details if the VPN was loaded: base64 keys (`grep -Ein '[A-Za-z0-9+/]{42,43}='`), the endpoint host name
   and the tunnel addresses. A regex does not reliably catch serial numbers, SSIDs or hostnames: read the log yourself for those too
 - the go/no-go verdict
+
+## 8. Results (run on 2026-12-10, Paper Pro, firmware 3.29.1.0)
+
+xovi `v19-23052026` with `ingatellent/xovi-qmd-extensions` 3.29 at the pinned commit, tethered start, no other patches
+loaded. The numbers (latency frames, free memory) were not reported, only pass or fail.
+
+| # | Test | Result | Notes |
+|---|---|---|---|
+| 1 | Pen latency, single view | pass | |
+| 2 | Pen latency, left or top pane | pass | |
+| 3 | Pen latency, right or bottom pane | pass | |
+| 4 | Strokes land in the correct document after closing split view | pass | |
+| 5 | Strokes correct after sync to another client | **not tested** | Carried to S13 |
+| 6 | Refresh flashing on a page turn, each pane | pass | |
+| 7 | Both orientations | pass | |
+| 8 | Toolbar in each pane, both orientations | pass | Each pane has its own toolbar and pen state; the second one is easy to miss |
+| 9 | 200+ page PDF plus notebook, 30 minutes, metrics | **not tested** | Crash and free-memory rules unverified; carried to S13 |
+| 10 | Strokes correct after reboot | **not tested** | Carried to S13 |
+| 11 | VPN coexistence (§4a) | **not tested** | The VPN was moved aside and not put back, so nothing was learned about a clash |
+
+Findings:
+
+- **Verdict: provisional GO.** None of the §6 rules was hit in the rows that were run. Rows 5, 9 and 10 cover the sync,
+  crash/memory and reboot rules, so they stay open. They are acceptance rows in S13.
+- **Trap:** the AppLoad lines were left in `splitView.qmd` once. xochitl then failed to start with `Cannot assign to
+  non-existent property "apploadWindowParent"` and the tablet fell back to stock without the Split control. Check
+  `grep -c -i apploa splitView.qmd` on the tablet before `xovi/start`.
+- `._*` files (from macOS copies) in the patch directory make qmldiff log "stream did not contain valid UTF-8". Harmless,
+  but remove them.
+- The journal showed `ReferenceError: Values is not defined` at `Toolbar.qml:67` and `:352` while the toolbar worked.
+  Input for the design task S4 and the toolbar task S7.
+- Input for S4/S7: the second pane's own toolbar is easy to miss, so an active-pane indicator would help.
+
