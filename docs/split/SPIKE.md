@@ -82,18 +82,19 @@ ssh $DEV 'ls -l /home/root/xovi/extensions.d /home/root/xovi/exthome/qt-resource
 ssh $DEV 'sha256sum /home/root/xovi/xovi.so /home/root/xovi/extensions.d/qt-resource-rebuilder.so'
 ```
 
-**Nothing else may load during the spike, except the VPN plugin.** Other extensions would skew latency, memory and
-stability, and a leftover `.qmd` can break or mask the split patch (a failing patch rolls back the other patches to the
-same file). The VPN stays loaded on purpose (maintainer's choice), so the spike also shows whether the two coexist.
-Note "VPN loaded" in the results. Move aside every extension except `qt-resource-rebuilder.so` and `rm-vpn.so`, and
-every `.qmd`/`.rcc` in the patch directory except `rm-vpn-*.qmd`, into a directory on the tablet (these are small
-files, not documents). Restore them in §5.
+**Nothing else may load during the spike.** Other extensions would skew latency, memory and stability, and a leftover
+`.qmd` can break or mask the split patch (a failing patch rolls back the other patches to the same file). Move aside
+every extension except qt-resource-rebuilder, and every `.qmd`/`.rcc` already in the patch directory, into a
+directory on the tablet (these are small files, not documents). Restore them in §5.
 
 ```sh
 ssh $DEV 'mkdir -p /home/root/xovi/spike-aside/extensions.d /home/root/xovi/spike-aside/patches'
-ssh $DEV 'cd /home/root/xovi/extensions.d && for f in *; do case "$f" in qt-resource-rebuilder.so|rm-vpn.so) ;; *) mv "$f" ../spike-aside/extensions.d/;; esac; done'
-ssh $DEV 'cd /home/root/xovi/exthome/qt-resource-rebuilder && for f in *.qmd *.rcc; do case "$f" in rm-vpn-*.qmd) ;; *) [ -e "$f" ] && mv "$f" /home/root/xovi/spike-aside/patches/;; esac; done; ls /home/root/xovi/spike-aside/*'
+ssh $DEV 'cd /home/root/xovi/extensions.d && for f in *; do [ "$f" = qt-resource-rebuilder.so ] || mv "$f" ../spike-aside/extensions.d/; done'
+ssh $DEV 'cd /home/root/xovi/exthome/qt-resource-rebuilder && for f in *.qmd *.rcc; do [ -e "$f" ] && mv "$f" /home/root/xovi/spike-aside/patches/; done; ls /home/root/xovi/spike-aside/*'
 ```
+
+The VPN plugin is moved aside too. It gets its own short coexistence pass in §4a, so a VPN clash can never be mistaken
+for a split result.
 
 Start xovi **by hand** (tethered). This restarts xochitl with the patches loaded; stock again after a reboot:
 
@@ -221,6 +222,30 @@ After the reboot the tablet starts stock: xovi is not started. **xovi itself sta
 else needs it. If something is wrong, the same commands work over USB SSH at `10.11.99.1`. Check that both test
 documents open. Delete the PC backup only when you are sure.
 
+## 4a. Coexistence pass with the VPN (after the table is complete)
+
+Maintainer's choice: also check that the split patch and the VPN plugin load together. Both add a toggle to the quick
+settings, so a clash is possible. Do this only after §4 is filled in, and **never use it for the go/no-go**: a result
+that was hit with the VPN loaded does not count until it is repeated without it. Put the VPN's files back (names from
+the repo: `rm-vpn.so`, `rm-vpn-<version>.qmd`; the manifest in [XOVI-DEVICE.md](../vpn/XOVI-DEVICE.md) is the source if
+they ever change) and confirm they are in place before you write "VPN loaded":
+
+```sh
+ssh $DEV 'mv /home/root/xovi/spike-aside/extensions.d/rm-vpn.so /home/root/xovi/extensions.d/'
+ssh $DEV 'cd /home/root/xovi/spike-aside/patches && mv rm-vpn* /home/root/xovi/exthome/qt-resource-rebuilder/'
+ssh $DEV 'ls /home/root/xovi/extensions.d /home/root/xovi/exthome/qt-resource-rebuilder'
+ssh $DEV 'find /home/root/.cache -type d -name qmlcache -prune -exec rm -rf {} +'
+ssh $DEV 'cd /home/root && xovi/start'
+```
+
+If the VPN shipped other files (for example a `.rcc` or `.svg`; the §2 listing before the move shows them), move those
+back too. The `ls` must show `rm-vpn.so`, `rm-vpn-*.qmd`, any VPN `.rcc` file you saw in the §2 listing, and `splitView.qmd`. If a
+VPN file is missing, STOP and report it. Then fill in this row, with the VPN connected and again with it off:
+
+| # | Test | Result | Notes |
+|---|---|---|---|
+| 11 | VPN loaded: yes/no, connected: yes/no. Split toggle **and** VPN toggle both present in the quick settings, VPN toggle works and the tunnel stays up with split view open, two documents open for 5 minutes without a crash | | If a toggle is missing, a patch to the same file was rolled back: report which |
+
 ## 6. Go/no-go
 
 Go: none of the rules below is hit. Hitting **any one** is a **no-go**:
@@ -232,7 +257,7 @@ Go: none of the rules below is hit. Hitting **any one** is a **no-go**:
 - free system memory falls below 10% of the total during the session
 - a page turn in one pane triggers a full-screen flash every time
 
-On a no-go, or if an official split view has shipped meanwhile (check the
+Only §4 counts. Row 11 (§4a) is a finding for the design task, not a rule. On a no-go, or if an official split view has shipped meanwhile (check the
 [beta notes](https://support.remarkable.com/s/article/Overview-of-beta-software-releases) and the release notes), the
 later split tasks are skipped. Problems that look fixable (flashing in one pane, a wrong toolbar) are listed as
 inputs for the design task S4.
@@ -241,11 +266,12 @@ inputs for the design task S4.
 
 Paste into the S3 task or a PR:
 
-- the filled results table, with the removed AppLoad line numbers
+- the filled results table (including row 11 of §4a), with the removed AppLoad line numbers
 - `split-metrics.csv` or a summary (lowest free memory %, peak RSS, `rc`)
 - the hash output of §2 and §3 and the version output of §0
 - crash logs (`journalctl -u xochitl`), **after removing** anything that looks like an address, name or serial: MAC
   addresses, IPs, SSIDs, hostnames. Check with
   `grep -Ein '([0-9a-f]{2}:){5}[0-9a-f]{2}|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|([0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}'`.
-  A regex does not reliably catch serial numbers, SSIDs or hostnames: read the log yourself for those too
+  Also remove WireGuard details if the VPN was loaded: base64 keys (`grep -Ein '[A-Za-z0-9+/]{42,43}='`), the endpoint host name
+  and the tunnel addresses. A regex does not reliably catch serial numbers, SSIDs or hostnames: read the log yourself for those too
 - the go/no-go verdict
