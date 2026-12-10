@@ -64,12 +64,15 @@ showed `ReferenceError: Values is not defined` at `Toolbar.qml:67` and `:352`, w
 second toolbar's context. S7 restores the tool-count update for both panes, fixes the import, and checks the count in
 both orientations.
 
-**Enter.** A "Split view" toggle in the swipe-down quick settings (upstream's), plus "Open in split view" in a
-document's menu. Split view **always starts off** after xochitl starts: the on/off state is not persisted, so a restart
-or crash never comes back into a half-loaded split.
+**Enter.** A "Split view" toggle in the swipe-down quick settings (upstream's). "Open in split view" in a document's
+menu moves to S7, because it needs hashes of xochitl's document menu. Split view **always starts off** after xochitl
+starts: the on/off state is not persisted, so a restart or crash never comes back into a half-loaded split.
+
+Until the swap and presets task makes the layout per orientation, a long press on the toggle swaps the layout in both
+orientations.
 
 **Exit.** Toggle off, or close the second pane's document. The second document is closed through the stock close path
-(which saves), then the Loader is released.
+(which saves). The Loader component stays: the navigator sets it only once, so it is not released on exit.
 
 **Fallback to single view.** If the second view's Loader reports an error, or the document fails to open, split view
 switches off and the first pane stays as it was. If the patch itself fails to apply, qmldiff rolls back and xochitl
@@ -116,8 +119,10 @@ and are not trashed. Anything else is dropped quietly: no error and no crash (S9
 ## 7. Firmware gating
 
 - One folder per exact build: `apps/split/qmd/<version>/`, first `apps/split/qmd/3.29.1.0/`.
-- Every patch file is wrapped in an anchored `IF VERSION MATCHES "^3\.29\.1\.0$"`. A prefix such as `3.29` is never
-  used: qmd hashes can change between point releases, and a failing patch rolls back every other patch to the same file.
+- The gate is the entry file: `zz_rmsplit.qmd` starts with the exact line `VERSION 3.29.1.0`. The files it `LOAD`s
+  (`rmsplit/`, which qt-resource-rebuilder does not scan) inherit it. The pinned qmldiff (`25681c3`) has no
+  `IF VERSION MATCHES`, so there is no regex gate. A prefix such as `3.29` is never used: qmd hashes can change between
+  point releases, and a failing patch rolls back every other patch to the same file.
 - `install.sh` reads `IMG_VERSION` from `/etc/os-release` and needs an **exact** folder name match (`grep -Fx`, no
   regex). Any other build: it refuses and copies nothing.
 - A new build gets a new folder only after the patch is tested on it, and after the release and beta notes show no
@@ -228,6 +233,6 @@ apps/split/
 | Swap | Swap positions, not documents |
 | Divider | Presets 50/50 and 60/40 (40/60 by swap), one per orientation, no dragging |
 | Storage | QML Settings in `/home/root/.local/share/rm-plugins/split/split.conf`. Never document metadata. |
-| Gating | `apps/split/qmd/<version>/`, anchored `IF VERSION MATCHES`, exact match in `install.sh` |
+| Gating | `apps/split/qmd/<version>/`; entry file starts with exact `VERSION <version>`, its `LOAD`ed files inherit it; exact match in `install.sh` |
 | Install | Tethered, backup to the PC, manifest-based uninstall |
 | Licence | GPL-2.0-only for `apps/split/` (2026-12-08). Rest of the repo MIT. |

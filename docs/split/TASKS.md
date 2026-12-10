@@ -63,15 +63,16 @@ On no-go, or if official split view has shipped in the meantime, the later tasks
 - the tethered install, recovery and attribution (NOTICE), and licence compatibility (see Decisions)
 
 **S5 qmd check.** CI builds qmldiff at the commit bundled in the qt-resource-rebuilder release pinned in `SPIKE.md`,
-so CI and the tablet understand the same syntax (including `IF VERSION MATCHES`). It parses every `.qmd` under
+so CI and the tablet understand the same syntax (including the exact `VERSION` line of each entry file). It parses every `.qmd` under
 `apps/*/qmd/`. A failing patch on the tablet rolls back every other patch to the same file, so broken patches must
 not ship. This is a syntax check only: whether the hashes match xochitl's QML is verified **on the device** (S3,
 S13), because the hashtab is generated there.
 
 **S6 Base patch.** Two panes: left/right in landscape, top/bottom in portrait. Each pane navigates and zooms
 independently, and you can write in both. Entering and leaving split view goes through the normal UI. Sizes are
-derived from the screen instead of a hard-coded `1620`. The patch is wrapped in
-`IF VERSION MATCHES "^3\.29\.1\.0$"`. xochitl's own QML is never committed, only hashed `.qmd` patches.
+derived from the screen instead of a hard-coded `1620`. The entry file `zz_rmsplit.qmd` starts with the exact line
+`VERSION 3.29.1.0`, and the files it `LOAD`s (`rmsplit/`, which qt-resource-rebuilder does not scan) inherit it. xochitl's
+own QML is never committed, only hashed `.qmd` patches.
 
 **S7–S10 Features.** S7 is a visible active-pane indicator, with the toolbar matching the active pane. S8 is swap,
 without losing page, zoom or strokes, and divider presets per orientation. S9 is pair presets keyed by document ID,
@@ -100,7 +101,7 @@ go in this file. Each failed row becomes a new fix task.
 | Persistence | Tethered: xovi is never set up to start on boot | Upstream warns that auto-start can boot-loop encrypted tablets. After a reboot or update the tablet is stock again. |
 | Device work | Done by the maintainer (S3, S13) | Agents can't reach the tablet |
 | Official feature | Before each firmware port, check the release and beta notes. Stop if split view has shipped. | Avoids work the official feature makes pointless |
-| Firmware support | One patch folder per exact build (for example `3.29.1.0`), gated with an anchored `IF VERSION MATCHES "^3\.29\.1\.0$"`. `install.sh` uses the same exact match. | qmd hashes can change between point releases. An untested build must load nothing rather than fail and roll back other patches. |
+| Firmware support | One patch folder per exact build (for example `3.29.1.0`), gated by an entry file that starts with the exact `VERSION 3.29.1.0` line, and whose `LOAD`ed files inherit it (the pinned qmldiff `25681c3` has no `IF VERSION MATCHES`). `install.sh` uses the same exact match. | qmd hashes can change between point releases. An untested build must load nothing rather than fail and roll back other patches. |
 | Toolchain versions | xovi and qt-resource-rebuilder pinned to release versions in `SPIKE.md` (rm-xovi-extensions `v19-23052026`, qmldiff commit `25681c3`). CI uses the same qmldiff. | qmd syntax support and hash behaviour depend on these versions |
 | **Spike result** | **Provisional GO** (2026-12-10, Paper Pro 3.29.1.0). Latency, strokes after close, flashing, both orientations and toolbars passed. Sync, the 30-minute run and the reboot test were not run; they move to S13. | No no-go rule was hit. The untested rows could still overturn this, so S13 must run them. Details and findings: `SPIKE.md` §8. |
 | **Licence** | **GPL-2.0** for the split plugin, reusing ingatellent's code. Decided by the maintainer on 2026-12-08: the plugin is free, personal and not sold, so the stricter licence costs nothing. The MIT-only port (about 1–2 extra weeks) is dropped. | ingatellent's repo ships the GPL-2.0 text with no "or later" statement, so treat it as GPL-2.0-only until confirmed. Checked against the MIT parts of the repo and against loading through xovi (LGPL-3.0) in [DESIGN.md](DESIGN.md) §10. |
