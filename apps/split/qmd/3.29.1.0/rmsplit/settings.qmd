@@ -8,6 +8,9 @@ AFFECT [[1658694193319203921]]
         LOCATE AFTER ALL
         INSERT {
             property ~&6503679477&~ rmSplitActive: ~&214625660372&~
+            // Active pane (DESIGN §4): true when the second pane last got pen or touch input. Read by the indicator,
+            // the toolbars and the open path, so they cannot disagree.
+            property ~&6503679477&~ rmSplitSecondActive: ~&214625660372&~
             property ~&7712198086779994&~ rmSplitSettings: rmSplitSettings
             ~&7712198086779994&~ {
                 ~&5972374&~: rmSplitSettings

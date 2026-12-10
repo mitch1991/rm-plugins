@@ -48,24 +48,34 @@ so is its settings category (§6), so it never clashes with ingatellent's own pa
 ## 4. Focus, toolbar, enter and exit
 
 **Active pane.** The active pane is the one that last got pen or touch input. `currentDocumentView` follows it, so the
-toolbar, menus and sleep screen act on that pane.
+toolbar, menus and sleep screen act on that pane. The state is one flag, `Values.rmSplitSecondActive`. Touch sets it
+through each pane's `MouseArea` (which also moves keyboard focus to the pane). Pen sets it through a `PointHandler`
+for the stylus: it takes only a passive grab, so the stroke still goes to the canvas. The indicator, both toolbars
+and the open path read the same flag, so they cannot disagree.
 
 **Indicator.** A 4 px black bar along the active pane's edge next to the divider. It is only repainted when focus
 changes, and only that strip is redrawn. The divider never moves for it, so there is no full-screen refresh. The spike
-showed that the second pane's toolbar is easy to miss (SPIKE §8), so the indicator is S7's first deliverable.
+showed that the second pane's toolbar is easy to miss (SPIKE §8), so the indicator is S7's first deliverable. The bar
+covers 4 px of the active pane's content at the divider. It is hidden in single view.
 
 **Tool state is per pane.** Each stock view keeps its own tool, colour and thickness (seen in the spike). We keep that
 and do not patch tool state: sharing would mean patching stock pen code, and a different pen per pane is useful (for
-example a highlighter on the PDF and a pen in the notebook). The indicator makes it visible which state applies.
+example a highlighter on the PDF and a pen in the notebook). The indicator makes it visible which state applies. A
+tool picked in a pane's toolbar applies to that pane only. The S7 device checklist confirms this.
 
 **Toolbar ([issue #15](https://github.com/ingatellent/xovi-qmd-extensions/issues/15)).** Upstream left
-`updateToolbarTools` commented out, so a pane's toolbar can show the wrong number of tools. The spike journal also
-showed `ReferenceError: Values is not defined` at `Toolbar.qml:67` and `:352`, which points to a missing import in the
-second toolbar's context. S7 restores the tool-count update for both panes, fixes the import, and checks the count in
-both orientations.
+`updateToolbarTools` commented out, so a pane's toolbar can show the wrong number of tools. Cause: both toolbars share
+one `toolbarProvider`, and `updateToolbarTools(showableToolsCount)` sets one tool count for both. Each toolbar computes
+its own `showableToolsCount` from its size and position. When the two differ, the last caller wins (upstream). In S6,
+only the first pane ever called it. S7: only the **active** pane's toolbar calls it, at start, when its count changes,
+and again each time it becomes active. The active pane's toolbar is always right. The other pane's toolbar may show
+the active pane's count until it is used, because the provider cannot hold two counts without patching stock C++.
+`Values is not defined` (`Toolbar.qml:67` and `:352` in the spike journal): `Toolbar.qml` does not import `common`,
+which defines `Values`. Upstream gets that import only from its sticker patches. S7 adds the import to our toolbar patch.
 
 **Enter.** A "Split view" toggle in the swipe-down quick settings (upstream's). "Open in split view" in a document's
-menu moves to S7, because it needs hashes of xochitl's document menu. Split view **always starts off** after xochitl
+menu moves to S7b. No upstream patch uses xochitl's document context menu (checked: ingatellent, rmitchellscott,
+rmpp-split-doc), so its names must first be checked on the device (`qmldiff hash-string` on names verified there). Split view **always starts off** after xochitl
 starts: the on/off state is not persisted, so a restart or crash never comes back into a half-loaded split.
 
 Until S8 makes the layout per orientation, a long press on the toggle swaps the layout in both orientations (an S6
@@ -171,8 +181,9 @@ and are not trashed. Anything else is dropped quietly: no error and no crash (S9
 | Sync, 30-minute run with metrics, reboot not tested | Acceptance rows in S13. A no-go there stops the plugin. |
 | AppLoad lines left in: xochitl failed to start (`apploadWindowParent`) | AppLoad removed in S6. `install.sh` refuses AppLoad (§8). S5 can add the same check. |
 | `._*` files make qmldiff log invalid UTF-8 | `install.sh` removes them before copying |
-| `ReferenceError: Values is not defined` in `Toolbar.qml` | S7 (§4) |
+| `ReferenceError: Values is not defined` in `Toolbar.qml` | `common` import in the toolbar patch, S7 (§4) |
 | Second pane's toolbar easy to miss | Active-pane indicator, S7 (§4) |
+| Wrong number of tools (issue #15) | Only the active pane's toolbar sets the count, S7 (§4) |
 | VPN coexistence not tested | Risk (§12). Both patch quick settings. Test in S13. |
 
 ## 10. Licence
@@ -239,6 +250,7 @@ apps/split/
 | Panes | Two: a second stock document view plus a navigator |
 | Current document | Rerouted through `currentDocumentView` |
 | Tool state | Per pane, made visible by the active-pane indicator |
+| Tool count | Set by the active pane's toolbar only (issue #15) |
 | Split on/off | Not persisted. Always single view after a restart. |
 | Swap | Swap positions, not documents |
 | Divider | Presets 50/50 and 60/40 (40/60 by swap), one per orientation, no dragging |
