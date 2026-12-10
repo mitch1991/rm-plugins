@@ -51,12 +51,17 @@ so is its settings category (§6), so it never clashes with ingatellent's own pa
 toolbar, menus and sleep screen act on that pane. The state is one flag, `Values.rmSplitSecondActive`. Touch sets it
 through each pane's `MouseArea` (which also moves keyboard focus to the pane). Pen sets it through a `PointHandler`
 for the stylus: it takes only a passive grab, so the stroke still goes to the canvas. The indicator, both toolbars
-and the open path read the same flag, so they cannot disagree.
+and the open path read the same flag, so they cannot disagree. The flag goes back to the first pane when split turns
+off and when the second document is closed (the navigator shows again), so `currentDocumentView` never points at an
+empty pane.
 
 **Indicator.** A 4 px black bar along the active pane's edge next to the divider. It is only repainted when focus
 changes, and only that strip is redrawn. The divider never moves for it, so there is no full-screen refresh. The spike
 showed that the second pane's toolbar is easy to miss (SPIKE §8), so the indicator is S7's first deliverable. The bar
-covers 4 px of the active pane's content at the divider. It is hidden in single view.
+covers 4 px of the active pane's content at the divider. It is hidden in single view, and on the first pane while that
+pane is full size (navigator without a split document). It is drawn above the pane, so it can cover 4 px of a toolbar
+docked on the divider edge: the toolbar lives inside the stock view, and putting the bar under it would mean patching
+the stock view.
 
 **Tool state is per pane.** Each stock view keeps its own tool, colour and thickness (seen in the spike). We keep that
 and do not patch tool state: sharing would mean patching stock pen code, and a different pen per pane is useful (for
@@ -67,9 +72,10 @@ tool picked in a pane's toolbar applies to that pane only. The S7 device checkli
 `updateToolbarTools` commented out, so a pane's toolbar can show the wrong number of tools. Cause: both toolbars share
 one `toolbarProvider`, and `updateToolbarTools(showableToolsCount)` sets one tool count for both. Each toolbar computes
 its own `showableToolsCount` from its size and position. When the two differ, the last caller wins (upstream). In S6,
-only the first pane ever called it. S7: only the **active** pane's toolbar calls it, at start, when its count changes,
-and again each time it becomes active. The active pane's toolbar is always right. The other pane's toolbar may show
-the active pane's count until it is used, because the provider cannot hold two counts without patching stock C++.
+only the first pane ever called it. S7: each toolbar stores its own count in `Values`. While split is on, the
+provider gets the **smaller** of the two, so neither toolbar overflows; the larger one shows a small gap. The value
+does not depend on focus, so a focus switch never re-lays out the toolbars (only the indicator strip is redrawn).
+Single view uses the first pane's own count. One count per toolbar would need stock C++ changes.
 `Values is not defined` (`Toolbar.qml:67` and `:352` in the spike journal): `Toolbar.qml` does not import `common`,
 which defines `Values`. Upstream gets that import only from its sticker patches. S7 adds the import to our toolbar patch.
 
@@ -240,6 +246,9 @@ apps/split/
 - **Second view left active:** a Loader that stays active after exit keeps a second DocumentView in memory and may
   still receive input. Mitigation: exit sets `active: false` (§4); the S6 device checklist checks memory after exit.
 - **Official split view** may ship and make this pointless. Mitigation: check release and beta notes before every port.
+- **Pen focus:** the stylus `PointHandler` (§4) assumes xochitl delivers pen input through Qt Quick. If the device
+  shows strokes landing in a pane that does not become active, S7 fails. Fallback: set the flag from a stroke signal
+  of the stock canvas, with its name verified on the device first.
 - **Licence:** if ingatellent's code turns out to have other terms, §10 is revisited before release.
 - **Settings file path** may not be settable (§6 fallback).
 
