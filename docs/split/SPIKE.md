@@ -79,15 +79,17 @@ ssh $DEV 'ls -l /home/root/xovi/extensions.d /home/root/xovi/exthome/qt-resource
 ssh $DEV 'sha256sum /home/root/xovi/xovi.so /home/root/xovi/extensions.d/qt-resource-rebuilder.so'
 ```
 
-**Nothing else may load during the spike.** Other extensions would skew latency, memory and stability, and a leftover
-`.qmd` can break or mask the split patch (a failing patch rolls back the other patches to the same file). Move aside
-every extension except qt-resource-rebuilder, and every `.qmd`/`.rcc` already in the patch directory, into a
-directory on the tablet (these are small files, not documents). Restore them in §5.
+**Nothing else may load during the spike, except the VPN plugin.** Other extensions would skew latency, memory and
+stability, and a leftover `.qmd` can break or mask the split patch (a failing patch rolls back the other patches to the
+same file). The VPN stays loaded on purpose (maintainer's choice), so the spike also shows whether the two coexist.
+Note "VPN loaded" in the results. Move aside every extension except `qt-resource-rebuilder.so` and `rm-vpn.so`, and
+every `.qmd`/`.rcc` in the patch directory except `rm-vpn-*.qmd`, into a directory on the tablet (these are small
+files, not documents). Restore them in §5.
 
 ```sh
 ssh $DEV 'mkdir -p /home/root/xovi/spike-aside/extensions.d /home/root/xovi/spike-aside/patches'
-ssh $DEV 'cd /home/root/xovi/extensions.d && for f in *; do [ "$f" = qt-resource-rebuilder.so ] || mv "$f" ../spike-aside/extensions.d/; done'
-ssh $DEV 'cd /home/root/xovi/exthome/qt-resource-rebuilder && for f in *.qmd *.rcc; do [ -e "$f" ] && mv "$f" /home/root/xovi/spike-aside/patches/; done; ls /home/root/xovi/spike-aside/*'
+ssh $DEV 'cd /home/root/xovi/extensions.d && for f in *; do case "$f" in qt-resource-rebuilder.so|rm-vpn.so) ;; *) mv "$f" ../spike-aside/extensions.d/;; esac; done'
+ssh $DEV 'cd /home/root/xovi/exthome/qt-resource-rebuilder && for f in *.qmd *.rcc; do case "$f" in rm-vpn-*.qmd) ;; *) [ -e "$f" ] && mv "$f" /home/root/xovi/spike-aside/patches/;; esac; done; ls /home/root/xovi/spike-aside/*'
 ```
 
 Start xovi **by hand** (tethered). This restarts xochitl with the patches loaded; stock again after a reboot:
