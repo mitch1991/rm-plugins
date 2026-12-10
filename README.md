@@ -13,7 +13,7 @@ Plugins and system extensions for the **reMarkable Paper Pro**, built and mainta
 | Plugin | What it does | Status |
 |---|---|---|
 | [`vpn`](docs/vpn/DESIGN.md) | WireGuard client. Routes all tablet traffic through a WireGuard server. Toggle in the swipe-down quick settings, configuration in its own Settings tab. | Design, Phase 0 next |
-| [`split`](docs/split/FEASIBILITY.md) | Split view: two documents side by side, each one readable and annotatable. | Feasibility done, spike kit ready, device spike next |
+| [`split`](docs/split/DESIGN.md) | Split view: two documents side by side, each one readable and annotatable. | Design, device spike provisional GO (sync, 30-minute and reboot rows open), base patch next |
 
 More plugins will be added as separate folders under `apps/`, sharing code from `crates/`.
 
@@ -44,6 +44,7 @@ rm-plugins/
 │  ├─ vpn/DESIGN.md           # VPN plugin design
 │  ├─ vpn/TASKS.md            # VPN plugin task plan (one PR per task)
 │  ├─ split/FEASIBILITY.md    # split view feasibility report
+│  ├─ split/DESIGN.md         # split view design
 │  ├─ split/TASKS.md          # split view task plan
 │  └─ split/SPIKE.md          # split view device spike checklist
 └─ .github/workflows/         # CI: build, per-firmware kernel modules, releases
@@ -62,5 +63,7 @@ rm-plugins/
 
 To be decided (GPL-compatible licensing is likely, since kernel modules are built from GPL-2.0 sources).
 
-The `split` plugin is decided: GPL-2.0, because it builds on ingatellent's GPL-2.0 patch (see
-[docs/split/TASKS.md](docs/split/TASKS.md)). Design task S4 reconciles this with the project-wide licence.
+The [`LICENSE`](LICENSE) file is MIT today. The `split` plugin is **GPL-2.0-only**, because it builds on
+ingatellent's GPL-2.0 patch: `apps/split/` carries its own `LICENSE` and `NOTICE`, and its GPL code never moves into
+the other folders. The compatibility check (MIT parts, xovi under LGPL-3.0) is in
+[docs/split/DESIGN.md](docs/split/DESIGN.md#10-licence).

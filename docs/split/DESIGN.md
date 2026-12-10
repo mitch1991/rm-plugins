@@ -1,0 +1,233 @@
+# Split view plugin: design (v1)
+
+Status: **design (S4), base patch next.** Spike verdict: provisional GO ([SPIKE.md](SPIKE.md) §8). Plan:
+[TASKS.md](TASKS.md). Research: [FEASIBILITY.md](FEASIBILITY.md).
+Target: reMarkable Paper Pro (`ferrari`, aarch64), software **3.29.1.0** only.
+
+## 1. Goal
+
+Two documents side by side on the Paper Pro, each one readable and annotatable, that:
+
+- opens from the normal UI and always falls back to single view if anything fails;
+- shows which pane is active, with a correct toolbar in each pane;
+- can swap the panes and switch the divider between 50/50 and 60/40;
+- remembers document pairs and companion notebooks without touching the documents;
+- installs tethered, loads nothing on an untested build, and uninstalls back to stock.
+
+**Non-goals:**
+
+- More than two panes.
+- Third-party apps (no AppLoad, no launcher).
+- Changes to the reMarkable desktop or mobile apps, or to sync.
+- Redistributing reMarkable binaries, QML or assets. The repo ships only `.qmd` diffs with hashed identifiers.
+- Other devices or builds than the ones in §7.
+
+## 2. Starting point
+
+The base is [ingatellent/xovi-qmd-extensions](https://github.com/ingatellent/xovi-qmd-extensions) `3.29/splitView.qmd`
+at commit `d8d50987c5b3263d82f6386ed475d3bfa5a87909`, without its AppLoad lines (decision in [TASKS.md](TASKS.md)). It
+passed the spike for latency, strokes after close, flashing, both orientations and toolbars. Our copy is renamed, and
+so is its settings category (§6), so it never clashes with ingatellent's own patches if a user also runs those.
+
+## 3. Pane model
+
+- **Two stock document views.** The first pane is xochitl's own document view. The second pane is a second instance of
+  the same stock component, created by a Loader (`SplitDocumentView` upstream). Rendering, inking, fast-ink and saving
+  all run through stock code. Nothing is drawn by hand.
+- **Navigator.** Until a document is chosen for the second pane, it shows a document picker: the stock library view
+  in a "pick for split" mode. Opening a document from it sets `openInSplitView` and opens the document through
+  xochitl's normal open path.
+- **Rerouting the "current document".** xochitl assumes one open document. Upstream adds `currentDocumentView`, which
+  is the split view when `openInSplitView` and split view are on, and otherwise the stock view. It replaces the stock
+  references that matter (open, close, toolbar, sleep screen) with it. We keep that mechanism. Every new place that
+  reads the stock view directly is a bug. S6 lists the replaced references in the patch header.
+- **Sizes come from the screen.** Pane sizes are computed from the window width and height and the divider ratio. No
+  hard-coded `1620` or `1000` (FEASIBILITY Q3).
+- **Layout.** Landscape: left/right. Portrait: top/bottom. Each pane navigates and zooms on its own.
+
+## 4. Focus, toolbar, enter and exit
+
+**Active pane.** The active pane is the one that last got pen or touch input. `currentDocumentView` follows it, so the
+toolbar, menus and sleep screen act on that pane.
+
+**Indicator.** A 4 px black bar along the active pane's edge next to the divider. It is only repainted when focus
+changes, and only that strip is redrawn. The divider never moves for it, so there is no full-screen refresh. The spike
+showed that the second pane's toolbar is easy to miss (SPIKE §8), so the indicator is S7's first deliverable.
+
+**Tool state is per pane.** Each stock view keeps its own tool, colour and thickness (seen in the spike). We keep that
+and do not patch tool state: sharing would mean patching stock pen code, and a different pen per pane is useful (for
+example a highlighter on the PDF and a pen in the notebook). The indicator makes it visible which state applies.
+
+**Toolbar ([issue #15](https://github.com/ingatellent/xovi-qmd-extensions/issues/15)).** Upstream left
+`updateToolbarTools` commented out, so a pane's toolbar can show the wrong number of tools. The spike journal also
+showed `ReferenceError: Values is not defined` at `Toolbar.qml:67` and `:352`, which points to a missing import in the
+second toolbar's context. S7 restores the tool-count update for both panes, fixes the import, and checks the count in
+both orientations.
+
+**Enter.** A "Split view" toggle in the swipe-down quick settings (upstream's), plus "Open in split view" in a
+document's menu. Split view **always starts off** after xochitl starts: the on/off state is not persisted, so a restart
+or crash never comes back into a half-loaded split.
+
+**Exit.** Toggle off, or close the second pane's document. The second document is closed through the stock close path
+(which saves), then the Loader is released.
+
+**Fallback to single view.** If the second view's Loader reports an error, or the document fails to open, split view
+switches off and the first pane stays as it was. If the patch itself fails to apply, qmldiff rolls back and xochitl
+starts stock.
+
+## 5. Swap and divider presets
+
+**Swap** exchanges the panes' **positions**, not their documents: a `swapped` flag flips the layout. Both documents
+stay open, so page, zoom and unsaved strokes cannot be lost. Reopening the documents in the other view was rejected:
+it means two saves and two opens per swap, plus restoring page and zoom by hand.
+
+**Divider presets:** 50/50 and 60/40, and 40/60 through swap. One ratio is stored per orientation (upstream already
+keeps `horizontalSplitQuotient` and `portraitSplitQuotient`). There is no free dragging: on e-ink it means many
+partial refreshes and no clear benefit.
+
+## 6. Storage
+
+Stored: divider ratio per orientation, "offer partner" setting, **pair presets** (pairs of document IDs) and
+**companion links** (document ID → notebook ID). IDs are the document UUIDs, never names.
+
+**Never written:** the user's documents, their `.metadata` or `.content` files, or anything else under
+`/home/root/.local/share/remarkable/xochitl`.
+
+**Choice: QML Settings, in our own file.** A Settings object owned by the patch, category `rmSplit`, with its file at
+`/home/root/.local/share/rm-plugins/split/split.conf`. Pairs and links are stored as one JSON string per key.
+
+| Option | Verdict |
+|---|---|
+| **QML Settings** | **Chosen.** Already used by upstream (its settings patch). Pure QML, so nothing native ships, no new dependency and no new attack surface. |
+| JSON file under `/home/root/rm-plugins/split/` | Rejected. QML cannot write files without a helper or `QML_XHR_ALLOW_FILE_WRITE`, which is not set in xochitl's environment. |
+| qt-command-executor or xovi-message-broker | Rejected. A native extension and a shell or IPC entry point just to store a few UUIDs. More to pin, validate and audit. |
+
+The file lives in the user-data directory, not the install directory, as in the VPN design
+([vpn/DESIGN.md](../vpn/DESIGN.md) §9). Then uninstall can remove every installed file and keep the user's pairs.
+`uninstall.sh --purge` also removes the data.
+
+**Device check (S9).** The Settings type must accept a file path (`location` in QtCore or `fileName` in
+Qt.labs.settings). If xochitl's Qt allows neither, we store the same keys under the `rmSplit` category of xochitl's
+default settings file. Stock ignores those keys, and the user guide documents them.
+
+**Input checks.** Each ID read back must match the UUID pattern. Each pair must reference documents that still exist
+and are not trashed. Anything else is dropped quietly: no error and no crash (S9, S10).
+
+## 7. Firmware gating
+
+- One folder per exact build: `apps/split/qmd/<version>/`, first `apps/split/qmd/3.29.1.0/`.
+- Every patch file is wrapped in an anchored `IF VERSION MATCHES "^3\.29\.1\.0$"`. A prefix such as `3.29` is never
+  used: qmd hashes can change between point releases, and a failing patch rolls back every other patch to the same file.
+- `install.sh` reads `IMG_VERSION` from `/etc/os-release` and needs an **exact** folder name match (`grep -Fx`, no
+  regex). Any other build: it refuses and copies nothing.
+- A new build gets a new folder only after the patch is tested on it, and after the release and beta notes show no
+  official split view.
+
+**Pinned toolchain** (from SPIKE §2; CI uses the same qmldiff):
+
+| Part | Pinned |
+|---|---|
+| Release bundle | [rm-xovi-extensions `v19-23052026`](https://github.com/asivery/rm-xovi-extensions/releases/tag/v19-23052026), `xovi-aarch64.tar.gz`, SHA-256 `32d64d1262ddc984e3235c7d0340a398fe6d5b3efa6a979865f5977b32630d27` |
+| xovi | `xovi/xovi.so`, SHA-256 `d4df820c25c634c511de11067279d8310fa4f656dc52bd4540db6beac4ffd446` |
+| qt-resource-rebuilder | `xovi/extensions.d/qt-resource-rebuilder.so`, SHA-256 `6726f561557406f36347e43fc2b44a88deef4fb273d2ece88f48f427dad8800f` |
+| qmldiff | commit `25681c3cc7addb93fdbb41ceac1f1bdce8b2625d` (submodule at the tag above) |
+
+`install.sh` checks the two `.so` hashes and refuses on a mismatch.
+
+## 8. Install, uninstall and recovery
+
+- **Tethered.** xovi runs only after `xovi/start`. Nothing creates a systemd unit or drop-in, or starts xovi on boot:
+  upstream warns that auto-start can boot-loop encrypted tablets. After a reboot or update, the tablet is stock.
+- **Backup off the tablet.** On first install, `install.sh` prints the `scp -O -r` command that copies
+  `/home/root/.local/share/remarkable/xochitl` to the PC and waits for confirmation. It never copies user data on the
+  tablet, because a copy there fills the user partition and is lost with it.
+- **Install** checks the exact version (§7) and the pinned hashes. It refuses any patch file that mentions AppLoad
+  (`grep -i apploa`, SPIKE §8 trap) and removes `._*` files. Then it copies the patches into
+  `xovi/exthome/qt-resource-rebuilder/`, writes a manifest, clears the qmlcache and runs `xovi/start`.
+- **Uninstall** removes only the files in the manifest, clears the qmlcache and asks for a reboot. Result: stock. xovi
+  stays installed, because other plugins may use it.
+- **Recovery.** Reboot: the tablet comes up stock. If needed, connect over USB SSH (`root@10.11.99.1`) and run
+  `uninstall.sh`, or remove the manifest files and clear the qmlcache by hand. Nothing auto-starts, so a boot loop
+  cannot come from this plugin.
+- **Releases never bundle xovi**, the extensions or anything from reMarkable. Users fetch the pinned bundle from
+  upstream (see §10).
+
+## 9. Spike results and fixes
+
+| Spike finding (SPIKE §8) | Fix or follow-up |
+|---|---|
+| Latency, strokes after close, flashing, orientations, toolbars passed | Keep upstream's pane mechanism (§3) |
+| Sync, 30-minute run with metrics, reboot not tested | Acceptance rows in S13. A no-go there stops the plugin. |
+| AppLoad lines left in: xochitl failed to start (`apploadWindowParent`) | AppLoad removed in S6. `install.sh` refuses AppLoad (§8). S5 can add the same check. |
+| `._*` files make qmldiff log invalid UTF-8 | `install.sh` removes them before copying |
+| `ReferenceError: Values is not defined` in `Toolbar.qml` | S7 (§4) |
+| Second pane's toolbar easy to miss | Active-pane indicator, S7 (§4) |
+| VPN coexistence not tested | Risk (§12). Both patch quick settings. Test in S13. |
+
+## 10. Licence
+
+**Decision: GPL-2.0-only for `apps/split/`.** Taken by the maintainer on **2026-12-08**, before the spike kit (S2): the
+plugin is free, personal and not sold, so the stricter licence costs nothing. The MIT-only port is dropped.
+
+| Part | Licence | Compatible? |
+|---|---|---|
+| ingatellent's patches | GPL-2.0 (`LICENSE.md`, no "or later" statement) | Treated as **GPL-2.0-only** until ingatellent says otherwise. Sets the plugin's licence. |
+| [rm-hacks-qmd](https://github.com/asivery/rm-hacks-qmd), [rmpp-split-doc](https://github.com/noel88/rmpp-split-doc) | MIT | Yes. MIT code may go into a GPL-2.0 work. Its copyright and permission notice are kept in NOTICE. |
+| This repository (`LICENSE`) | MIT | Yes, as separate parts. `apps/split/` carries its own GPL-2.0 `LICENSE`. GPL code never moves into the MIT parts (`crates/`, other apps). The split plugin may use MIT code. |
+| [xovi](https://github.com/asivery/xovi) | LGPL-3.0 | Yes, as long as nothing is combined or shipped together. LGPL-3.0 and GPL-2.0-only cannot be combined into one distributed work ([GPL FAQ](https://www.gnu.org/licenses/gpl-faq.html#AllCompatibility)). Our `.qmd` files are text that qt-resource-rebuilder reads at runtime. They do not link to xovi, and we never ship xovi (§8). Running both on your own tablet is not distribution. |
+| xochitl | Proprietary | We ship only diffs with hashed identifiers, never xochitl's QML or assets. |
+
+**Compiled resources.** GPL-2.0 needs the source of anything we ship. Upstream's `ingatellentResources.rcc` is
+compiled. Its images are in upstream's `images/` folder. S6 either drops the `.rcc` (built-in icons or text), or
+commits the source images and builds the `.rcc` in CI. It never ships upstream's binary as is.
+
+This is an engineering reading, not legal advice.
+
+**NOTICE** (`apps/split/NOTICE`, created in S6, extended in S10):
+
+- Split view patch based on [ingatellent/xovi-qmd-extensions](https://github.com/ingatellent/xovi-qmd-extensions),
+  GPL-2.0, commit `d8d50987`.
+- Companion-notebook idea and split-document approach from
+  [noel88/rmpp-split-doc](https://github.com/noel88/rmpp-split-doc) (MIT), based on asivery's rm-hacks-qmd
+  `split_doc` (MIT). MIT notices are kept in full.
+- Runs on [xovi](https://github.com/asivery/xovi) (LGPL-3.0) and
+  [qt-resource-rebuilder / qmldiff](https://github.com/asivery/rm-xovi-extensions) by asivery. These are not
+  redistributed.
+
+## 11. Repository layout
+
+```
+apps/split/
+├─ LICENSE                 # GPL-2.0 text (S6)
+├─ NOTICE                  # credits (S6, S10)
+├─ qmd/3.29.1.0/           # version-gated patches, hashed identifiers only
+├─ install.sh              # S11
+└─ uninstall.sh            # S11
+```
+
+## 12. Risks
+
+- **Single-document assumptions** in xochitl that `currentDocumentView` does not reroute: actions that hit the wrong
+  pane. Mitigation: list of replaced references in the patch header, device checklists in S6 to S10.
+- **Untested rules:** sync, memory or crash over 30 minutes, and reboot can still turn this into a no-go (S13).
+- **Quick-settings clash with the VPN plugin:** a failing patch rolls back other patches to the same file. Mitigation:
+  separate files, a coexistence row in S13.
+- **Firmware updates:** hashes change. Mitigation: exact gating (§7), tethered loading, a new folder only after a test.
+- **Official split view** may ship and make this pointless. Mitigation: check release and beta notes before every port.
+- **Licence:** if ingatellent's code turns out to have other terms, §10 is revisited before release.
+- **Settings file path** may not be settable (§6 fallback).
+
+## 13. Decisions
+
+| Decision | Choice |
+|---|---|
+| Panes | Two: a second stock document view plus a navigator |
+| Current document | Rerouted through `currentDocumentView` |
+| Tool state | Per pane, made visible by the active-pane indicator |
+| Split on/off | Not persisted. Always single view after a restart. |
+| Swap | Swap positions, not documents |
+| Divider | Presets 50/50 and 60/40 (40/60 by swap), one per orientation, no dragging |
+| Storage | QML Settings in `/home/root/.local/share/rm-plugins/split/split.conf`. Never document metadata. |
+| Gating | `apps/split/qmd/<version>/`, anchored `IF VERSION MATCHES`, exact match in `install.sh` |
+| Install | Tethered, backup to the PC, manifest-based uninstall |
+| Licence | GPL-2.0-only for `apps/split/` (2026-12-08). Rest of the repo MIT. |
