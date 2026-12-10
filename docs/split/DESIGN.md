@@ -68,11 +68,13 @@ both orientations.
 menu moves to S7, because it needs hashes of xochitl's document menu. Split view **always starts off** after xochitl
 starts: the on/off state is not persisted, so a restart or crash never comes back into a half-loaded split.
 
-Until the swap and presets task makes the layout per orientation, a long press on the toggle swaps the layout in both
-orientations.
+Until S8 makes the layout per orientation, a long press on the toggle swaps the layout in both orientations (an S6
+interim behaviour that S8 replaces).
 
 **Exit.** Toggle off, or close the second pane's document. The second document is closed through the stock close path
-(which saves). The Loader component stays: the navigator sets it only once, so it is not released on exit.
+(which saves). The Loader's `active` is set to `false`, and `sourceComponent` stays set: the navigator sets the
+component only once, so it cannot be set again on each entry. A hidden but active Loader would keep a second
+DocumentView alive, so exit always deactivates it (§12).
 
 **Fallback to single view.** If the second view's Loader reports an error, or the document fails to open, split view
 switches off and the first pane stays as it was. If the patch itself fails to apply, qmldiff rolls back and xochitl
@@ -123,6 +125,10 @@ and are not trashed. Anything else is dropped quietly: no error and no crash (S9
   (`rmsplit/`, which qt-resource-rebuilder does not scan) inherit it. The pinned qmldiff (`25681c3`) has no
   `IF VERSION MATCHES`, so there is no regex gate. A prefix such as `3.29` is never used: qmd hashes can change between
   point releases, and a failing patch rolls back every other patch to the same file.
+- This relies on two behaviours of qmldiff 25681c3 that are **not yet verified**: that a `VERSION` mismatch skips the
+  entry file and everything it `LOAD`s, and that `LOAD`ed files inherit it. Until the device check (S13) confirms them,
+  nothing else is assumed. S5 CI checks that the first line of each entry file is exactly `VERSION <folder name>`.
+  The `rmsplit/` files carry no `VERSION` line, because qmldiff 25681c3 has no documented meaning for one there.
 - `install.sh` reads `IMG_VERSION` from `/etc/os-release` and needs an **exact** folder name match (`grep -Fx`, no
   regex). Any other build: it refuses and copies nothing.
 - A new build gets a new folder only after the patch is tested on it, and after the release and beta notes show no
@@ -218,6 +224,10 @@ apps/split/
 - **Quick-settings clash with the VPN plugin:** a failing patch rolls back other patches to the same file. Mitigation:
   separate files, a coexistence row in S13.
 - **Firmware updates:** hashes change. Mitigation: exact gating (§7), tethered loading, a new folder only after a test.
+- **Gate inheritance unverified:** the `VERSION` gate and its inheritance by `LOAD`ed files (§7) are not yet checked
+  against qmldiff 25681c3. Mitigation: S13 tests a non-matching folder on the device and confirms nothing loads.
+- **Second view left active:** a Loader that stays active after exit keeps a second DocumentView in memory and may
+  still receive input. Mitigation: exit sets `active: false` (§4); the S6 device checklist checks memory after exit.
 - **Official split view** may ship and make this pointless. Mitigation: check release and beta notes before every port.
 - **Licence:** if ingatellent's code turns out to have other terms, §10 is revisited before release.
 - **Settings file path** may not be settable (§6 fallback).

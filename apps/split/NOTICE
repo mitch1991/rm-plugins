@@ -1,5 +1,6 @@
 rm-plugins split view (apps/split/). Licence: GPL-2.0-only (docs/split/DESIGN.md section 10). Full text: LICENSE
-in this folder, identical to https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+in this folder, as published at https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt (fetched 2026-12-10,
+SHA-256 edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6)
 
 qmd/3.29.1.0/ is based on 3.29/splitView.qmd and 3.29/ingatellentSettings.qmd of ingatellent/xovi-qmd-extensions
 (https://github.com/ingatellent/xovi-qmd-extensions), GPL-2.0, commit d8d50987c5b3263d82f6386ed475d3bfa5a87909.

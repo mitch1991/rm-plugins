@@ -20,8 +20,8 @@ CI cleanup: every job that creates resources ends with an `if: always()` cleanup
 | S4 | `docs/split/DESIGN.md`: pane model, version gating, storage, install, licence | S3 |
 | S5 | CI: `.qmd` syntax check with a pinned qmldiff | S1 |
 | S6 | Base patch for 3.29.1.0: two panes, both orientations, enter/exit, version-gated | S4, S5 |
-| S7 | Active-pane indicator and correct per-pane toolbar | S6 |
-| S8 | Swap panes and divider presets (50/50, 60/40) | S7 |
+| S7 | Active-pane indicator, correct per-pane toolbar, and "Open in split view" in the document menu | S6 |
+| S8 | Swap panes and divider presets (50/50, 60/40); replaces the S6 long-press swap | S7 |
 | S9 | Pair presets: remember document pairs and reopen them together | S6 |
 | S10 | "Open notes for this document" (companion notebook) | S9 |
 | S11 | Install and uninstall scripts with firmware check and data backup | S6 |
@@ -63,8 +63,9 @@ On no-go, or if official split view has shipped in the meantime, the later tasks
 - the tethered install, recovery and attribution (NOTICE), and licence compatibility (see Decisions)
 
 **S5 qmd check.** CI builds qmldiff at the commit bundled in the qt-resource-rebuilder release pinned in `SPIKE.md`,
-so CI and the tablet understand the same syntax (including the exact `VERSION` line of each entry file). It parses every `.qmd` under
-`apps/*/qmd/`. A failing patch on the tablet rolls back every other patch to the same file, so broken patches must
+so CI and the tablet understand the same syntax. It parses the top-level entry files under `apps/*/qmd/<version>/` and
+follows their `LOAD`s the way qt-resource-rebuilder does. The `rmsplit/` files are not parsed alone, because they have
+no entry context. It also checks that the first line of each entry file is exactly `VERSION <folder name>`. A failing patch on the tablet rolls back every other patch to the same file, so broken patches must
 not ship. This is a syntax check only: whether the hashes match xochitl's QML is verified **on the device** (S3,
 S13), because the hashtab is generated there.
 
@@ -72,10 +73,13 @@ S13), because the hashtab is generated there.
 independently, and you can write in both. Entering and leaving split view goes through the normal UI. Sizes are
 derived from the screen instead of a hard-coded `1620`. The entry file `zz_rmsplit.qmd` starts with the exact line
 `VERSION 3.29.1.0`, and the files it `LOAD`s (`rmsplit/`, which qt-resource-rebuilder does not scan) inherit it. xochitl's
-own QML is never committed, only hashed `.qmd` patches.
+own QML is never committed, only hashed `.qmd` patches. Interim: a long press on the split toggle swaps the layout in
+both orientations (DESIGN §4). Exit deactivates the second view's Loader (DESIGN §4). The S6 device checklist checks
+memory after exit.
 
-**S7–S10 Features.** S7 is a visible active-pane indicator, with the toolbar matching the active pane. S8 is swap,
-without losing page, zoom or strokes, and divider presets per orientation. S9 is pair presets keyed by document ID,
+**S7–S10 Features.** S7 is a visible active-pane indicator, with the toolbar matching the active pane, and the "Open in
+split view" entry in a document's menu (DESIGN §4, needs hashes of xochitl's document menu). S8 is swap, without losing
+page, zoom or strokes, and divider presets per orientation. It replaces the S6 long-press swap with per-orientation state. S9 is pair presets keyed by document ID,
 with deleted documents dropped quietly. S10 is a companion notebook `[Memo] <name>` in a `Memo` folder, created
 through xochitl's own path. Its idea comes from rmpp-split-doc and is credited.
 

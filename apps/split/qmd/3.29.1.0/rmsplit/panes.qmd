@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: GPL-2.0-only
-; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
+; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0), modified by rm-plugins; see apps/split/NOTICE.
 ; Second pane (stock DocumentView in a Loader), its navigator, "current document" rerouting (DESIGN §3). Replaced:
 ; REDEFINE [[7713401573498017]] (open: rmSplitView instead of stock [[15793094956877902211]] when rmSplitOpenInSplit),
 ; REBUILD Component.onCompleted (waits for the split document), stock view and root size/anchors. Sizes: parent fractions.

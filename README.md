@@ -61,7 +61,8 @@ rm-plugins/
 
 ## License
 
-The [`LICENSE`](LICENSE) file is MIT for the rest of the repository. The `split` plugin is **GPL-2.0-only**, because
+The [`LICENSE`](LICENSE) file is MIT for the rest of the repository, except kernel-module sources and builds, which
+follow the kernel's GPL-2.0. The licensing of the VPN plugin's kernel module is still open. The `split` plugin is **GPL-2.0-only**, because
 it builds on ingatellent's GPL-2.0 patch: `apps/split/` carries its own [`LICENSE`](apps/split/LICENSE) (the GPL-2.0
 text) and [`NOTICE`](apps/split/NOTICE), and its GPL code never moves into the other folders. The compatibility check (MIT parts, xovi under LGPL-3.0) is in
 [docs/split/DESIGN.md](docs/split/DESIGN.md#10-licence).
