@@ -1,11 +1,7 @@
 ; SPDX-License-Identifier: GPL-2.0-only
-; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
-; Loaded only by ../zz_rmsplit.qmd (version gate); it must stay in this subfolder.
-; State and settings on xochitl's global object, in place of upstream's ingatellentSettings.qmd.
-; rmSplitActive is a plain property, not a setting: split view always starts off after xochitl starts (DESIGN §4).
-; rmSplitSettings is our own category, so it never shares keys with ingatellent's patches. Its keys come from the
-; rmSplitConfigProperties slot. It stays in xochitl's default settings file until S9 checks on the device whether
-; a file of our own can be set (DESIGN §6).
+; Based on ingatellent/xovi-qmd-extensions 3.29/ingatellentSettings.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
+; rmSplitActive is not a setting: split view always starts off (DESIGN §4). rmSplitSettings is our own category, keys
+; from the rmSplitConfigProperties slot, in xochitl's default file until S9 checks an own file on the device (§6).
 AFFECT [[1658694193319203921]]
     IMPORT [[7081846004279]] [[180927.180926]]
     TRAVERSE [[6502786168]]

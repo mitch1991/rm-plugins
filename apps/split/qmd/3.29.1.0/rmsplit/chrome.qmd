@@ -1,6 +1,5 @@
 ; SPDX-License-Identifier: GPL-2.0-only
 ; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
-; Loaded only by ../zz_rmsplit.qmd (version gate); it must stay in this subfolder.
 ; Everything around the panes: popups, gestures, side menus and the toolbar of the second pane.
 AFFECT [[6722609618937832156]]
 TRAVERSE ?#[[6504254477]] > [[6502786168]]:[[6144132522167405889]]
@@ -107,10 +106,10 @@ END TRAVERSE
 END AFFECT
 AFFECT [[11313888899523275277]]
 TRAVERSE ?#[[6504254477]]
-; Compact toolbar in a pane shorter than the screen's short side. Appended to the stock condition, which stays as
-; it is; upstream replaced it and hard-coded 1620, the Paper Pro's short side.
+; Also compact in a pane shorter than the screen's short side (upstream replaced the condition, hard-coding 1620).
 REBUILD [[16274393601388270883]]
-LOCATE AFTER ALL INSERT { || ~&7082020628281&~.rmSplitActive && ~&6504254477&~.~&254525457827593836&~.~&7082729686082&~ < Math.min(Screen.width, Screen.height) }
+LOCATE BEFORE ALL INSERT { ( }
+LOCATE AFTER ALL INSERT { ) || (~&7082020628281&~.rmSplitActive && ~&6504254477&~.~&254525457827593836&~.~&7082729686082&~ < Math.min(Screen.width, Screen.height)) }
 END REBUILD
 REPLACE [[14953652214069020552]] WITH {
 	property ~&197102514&~ rmSplitViewRoot : ~&7083038346995&~.rmSplitViewRoot

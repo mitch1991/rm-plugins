@@ -14,22 +14,28 @@ mkdir "$dir/root"
 "$qmldiff" create-hashtab "$dir/root" "$dir/hashtab" >/dev/null
 
 # Guards the check itself: a parser that accepted everything would turn this job green for broken patches.
-# Parses $1 with a stand-in hashtab. Passes when qmldiff gets past parsing: it exits 0 or fails only because the
-# target QML file is missing (the error of apply_changes at src/main.rs:188 of the pinned commit).
+# Parses $1 with a stand-in hashtab. qmldiff parses every block of the file (and what it LOADs) before it applies any,
+# so a pass means the whole file parsed: it exits 0, or fails only because the first target QML file is missing.
+# qmldiff accepts a TRAVERSE that END AFFECT closes implicitly; that is fragile, so TRAVERSE and END TRAVERSE must pair.
 parse() {
+  [ "$(grep -c '^[[:space:]]*TRAVERSE ' "$1")" -eq "$(grep -c '^[[:space:]]*END TRAVERSE' "$1")" ] ||
+    { echo "unbalanced TRAVERSE / END TRAVERSE"; return 1; }
   "$qmldiff" check-compatibility "$dir/hashtab" "$1" 2>&1 | sed -n 's/^ *- \([0-9][0-9]*\) required by .*/\1/p' |
     perl -ne 'chomp; my $s = "h$_"; print pack("Q>N", $_, length $s), $s' > "$dir/fake"
   if out=$("$qmldiff" apply-diffs --hashtab "$dir/fake" "$dir/root" "$dir/out" "$1" 2>&1); then return 0; fi
-  echo "$out" | grep -q 'panicked at src/main.rs:188:' && echo "$out" | grep -q ' does not exist' && return 0
+  if ! echo "$out" | grep -q 'Error while parsing' && echo "$out" | grep -q ' - file .* does not exist'; then return 0; fi
   echo "$out" | tail -n 5
   return 1
 }
 
 parse tools/qmd-check/ok.qmd >/dev/null
-if parse tools/qmd-check/broken.qmd >/dev/null 2>&1; then
-  echo "qmd-check: the broken fixture was accepted, the check is not working" >&2
-  exit 1
-fi
+# broken.qmd: a parse error in its second block. unclosed.qmd: a TRAVERSE closed only by END AFFECT.
+for fixture in broken unclosed; do
+  if parse "tools/qmd-check/$fixture.qmd" >/dev/null 2>&1; then
+    echo "qmd-check: the $fixture fixture was accepted, the check is not working" >&2
+    exit 1
+  fi
+done
 
 # A file list instead of `for f in $(find ...)`, so paths with spaces or glob characters stay intact; the loop reads
 # it without a pipe, so `failed` and `count` survive it. Test fixtures under qmd/tests/ are not patches and are skipped.

@@ -1,13 +1,8 @@
 ; SPDX-License-Identifier: GPL-2.0-only
 ; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0); see apps/split/NOTICE.
-; Loaded only by ../zz_rmsplit.qmd (version gate); it must stay in this subfolder.
-; Document view: the second pane (stock DocumentView in a Loader), its navigator, and the
-; rerouting of the "current document" (DESIGN §3). Replaced stock references, in xochitl's hashed names:
-; - REDEFINE [[7713401573498017]] (document open): opens in rmSplitView instead of [[15793094956877902211]], the
-;   stock view, when rmSplitOpenInSplit is set; the toolbar, menus and sleep screen follow currentDocumentView.
-; - REBUILD [[254480451320573660.495334332051582499]] (Component.onCompleted): also waits for the split document.
-; - [[15793094956877902211]] and [[7713694313857736]] (stock view and its root): size and anchors follow the split.
-; Pane sizes are fractions of the parent item (the window content), never fixed pixels.
+; Second pane (stock DocumentView in a Loader), its navigator, "current document" rerouting (DESIGN §3). Replaced:
+; REDEFINE [[7713401573498017]] (open: rmSplitView instead of stock [[15793094956877902211]] when rmSplitOpenInSplit),
+; REBUILD Component.onCompleted (waits for the split document), stock view and root size/anchors. Sizes: parent fractions.
 SLOT rmSplitConfigProperties
 INSERT {
 	property ~&197088788&~ secondToolbarHorizontalPosition: 1
@@ -89,6 +84,15 @@ INSERT {
                 ~&233748328658231&~: !!rmSplitView.~&6503936152&~?.~&6314931342349002257&~ && ~&7082020628281&~.rmSplitActive
                 ~&214626153769&~: ~&233748328658231&~
 		~&233721384511543&~.~&6503816592&~: ~&7083038346995&~
+                // Fallback and exit (DESIGN §4): stock close saves; the component stays, the navigator sets it once.
+                onStatusChanged: if (status === Loader.Error) ~&7082020628281&~.rmSplitActive = ~&214625660372&~
+                Connections {
+                    target: ~&7082020628281&~
+                    function onRmSplitActiveChanged() {
+                        if (!~&7082020628281&~.rmSplitActive && rmSplitView.~&6503936152&~?.~&6314931342349002257&~)
+                            rmSplitView.~&6503936152&~.~&214622501183&~();
+                    }
+                }
                 property ~&197102514&~ ~&8210102505884208147&~: ~&6504117156&~
                 property ~&197102514&~ ~&4161736167111118684&~: () => { rmSplitView.~&6503936152&~.~&16350670950752674586&~(~&8210102505884208147&~); }
                 ~&7713401454751279&~: {
