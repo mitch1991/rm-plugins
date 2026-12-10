@@ -18,16 +18,19 @@ if "$qmldiff" check-compatibility "$dir/hashtab" tools/qmd-check/broken.qmd >/de
   exit 1
 fi
 
+# A file list instead of `for f in $(find ...)`, so paths with spaces or glob characters stay intact; the loop reads
+# it without a pipe, so `failed` and `count` survive it. Test fixtures under qmd/tests/ are not patches and are skipped.
+find apps -path 'apps/*/qmd/*' ! -path '*/tests/*' -name '*.qmd' | sort > "$dir/list"
 failed=0
 count=0
-for f in $(find apps -path 'apps/*/qmd/*' -name '*.qmd' | sort); do
+while IFS= read -r f; do
   count=$((count + 1))
   if ! out=$("$qmldiff" check-compatibility "$dir/hashtab" "$f" 2>&1); then
     echo "FAIL $f"
     echo "$out" | tail -n 5
     failed=1
   fi
-done
+done < "$dir/list"
 [ "$count" -gt 0 ] || { echo "qmd-check: no .qmd files found" >&2; exit 1; }
 echo "qmd-check: $count file(s) checked"
 exit "$failed"

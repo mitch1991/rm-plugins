@@ -274,7 +274,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      JOB_LABEL: ci.job=${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
       # The qmldiff commit of the `qmldiff` submodule of qt-resource-rebuilder in the pinned release (docs/split/SPIKE.md
       # section 2), so the parser is the one the tablet runs. Update both together.
       QMLDIFF_COMMIT: 25681c3cc7addb93fdbb41ceac1f1bdce8b2625d

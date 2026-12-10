@@ -5,7 +5,7 @@
 from `/etc/os-release` to qmldiff, and qmldiff drops every change of a file whose versions don't match, so an
 unknown version loads no patches.
 
-CI (`qmd-syntax`, `tools/qmd-check.sh`) parses every `.qmd` here with qmldiff at the commit pinned by
+CI (`qmd-syntax`, `tools/qmd-check.sh`) parses every `.qmd` here (not under `tests/`) with qmldiff at the commit pinned by
 qt-resource-rebuilder. This is a syntax check only: hash and identifier validity is verified on the device.
 
 ## 3.29.1.0
