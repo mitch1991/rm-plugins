@@ -14,24 +14,20 @@ case "${1:-}" in
   *) die "unknown argument '$1' (usage: uninstall.sh [--purge])" ;;
 esac
 
+src=$(cd "$(dirname "$0")" && pwd)
+. "$src/lib.sh"
 root=${RM_SPLIT_ROOT:-}
+root=${root%/}
+[ -z "${RM_SPLIT_ROOT:-}" ] || [ -n "$root" ] || die "RM_SPLIT_ROOT must not be /"
 home=$root/home/root
 dest=$home/xovi/exthome/qt-resource-rebuilder
 plugin_dir=$home/rm-plugins/split
 manifest=$plugin_dir/manifest
 
 if [ -f "$manifest" ]; then
-  while IFS= read -r f; do
-    # The manifest is ours, but never delete outside the patch directory, whatever it says.
-    case "$f" in
-      *..*) echo "uninstall.sh: skipping suspicious manifest entry: $f" >&2 ;;
-      "$dest"/*) rm -f -- "$f" || die "could not remove $f" ;;
-      *) echo "uninstall.sh: skipping manifest entry outside $dest: $f" >&2 ;;
-    esac
-  done < "$manifest"
+  remove_entries "$manifest"
+  remove_empty_dirs "$manifest"
   rm -f -- "$manifest"
-  # Only empty directories go; rmdir refuses anything that still holds a file.
-  rmdir "$dest/rmsplit" 2>/dev/null || true
   rmdir "$plugin_dir" 2>/dev/null || true
   echo "Removed the split view patches listed in the manifest."
 else
