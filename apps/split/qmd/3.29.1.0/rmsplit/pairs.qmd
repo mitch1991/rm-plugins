@@ -27,11 +27,12 @@ Rectangle {
     property ~&197102514&~ rmSplitMissed: ({})
     // true: the document exists and is not in the trash (or a trashed folder); false: trashed, or missing on two
     // checks; null: unknown (first miss, broken parent chain, lookup error), so the pair is kept and nothing offered.
-    function rmSplitLive(docId, missed) {
+    // sure: one miss is enough (a tap on Notes, companion.qmd, when the library has long been filled in).
+    function rmSplitLive(docId, missed, sure) {
         try {
             if (!~&233694067165438&~.~&8399431778896295215&~(docId)) {
                 missed[docId] = ~&6504329801&~;
-                return rmSplitMissed[docId] ? ~&214625660372&~ : ~&6504117156&~;
+                return sure || rmSplitMissed[docId] ? ~&214625660372&~ : ~&6504117156&~;
             }
             let parentId = docId;
             for (let depth = 0; depth < 64; depth++) {

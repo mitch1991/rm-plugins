@@ -82,7 +82,8 @@ S7b is "Split view" in the library's selection action bar, for one local documen
 that bar, so its names were read on the device. S8 is swap, without losing
 page, zoom or strokes, and divider presets per orientation. Presets 50/50, 60/40 and 40/60 are the top or left pane's share, one per orientation, in quick settings. The S6 long-press axis flip is dropped: the long press swaps panes (DESIGN §5). S9 is pair presets keyed by document ID,
 with deleted documents dropped quietly. S10 is a companion notebook `[Memo] <name>` in a `Memo` folder, created
-through xochitl's own path. Its idea comes from rmpp-split-doc and is credited.
+through xochitl's own path (`LibraryController`), opened from **Notes** in quick settings; the link is kept with the
+pair presets in `split.conf` (DESIGN §6). Its idea comes from rmpp-split-doc and is credited.
 
 **S11 Install.** `uninstall.sh --purge` also removes the dead `splitInStandardOrientation` key (DESIGN §6). `install.sh` refuses any version without an exact matching `apps/split/qmd/<version>/` folder.
 It does not copy user data on the tablet, because a copy can fill the user partition. Instead it prints the

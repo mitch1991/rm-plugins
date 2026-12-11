@@ -122,7 +122,8 @@ clamped to 0.1–0.9 (§6), with 0.5 for a value that is not a number.
 There is no free dragging: on e-ink it means many partial refreshes and no clear benefit.
 
 **UI.** While split is on, quick settings shows a row below the stock toggle grid: Swap, 50/50, 60/40, 40/60 (the
-selected one highlighted; Swap is disabled until both panes are split). It sits where the VPN tile does; both insert after the grid, so either order works. A long
+selected one highlighted; Swap is disabled until both panes are split). **Notes** (S10, §6) ends the row; while a
+document is open with split off, the row shows only Notes. It sits where the VPN tile does; both insert after the grid, so either order works. A long
 press on the Split view toggle also swaps.
 
 ## 6. Storage
@@ -169,6 +170,19 @@ in xochitl's default file for anyone who used S6. Stock and the patch ignore it;
 | Setting | **Don't ask** sets `offerPartner` off. Saving a pair turns it back on, so the user never needs to edit the file. |
 | Dropped pairs | On each first-pane open, only the pair of that document is checked. It is removed without a message when either document's parent chain reaches the trash, or when `Library.entryForId` misses it on two checks in a row (one miss can be a library still filling in at startup). A first miss, a broken parent chain or a lookup that throws is "unknown": the pair is kept, nothing is offered, only the log may show a warning. IDs are compared in lower case. |
 | Helper | None. Pure QML in Values (`settings.qmd`) and MainView (`pairs.qmd`), so there is no native component to pin. |
+
+### Companion notebooks (S10)
+
+The idea comes from [noel88/rmpp-split-doc](https://github.com/noel88/rmpp-split-doc) (MIT); no code is reused.
+
+| Item | Behaviour |
+|---|---|
+| Keys | `companions`: JSON list of `[document, notebook]` IDs, read and written by the pair-preset code (`rmSplitPairs(key)`), so it gets the same checks. `memoFolder`: the `Memo` folder's ID. |
+| Action | **Notes** in the quick settings row (§5), whenever a document is open. With split off it is the row's only button. It opens the first pane's companion in the second pane through the stock open path, as the pair offer does. |
+| Create | With no link: a top-level folder `Memo` (once, its ID saved) and a notebook `[Memo] <document name>` in it, through `LibraryController.createCollection` and `createDocument`, the calls xochitl's own create windows make. Sync sees a normal folder and notebook; no document file is written by the patch. Stock's free-space check comes first. |
+| Trashed | A companion whose parent chain reaches the trash, or that is gone, is not reopened: the tap shows a stock notification with **Create new**, which links a new notebook. Restoring the old one from the trash before that makes the link work again. A trashed `Memo` folder is replaced by a new one. |
+| Errors | An unknown state (broken parent chain, failed lookup or create) shows "Cannot open the notes for this document" and logs a warning. Nothing throws into xochitl. |
+| Limits | A `Memo` folder made by hand or by another tool is not found by name, so the first companion creates a second one. |
 
 ## 7. Firmware gating
 
@@ -300,6 +314,7 @@ apps/split/
 | Swap | Swap positions, not documents |
 | Divider | Presets 50/50, 60/40 and 40/60 (top or left share), one per orientation, no dragging |
 | Storage | QML Settings in `/home/root/.local/share/rm-plugins/split/split.conf`. Never document metadata. |
+| Companion | `[Memo] <name>` in a top-level `Memo` folder, made by `LibraryController`; link in `split.conf` (S10) |
 | Gating | `apps/split/qmd/<version>/`; entry file starts with exact `VERSION <version>`, its `LOAD`ed files inherit it; exact match in `install.sh` |
 | Install | Tethered, backup to the PC, manifest-based uninstall |
 | Licence | GPL-2.0-only for `apps/split/` (2026-12-08). Rest of the repo MIT. |

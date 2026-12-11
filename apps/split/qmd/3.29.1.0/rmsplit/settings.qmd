@@ -41,12 +41,14 @@ AFFECT [[1658694193319203921]]
                 const s = docId ? String(docId).toLowerCase() : "";
                 return new RegExp("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").test(s) ? s : "";
             }
-            function rmSplitPairs() {
+            // key: "pairs" (pair presets) or "companions" ([document, companion notebook], S10). Both keys share this
+            // reader and its checks.
+            function rmSplitPairs(key) {
                 let pairs;
                 try {
-                    pairs = JSON.parse(rmSplitSettings.pairs);
+                    pairs = JSON.parse(rmSplitSettings[key || "pairs"]);
                 } catch (e) {
-                    console.warn("rmSplit: pair presets are not valid JSON, ignored:", e);
+                    console.warn("rmSplit:", key, "is not valid JSON, ignored:", e);
                     return [];
                 }
                 if (!Array.isArray(pairs)) return [];
@@ -54,9 +56,25 @@ AFFECT [[1658694193319203921]]
                     .map(p => [rmSplitUuid(p[0]), rmSplitUuid(p[1])])
                     .filter(p => p[0] !== "" && p[1] !== "" && p[0] !== p[1]);
             }
-            function rmSplitSetPairs(pairs) {
-                rmSplitSettings.pairs = JSON.stringify(pairs);
+            function rmSplitSetPairs(pairs, key) {
+                rmSplitSettings[key || "pairs"] = JSON.stringify(pairs);
             }
+            // Companion notebooks (DESIGN §6, S10): one per document, keyed by the document's ID.
+            function rmSplitCompanionOf(docId) {
+                docId = rmSplitUuid(docId);
+                const link = rmSplitPairs("companions").find(p => p[0] === docId);
+                return docId !== "" && link ? link[1] : "";
+            }
+            function rmSplitSetCompanion(docId, notebookId) {
+                docId = rmSplitUuid(docId);
+                notebookId = rmSplitUuid(notebookId);
+                if (docId === "" || notebookId === "" || docId === notebookId) return;
+                const links = rmSplitPairs("companions").filter(p => p[0] !== docId);
+                links.push([docId, notebookId]);
+                rmSplitSetPairs(links, "companions");
+            }
+            // Sent by the Notes button in quick settings; MainView (companion.qmd) opens or creates the notebook.
+            signal rmSplitCompanionRequested()
             function rmSplitPartnerOf(docId) {
                 docId = rmSplitUuid(docId);
                 if (docId === "") return "";

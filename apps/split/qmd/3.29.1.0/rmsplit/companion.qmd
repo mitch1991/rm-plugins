@@ -1,0 +1,80 @@
+; SPDX-License-Identifier: GPL-2.0-only
+; rm-plugins (see apps/split/NOTICE). Companion notebook (DESIGN §6, S10); the idea comes from noel88/rmpp-split-doc
+; (MIT). Notes in quick settings opens the companion `[Memo] <name>` of the first pane's document in the second pane,
+; and creates it first, in a top-level `Memo` folder, when there is none. Folder and notebook are made by the same
+; LibraryController.createCollection / createDocument calls as xochitl's own create windows, so sync sees normal items;
+; no document file is written here. The links live in split.conf (settings.qmd). A trashed companion is never reopened:
+; the tap offers a new one through the stock notification queue. Names read from xochitl 3.29.1.0 on the device:
+; MainView root and notificationQueue, LibraryController, SystemMonitor.enoughFreeSpaceForCreating, entry.visibleName.
+AFFECT [[2328484894988065446]]
+TRAVERSE ?#[[6504254477]]
+LOCATE AFTER ALL
+INSERT {
+Connections {
+    ~&5972374&~: rmSplitCompanion
+    target: ~&7082020628281&~
+    function onRmSplitCompanionRequested() {
+        rmSplitCompanion.rmSplitTry(~&7082020628281&~.rmSplitFirstId, ~&214625660372&~);
+    }
+    // Every path ends in the open, a message or a log line: a failure never escapes into xochitl.
+    function rmSplitTry(docId, create) {
+        try {
+            rmSplitOpen(docId, create);
+        } catch (e) {
+            console.warn("rmSplit: cannot open the notes of", docId, e);
+            rmSplitNotify(~&6504222003&~("Cannot open the notes for this document"));
+        }
+    }
+    function rmSplitNotify(message, action, onAction) {
+        const n = { ~&6504315758&~: message, ~&233745738477488&~: 5000 };
+        if (action) {
+            n.~&8399230650495775052&~ = action;
+            n.~&254542236275632405&~ = onAction;
+        }
+        ~&6504254477&~.~&14825814810595278773&~.~&233726567442689&~(n);
+    }
+    // create: make a new companion even though one is linked (the action offered for a trashed one).
+    function rmSplitOpen(docId, create) {
+        docId = ~&7082020628281&~.rmSplitUuid(docId);
+        if (docId === "") return;
+        let notebook = ~&7082020628281&~.rmSplitCompanionOf(docId);
+        if (notebook !== "" && !create) {
+            const live = rmSplitPairOffer.rmSplitLive(notebook, {}, ~&6504329801&~);
+            if (live === ~&6504117156&~) throw new Error("companion state unknown");
+            if (live === ~&214625660372&~) {
+                rmSplitNotify(~&6504222003&~("The notes for this document were deleted"), ~&6504222003&~("<b>Create new</b>"),
+                    () => { rmSplitCompanion.rmSplitTry(docId, ~&6504329801&~); });
+                return;
+            }
+        } else {
+            if (!~&13732534870631740246&~.~&2084538863006705521&~) {
+                rmSplitNotify(~&6504222003&~("Not enough free space to create document"));
+                return;
+            }
+            const entry = ~&233694067165438&~.~&8399431778896295215&~(docId);
+            if (!entry) throw new Error("document not in the library");
+            notebook = ~&7082020628281&~.rmSplitUuid(String(~&2918312801265623842&~.~&11689253833076803932&~(rmSplitFolder(), "[Memo] " + entry.~&505890565057603928&~)));
+            if (notebook === "") throw new Error("notebook not created");
+            ~&7082020628281&~.rmSplitSetCompanion(docId, notebook);
+        }
+        // Same as the pair offer (pairs.qmd): rmSplitOpenInSplit (panes.qmd) routes the stock open to the second pane.
+        ~&7082020628281&~.rmSplitActive = ~&6504329801&~;
+        ~&7082020628281&~.rmSplitSecondActive = ~&6504329801&~;
+        ~&6504254477&~.~&2766288418351025740&~.~&6504147419&~(~&"80852525132738217&~, { ~&8399386052748489877&~: notebook });
+    }
+    // The saved Memo folder while it exists outside the trash, else a new one at the top level ("" is its parent ID).
+    // An unknown state throws rather than make a second Memo folder.
+    function rmSplitFolder() {
+        const saved = ~&7082020628281&~.rmSplitUuid(~&7082020628281&~.rmSplitSettings.memoFolder);
+        const live = saved !== "" ? rmSplitPairOffer.rmSplitLive(saved, {}, ~&6504329801&~) : ~&214625660372&~;
+        if (live === ~&6504329801&~) return saved;
+        if (live === ~&6504117156&~) throw new Error("Memo folder state unknown");
+        const folder = ~&7082020628281&~.rmSplitUuid(String(~&2918312801265623842&~.~&1343967321191992457&~("", "Memo")));
+        if (folder === "") throw new Error("Memo folder not created");
+        ~&7082020628281&~.rmSplitSettings.memoFolder = folder;
+        return folder;
+    }
+}
+}
+END TRAVERSE
+END AFFECT

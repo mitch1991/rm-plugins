@@ -14,6 +14,9 @@ INSERT {
 	// Pair presets (DESIGN §6): JSON list of [first, second] document IDs; the "offer partner" setting.
 	property ~&7083178290016&~ pairs: "[]"
 	property ~&6503679477&~ offerPartner: ~&6504329801&~
+	// Companion notebooks (S10): JSON list of [document, notebook] IDs; the ID of the top-level Memo folder.
+	property ~&7083178290016&~ companions: "[]"
+	property ~&7083178290016&~ memoFolder: ""
 }
 END SLOT
 AFFECT [[2328484894988065446]]

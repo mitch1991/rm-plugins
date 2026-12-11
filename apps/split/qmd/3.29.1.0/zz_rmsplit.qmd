@@ -8,3 +8,4 @@ LOAD rmsplit/quicksettings.qmd
 LOAD rmsplit/chrome.qmd
 LOAD rmsplit/menu.qmd
 LOAD rmsplit/pairs.qmd
+LOAD rmsplit/companion.qmd
