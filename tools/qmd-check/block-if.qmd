@@ -1,0 +1,17 @@
+VERSION 0.0.0
+AFFECT /fixture/Example.qml
+  TRAVERSE Item
+    INSERT {
+      Item {
+        // note: if (x) in a comment is fine
+        onClicked: { if (enabled) flag = true }
+        onPressed: {
+          switch (mode) {
+            case 1: if (x) y = 1; break
+            default: if (x) y = 2
+          }
+        }
+      }
+    }
+  END TRAVERSE
+END AFFECT

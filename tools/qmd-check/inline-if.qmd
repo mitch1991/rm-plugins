@@ -1,0 +1,13 @@
+VERSION 0.0.0
+AFFECT /fixture/Example.qml
+  TRAVERSE Item
+    INSERT {
+      Item {
+        onClicked: if (enabled) flag = true
+        onPressed:
+          for (var i = 0; i < 2; i++) count++
+        onReleased: return
+      }
+    }
+  END TRAVERSE
+END AFFECT
