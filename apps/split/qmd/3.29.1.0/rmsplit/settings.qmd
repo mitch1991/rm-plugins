@@ -44,9 +44,10 @@ AFFECT [[1658694193319203921]]
             // key: "pairs" (pair presets) or "companions" ([document, companion notebook], S10). Both keys share this
             // reader and its checks.
             function rmSplitPairs(key) {
+                key = key || "pairs";
                 let pairs;
                 try {
-                    pairs = JSON.parse(rmSplitSettings[key || "pairs"]);
+                    pairs = JSON.parse(rmSplitSettings[key]);
                 } catch (e) {
                     console.warn("rmSplit:", key, "is not valid JSON, ignored:", e);
                     return [];
@@ -57,21 +58,14 @@ AFFECT [[1658694193319203921]]
                     .filter(p => p[0] !== "" && p[1] !== "" && p[0] !== p[1]);
             }
             function rmSplitSetPairs(pairs, key) {
-                rmSplitSettings[key || "pairs"] = JSON.stringify(pairs);
+                key = key || "pairs";
+                rmSplitSettings[key] = JSON.stringify(pairs);
             }
             // Companion notebooks (DESIGN §6, S10): one per document, keyed by the document's ID.
             function rmSplitCompanionOf(docId) {
                 docId = rmSplitUuid(docId);
                 const link = rmSplitPairs("companions").find(p => p[0] === docId);
                 return docId !== "" && link ? link[1] : "";
-            }
-            function rmSplitSetCompanion(docId, notebookId) {
-                docId = rmSplitUuid(docId);
-                notebookId = rmSplitUuid(notebookId);
-                if (docId === "" || notebookId === "" || docId === notebookId) return;
-                const links = rmSplitPairs("companions").filter(p => p[0] !== docId);
-                links.push([docId, notebookId]);
-                rmSplitSetPairs(links, "companions");
             }
             // Sent by the Notes button in quick settings; MainView (companion.qmd) opens or creates the notebook.
             signal rmSplitCompanionRequested()

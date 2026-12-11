@@ -26,27 +26,48 @@ Connections {
         }
     }
     function rmSplitNotify(message, action, onAction) {
-        const n = { ~&6504315758&~: message, ~&233745738477488&~: 5000 };
-        if (action) {
-            n.~&8399230650495775052&~ = action;
-            n.~&254542236275632405&~ = onAction;
+        try {
+            const n = { ~&6504315758&~: message, ~&233745738477488&~: 5000 };
+            if (action) {
+                n.~&8399230650495775052&~ = action;
+                n.~&254542236275632405&~ = onAction;
+            }
+            ~&6504254477&~.~&14825814810595278773&~.~&233726567442689&~(n);
+        } catch (e) {
+            console.warn("rmSplit: cannot show a notification:", message, e);
         }
-        ~&6504254477&~.~&14825814810595278773&~.~&233726567442689&~(n);
     }
-    // create: make a new companion even though one is linked (the action offered for a trashed one).
+    // Like the pair offer's rule (pairs.qmd), a missing entry is only "gone" once the library has loaded: before
+    // that it may still be filling in. true: live; false: trashed or gone; null: unknown.
+    function rmSplitLive(docId) {
+        const state = rmSplitLibrary.rmSplitState(docId);
+        if (state === "missing") return ~&233694067165438&~.~&233731891648090&~ ? ~&214625660372&~ : ~&6504117156&~;
+        return state === "live" ? ~&6504329801&~ : state === "trash" ? ~&214625660372&~ : ~&6504117156&~;
+    }
+    // create: make a new companion even though one is linked (Create new, offered for a trashed one). A linked
+    // companion that is live again (restored, or a second tap on Create new) is opened instead.
     function rmSplitOpen(docId, create) {
         docId = ~&7082020628281&~.rmSplitUuid(docId);
         if (docId === "") return;
+        const links = ~&7082020628281&~.rmSplitPairs("companions");
+        // A companion has no companion of its own: no "[Memo] [Memo] <name>".
+        if (links.some(p => p[1] === docId)) {
+            rmSplitNotify(~&6504222003&~("This notebook is already the notes for a document"));
+            return;
+        }
         let notebook = ~&7082020628281&~.rmSplitCompanionOf(docId);
-        if (notebook !== "" && !create) {
-            const live = rmSplitPairOffer.rmSplitLive(notebook, {}, ~&6504329801&~);
-            if (live === ~&6504117156&~) throw new Error("companion state unknown");
-            if (live === ~&214625660372&~) {
-                rmSplitNotify(~&6504222003&~("The notes for this document were deleted"), ~&6504222003&~("<b>Create new</b>"),
-                    () => { rmSplitCompanion.rmSplitTry(docId, ~&6504329801&~); });
-                return;
-            }
-        } else {
+        const live = notebook !== "" ? rmSplitLive(notebook) : ~&214625660372&~;
+        if (live === ~&6504117156&~) throw new Error("companion state unknown");
+        if (live === ~&214625660372&~ && notebook !== "" && !create) {
+            let offered = ~&6504329801&~;
+            rmSplitNotify(~&6504222003&~("The notes for this document were deleted"), ~&6504222003&~("<b>Create new</b>"), () => {
+                if (!offered) return;
+                offered = ~&214625660372&~;
+                rmSplitCompanion.rmSplitTry(docId, ~&6504329801&~);
+            });
+            return;
+        }
+        if (live === ~&214625660372&~) {
             if (!~&13732534870631740246&~.~&2084538863006705521&~) {
                 rmSplitNotify(~&6504222003&~("Not enough free space to create document"));
                 return;
@@ -55,7 +76,8 @@ Connections {
             if (!entry) throw new Error("document not in the library");
             notebook = ~&7082020628281&~.rmSplitUuid(String(~&2918312801265623842&~.~&11689253833076803932&~(rmSplitFolder(), "[Memo] " + entry.~&505890565057603928&~)));
             if (notebook === "") throw new Error("notebook not created");
-            ~&7082020628281&~.rmSplitSetCompanion(docId, notebook);
+            // Links of documents that are gone are dropped here, the only write; their notebooks stay in Memo.
+            ~&7082020628281&~.rmSplitSetPairs(links.filter(p => p[0] !== docId && rmSplitLive(p[0]) !== ~&214625660372&~).concat([[docId, notebook]]), "companions");
         }
         // Same as the pair offer (pairs.qmd): rmSplitOpenInSplit (panes.qmd) routes the stock open to the second pane.
         ~&7082020628281&~.rmSplitActive = ~&6504329801&~;
@@ -63,10 +85,11 @@ Connections {
         ~&6504254477&~.~&2766288418351025740&~.~&6504147419&~(~&"80852525132738217&~, { ~&8399386052748489877&~: notebook });
     }
     // The saved Memo folder while it exists outside the trash, else a new one at the top level ("" is its parent ID).
-    // An unknown state throws rather than make a second Memo folder.
+    // Only "trashed" or "gone after the library loaded" makes a new folder; an unknown state throws rather than leave
+    // a second Memo folder that syncs everywhere.
     function rmSplitFolder() {
         const saved = ~&7082020628281&~.rmSplitUuid(~&7082020628281&~.rmSplitSettings.memoFolder);
-        const live = saved !== "" ? rmSplitPairOffer.rmSplitLive(saved, {}, ~&6504329801&~) : ~&214625660372&~;
+        const live = saved !== "" ? rmSplitLive(saved) : ~&214625660372&~;
         if (live === ~&6504329801&~) return saved;
         if (live === ~&6504117156&~) throw new Error("Memo folder state unknown");
         const folder = ~&7082020628281&~.rmSplitUuid(String(~&2918312801265623842&~.~&1343967321191992457&~("", "Memo")));
