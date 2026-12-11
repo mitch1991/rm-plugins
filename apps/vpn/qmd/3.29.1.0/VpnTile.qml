@@ -70,10 +70,12 @@ RowLayout {
     QuickSettingsToggle {
         id: toggleButton
         objectName: "rmVpnToggle"
-        Accessible.name: qsTr("VPN")
         // Not stock icons: installed next to this file (a globe, so it does not read as a lock). The alert variant
         // marks a failed command or the error state, so a broken tunnel never looks connected.
+        // A plain absolute path, not a file:// URL: xochitl's C++ icon loader logs "Could not find" for the URL form.
+        // (There is also no Accessible attached type in xochitl's Qt, so the toggle carries no Accessible.name.)
         iconSource: Qt.resolvedUrl(tile.failed || tile.vpn.state === "error" ? "vpn-network-error.svg" : "vpn-network.svg")
+                        .toString().replace("file://", "")
         // Only a working tunnel is selected: Connecting is not connected yet.
         selected: tile.vpn.state === "on"
         onClicked: tile.toggle()

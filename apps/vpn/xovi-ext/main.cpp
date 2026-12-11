@@ -1,7 +1,6 @@
 // xovi entry points, same shape as qt-command-executor (rm-xovi-extensions).
 #include <QQmlEngine>
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
 
 #include "RmVpn.h"
@@ -16,7 +15,8 @@ extern "C" char _xovi_shouldLoad()
     // Only attach to xochitl, not to every process that inherits LD_PRELOAD. A Qt symbol check would not do: this
     // library itself pulls QtCore and QtGui into any process, including Qt console tools.
     if (std::strcmp(program_invocation_short_name, "xochitl") != 0) {
-        std::puts("[rm-vpn]: Not xochitl. Refusing to load.");
+        // Stay silent: xochitl's child CLIs (e.g. the userauth one) inherit LD_PRELOAD and their stdout is parsed as
+        // JSON, so any output here breaks sign-in and sync.
         return 0;
     }
     return 1;
