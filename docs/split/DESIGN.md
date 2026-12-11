@@ -146,16 +146,30 @@ The file lives in the user-data directory, not the install directory, as in the 
 ([vpn/DESIGN.md](../vpn/DESIGN.md) §9). Then uninstall can remove every installed file and keep the user's pairs.
 `uninstall.sh --purge` also removes the data.
 
-**Device check (S9).** The Settings type must accept a file path (`location` in QtCore or `fileName` in
-Qt.labs.settings). If xochitl's Qt allows neither, we store the same keys under the `rmSplit` category of xochitl's
-default settings file. Stock ignores those keys, and the user guide documents them.
+**Own file (S9).** The patch sets `location` on its QtCore Settings (Qt 6.5+; xochitl 3.29.1.0 links Qt 6.10), so
+the keys live in `split.conf`. If a device shows otherwise, the fallback is the `rmSplit` category of xochitl's
+default settings file: stock ignores those keys. S6–S8 used that fallback, so a divider share saved before S9 is not
+carried over (pre-release only).
 
 **Input checks.** Each ID read back must match the UUID pattern. Each pair must reference documents that still exist
 and are not trashed. Anything else is dropped quietly: no error and no crash (S9, S10). The divider share is clamped
 to 0.1–0.9 (S8).
 
 **Dead keys.** S8 removed `splitInStandardOrientation` (the S6 axis flip). Settings cannot delete a key, so it may stay
-in the file of anyone who used S6. Stock and the patch ignore it; `uninstall.sh --purge` (S11) removes the whole `rmSplit` group, this key included.
+in xochitl's default file for anyone who used S6. Stock and the patch ignore it; `uninstall.sh --purge` (S11) removes the whole `rmSplit` group there too.
+
+### Pair presets (S9)
+
+| Item | Behaviour |
+|---|---|
+| Keys | `pairs`: JSON list of `[first, second]` document IDs. `offerPartner`: the offer setting, default on. |
+| Save / forget | Quick settings row (§5), while split is on: **Save pair** when both panes hold a document, **Forget pair** when that pair is saved. One partner per document: saving replaces any pair either document was in. |
+| Offer | When a document opens in the first pane and has a saved partner that is not already open, a card offers **Open**, **Not now**, **Forget pair** and **Don't ask**. Open turns split on and opens the partner in the second pane through the stock open path, as the library's "Split view" action does (§4). |
+| Setting | **Don't ask** sets `offerPartner` off. Saving a pair turns it back on, so the user never needs to edit the file. |
+| Dropped pairs | On each first-pane open, every pair with a document that `Library.entryForId` no longer knows, or whose parent chain reaches the trash, is removed without a message. If the lookup itself throws, the pair is kept, nothing is offered and only the log shows a warning. |
+| Helper | None. Pure QML in Values (`settings.qmd`) and MainView (`pairs.qmd`), so there is no native component to pin. |
+
+The check runs only after a document has opened, so the library is loaded and a missing entry really is gone.
 
 ## 7. Firmware gating
 

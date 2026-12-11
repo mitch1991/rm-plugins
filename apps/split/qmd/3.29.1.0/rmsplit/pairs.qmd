@@ -1,0 +1,129 @@
+; SPDX-License-Identifier: GPL-2.0-only
+; rm-plugins (see apps/split/NOTICE). Pair presets (DESIGN §6, S9). MainView publishes the IDs of the documents open in
+; the two panes, and when a document opens in the first pane it offers to reopen the saved partner in split view.
+; Pairs with a deleted or trashed document are dropped quietly. Hashed names read from xochitl 3.29.1.0 on the device:
+; MainView root, documentView (Loader), DocumentView.document.id, Library.entryForId / parentIdForId (null for a
+; missing document; "trash" is the trash's ID, "" the top level), and the stock open path menu.qmd uses.
+AFFECT [[2328484894988065446]]
+TRAVERSE ?#[[6504254477]]
+LOCATE AFTER ALL
+INSERT {
+Binding {
+    target: ~&7082020628281&~
+    property: "rmSplitFirstId"
+    value: ~&7082020628281&~.rmSplitUuid(~&15793094956877902211&~.~&6503936152&~?.~&7712934851008712&~?.~&5972374&~)
+}
+Binding {
+    target: ~&7082020628281&~
+    property: "rmSplitSecondId"
+    value: ~&7082020628281&~.rmSplitActive ? ~&7082020628281&~.rmSplitUuid(rmSplitView.~&6503936152&~?.~&7712934851008712&~?.~&5972374&~) : ""
+}
+Rectangle {
+    ~&5972374&~: rmSplitPairOffer
+    // The saved partner of the first pane's document while the offer shows, else "".
+    property ~&7083178290016&~ rmSplitPartner: ""
+    // true: the document exists and is not in the trash (or a trashed folder); false: deleted or trashed;
+    // null: the lookup failed, so the pair is kept and nothing is offered.
+    function rmSplitLive(docId) {
+        try {
+            if (!~&233694067165438&~.~&8399431778896295215&~(docId)) return ~&214625660372&~;
+            let parentId = docId;
+            for (let depth = 0; depth < 64; depth++) {
+                parentId = String(~&233694067165438&~.~&5545873225921991060&~(parentId));
+                if (parentId === "trash") return ~&214625660372&~;
+                if (parentId === "") return ~&6504329801&~;
+            }
+            return ~&6504329801&~;
+        } catch (e) {
+            console.warn("rmSplit: cannot look up document", docId, e);
+            return ~&6504117156&~;
+        }
+    }
+    // Runs only when a document opens in the first pane, so the library is loaded and a missing entry really is gone.
+    function rmSplitCheck() {
+        rmSplitPartner = "";
+        const first = ~&7082020628281&~.rmSplitFirstId;
+        if (first === "") return;
+        const pairs = ~&7082020628281&~.rmSplitPairs();
+        const kept = pairs.filter(p => rmSplitLive(p[0]) !== ~&214625660372&~ && rmSplitLive(p[1]) !== ~&214625660372&~);
+        if (kept.length !== pairs.length) ~&7082020628281&~.rmSplitSetPairs(kept);
+        if (!~&7082020628281&~.rmSplitSettings.offerPartner) return;
+        const partner = ~&7082020628281&~.rmSplitPartnerOf(first);
+        if (partner !== "" && partner !== ~&7082020628281&~.rmSplitSecondId && rmSplitLive(partner) === ~&6504329801&~)
+            rmSplitPartner = partner;
+    }
+    // Same as "Split view" in the library (menu.qmd): split on, second pane active, then the stock open path, which
+    // rmSplitOpenInSplit (panes.qmd) routes to the second pane.
+    function rmSplitOpenPartner() {
+        const partner = rmSplitPartner;
+        rmSplitPartner = "";
+        ~&7082020628281&~.rmSplitActive = ~&6504329801&~;
+        ~&7082020628281&~.rmSplitSecondActive = ~&6504329801&~;
+        ~&6504254477&~.~&2766288418351025740&~.~&6504147419&~(~&"80852525132738217&~, { ~&8399386052748489877&~: partner });
+    }
+    Connections {
+        target: ~&7082020628281&~
+        function onRmSplitFirstIdChanged() { rmSplitPairOffer.rmSplitCheck(); }
+        function onRmSplitSecondIdChanged() {
+            if (~&7082020628281&~.rmSplitSecondId === rmSplitPairOffer.rmSplitPartner) rmSplitPairOffer.rmSplitPartner = "";
+        }
+    }
+    // Never over the passcode screen.
+    ~&233748328658231&~: rmSplitPartner !== "" && !~&6504254477&~.~&9729068523592542297&~.~&8400180753700265146&~
+    z: 100
+    ~&233721384511543&~.~&12826966400293002612&~: ~&7083038346995&~.~&12826966400293002612&~
+    ~&233721384511543&~.~&7082507142622&~: ~&7083038346995&~.~&7082507142622&~
+    ~&233721384511543&~.~&15692798426932296956&~: 96
+    ~&214646099849&~: Math.min(~&7083038346995&~.~&214646099849&~ - 48, rmSplitOfferColumn.~&12921149980962105220&~ + 64)
+    ~&7082729686082&~: rmSplitOfferColumn.~&2122835675838176157&~ + 48
+    color: "white"
+    border.color: "black"
+    border.width: 2
+    radius: 8
+    // Taps on the card must not reach the page below it.
+    MouseArea {
+        ~&233721384511543&~.~&6503816592&~: ~&7083038346995&~
+    }
+    Column {
+        ~&5972374&~: rmSplitOfferColumn
+        ~&233721384511543&~.~&7712879746914881&~: ~&7083038346995&~
+        spacing: 24
+        Text {
+            ~&233721384511543&~.~&12826966400293002612&~: ~&7083038346995&~.~&12826966400293002612&~
+            ~&6504315758&~: ~&6504222003&~("Open the saved pair in split view?")
+            font.pixelSize: 32
+        }
+        Row {
+            spacing: 16
+            ~&425121728314878811&~.~&7081261925573&~ {
+                ~&6504315758&~: ~&6504222003&~("Open")
+                ~&6504337259&~: ~&254477762679831355&~.~&7081261925573&~.~&233740920352621&~
+                ~&254542236275632405&~: { rmSplitPairOffer.rmSplitOpenPartner(); }
+            }
+            ~&425121728314878811&~.~&7081261925573&~ {
+                ~&6504315758&~: ~&6504222003&~("Not now")
+                ~&6504337259&~: ~&254477762679831355&~.~&7081261925573&~.~&254547519794454865&~
+                ~&254542236275632405&~: { rmSplitPairOffer.rmSplitPartner = ""; }
+            }
+            ~&425121728314878811&~.~&7081261925573&~ {
+                ~&6504315758&~: ~&6504222003&~("Forget pair")
+                ~&6504337259&~: ~&254477762679831355&~.~&7081261925573&~.~&254547519794454865&~
+                ~&254542236275632405&~: {
+                    ~&7082020628281&~.rmSplitForgetPair(~&7082020628281&~.rmSplitFirstId);
+                    rmSplitPairOffer.rmSplitPartner = "";
+                }
+            }
+            ~&425121728314878811&~.~&7081261925573&~ {
+                ~&6504315758&~: ~&6504222003&~("Don't ask")
+                ~&6504337259&~: ~&254477762679831355&~.~&7081261925573&~.~&254547519794454865&~
+                ~&254542236275632405&~: {
+                    ~&7082020628281&~.rmSplitSettings.offerPartner = ~&214625660372&~;
+                    rmSplitPairOffer.rmSplitPartner = "";
+                }
+            }
+        }
+    }
+}
+}
+END TRAVERSE
+END AFFECT
