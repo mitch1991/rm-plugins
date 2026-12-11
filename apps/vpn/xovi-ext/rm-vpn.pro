@@ -8,4 +8,4 @@ CONFIG += c++17
 QT += quick qml network
 
 SOURCES += main.cpp RmVpn.cpp Protocol.cpp
-HEADERS += RmVpn.h Protocol.h
+HEADERS += Gate.h RmVpn.h Protocol.h

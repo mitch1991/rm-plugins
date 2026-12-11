@@ -52,6 +52,13 @@ RowLayout {
     // request to the one in onCompleted.
     property bool completed: false
     onShownChanged: if (shown && completed) vpn.refresh()
+    // A plain absolute path, not a file:// URL: xochitl's C++ icon loader logs "Could not find" for the URL form.
+    // resolvedUrl percent-encodes, so decode; any other scheme (e.g. qrc:) is passed through unchanged.
+    readonly property string iconDir: {
+        const u = Qt.resolvedUrl(".").toString();
+        return u.startsWith("file://") ? decodeURIComponent(u.substring(7)) : u;
+    }
+
     Component.onCompleted: {
         completed = true;
         vpn.refresh();
@@ -70,10 +77,9 @@ RowLayout {
     QuickSettingsToggle {
         id: toggleButton
         objectName: "rmVpnToggle"
-        Accessible.name: qsTr("VPN")
         // Not stock icons: installed next to this file (a globe, so it does not read as a lock). The alert variant
         // marks a failed command or the error state, so a broken tunnel never looks connected.
-        iconSource: Qt.resolvedUrl(tile.failed || tile.vpn.state === "error" ? "vpn-network-error.svg" : "vpn-network.svg")
+        iconSource: tile.iconDir + (tile.failed || tile.vpn.state === "error" ? "vpn-network-error.svg" : "vpn-network.svg")
         // Only a working tunnel is selected: Connecting is not connected yet.
         selected: tile.vpn.state === "on"
         onClicked: tile.toggle()
