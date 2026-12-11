@@ -267,6 +267,21 @@ jobs:
           rm -f "$RUNNER_TEMP/qmd-test.log"
           if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
 
+  # Install and uninstall scripts of the split plugin against a fake root (tools/test-split-install.sh).
+  split-install-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: install.sh and uninstall.sh
+        run: sh tools/test-split-install.sh
+      - name: cleanup
+        if: always()
+        # Skipped when checkout failed: then nothing was started and the script is not there.
+        run: if [ -f tools/ci-cleanup.sh ]; then sh tools/ci-cleanup.sh "$JOB_LABEL"; fi
+
   # Parses every .qmd under apps/*/qmd/ (tools/qmd-check.sh). On the tablet one patch that fails to load rolls back the
   # other patches to the same file, so a broken patch must not ship. SYNTAX ONLY: hashes and identifiers are checked
   # against xochitl on the device (docs/split/TASKS.md S3, S13).
