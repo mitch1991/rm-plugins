@@ -9,7 +9,6 @@ SLOT rmSplitConfigProperties
 INSERT {
 	property ~&197088788&~ secondToolbarHorizontalPosition: 1
 	property ~&197088788&~ secondToolbarPortraitPosition: 3
-	property ~&6503679477&~ splitInStandardOrientation: ~&6504329801&~
 	property ~&7082585429636&~ portraitSplitQuotient: 0.5
 	property ~&7082585429636&~ horizontalSplitQuotient: 0.5
 }
@@ -19,7 +18,15 @@ TRAVERSE ?#[[6504254477]]
 LOCATE BEFORE ALL
 INSERT {
 readonly property ~&6503679477&~ rmSplitOpenInSplit: ~&7082020628281&~.rmSplitSecondActive
-property ~&6503679477&~ rmSplitPortrait: ~&495572996767745525&~.~&14593461789319363686&~ ? ~&7082020628281&~.rmSplitSettings.splitInStandardOrientation : !~&7082020628281&~.rmSplitSettings.splitInStandardOrientation
+readonly property ~&6503679477&~ rmSplitPortrait: ~&495572996767745525&~.~&14593461789319363686&~
+// Swap and presets (DESIGN §5): the panes move, the documents stay open. Swap only while both panes are split.
+readonly property ~&6503679477&~ rmSplitSwap: ~&7082020628281&~.rmSplitSwapped && ~&7713694313857736&~.rmSplitFirstSplit
+readonly property ~&7082585429636&~ rmSplitFirstShare: rmSplitSwap ? 1 - ~&7082020628281&~.rmSplitShare : ~&7082020628281&~.rmSplitShare
+Binding {
+    target: ~&7082020628281&~
+    property: "rmSplitLayoutPortrait"
+    value: rmSplitPortrait
+}
 }
 REDEFINE [[7713401573498017]]
             LOCATE AFTER STREAM / }){ / INSERT {
@@ -39,10 +46,10 @@ INSERT {
 	~&8397993708429497603&~ {
 	~&5972374&~: rmSplitRoot
 		readonly property ~&6503679477&~ rmSplitSecondView: ~&6504329801&~
-		~&214646099849&~: !~&7082020628281&~.rmSplitActive || rmSplitPortrait ? ~&7083038346995&~.~&214646099849&~ : ~&7083038346995&~.~&214646099849&~*(1-~&7082020628281&~.rmSplitSettings.horizontalSplitQuotient)
-		~&7082729686082&~: ~&7082020628281&~.rmSplitActive && rmSplitPortrait ? ~&7083038346995&~.~&7082729686082&~*(1-~&7082020628281&~.rmSplitSettings.portraitSplitQuotient) : ~&7083038346995&~.~&7082729686082&~
-		~&233721384511543&~.~&6504027668&~: rmSplitPortrait ? ~&7713694313857736&~.~&6504027668&~ : ~&7713694313857736&~.~&214640173127&~
-		~&233721384511543&~.~&197100796&~: rmSplitPortrait ? ~&7713694313857736&~.~&7082507142622&~ : ~&7713694313857736&~.~&197100796&~
+		~&214646099849&~: !~&7082020628281&~.rmSplitActive || rmSplitPortrait ? ~&7083038346995&~.~&214646099849&~ : ~&7083038346995&~.~&214646099849&~*(1-rmSplitFirstShare)
+		~&7082729686082&~: ~&7082020628281&~.rmSplitActive && rmSplitPortrait ? ~&7083038346995&~.~&7082729686082&~*(1-rmSplitFirstShare) : ~&7083038346995&~.~&7082729686082&~
+		~&180993&~: rmSplitPortrait || rmSplitSwap ? 0 : ~&7713694313857736&~.~&214646099849&~
+		~&180994&~: !rmSplitPortrait || rmSplitSwap ? 0 : ~&7713694313857736&~.~&7082729686082&~
 		~&6503711953&~: ~&6504329801&~
 		~&233748328658231&~: ~&7082020628281&~.rmSplitActive
 		~&214626153769&~: ~&233748328658231&~
@@ -94,6 +101,7 @@ INSERT {
                         if (!~&7082020628281&~.rmSplitActive) {
                             ~&7082020628281&~.rmSplitSecondActive = ~&214625660372&~;
                             ~&7082020628281&~.rmSplitToolsSecond = 0;
+                            ~&7082020628281&~.rmSplitSwapped = ~&214625660372&~;
                         }
                         if (!~&7082020628281&~.rmSplitActive && rmSplitView.~&6503936152&~?.~&6314931342349002257&~)
                             rmSplitView.~&6503936152&~.~&214622501183&~();
@@ -102,7 +110,12 @@ INSERT {
                 // Closing the second document shows the navigator again: the first pane gets focus back, so
                 // currentDocumentView never points at an empty pane.
                 readonly property ~&6503679477&~ rmSplitHasDocument: !!rmSplitView.~&6503936152&~?.~&6314931342349002257&~
-                onRmSplitHasDocumentChanged: { if (!rmSplitHasDocument) ~&7082020628281&~.rmSplitSecondActive = ~&214625660372&~ }
+                onRmSplitHasDocumentChanged: {
+                    if (!rmSplitHasDocument) {
+                        ~&7082020628281&~.rmSplitSecondActive = ~&214625660372&~;
+                        ~&7082020628281&~.rmSplitSwapped = ~&214625660372&~;
+                    }
+                }
                 property ~&197102514&~ ~&8210102505884208147&~: ~&6504117156&~
                 property ~&197102514&~ ~&4161736167111118684&~: () => { rmSplitView.~&6503936152&~.~&16350670950752674586&~(~&8210102505884208147&~); }
                 ~&7713401454751279&~: {
@@ -117,7 +130,7 @@ INSERT {
                 ~&14175747548438644067&~ {
                     ~&5972374&~: rmSplitViewItem
 		    readonly property ~&197102514&~ rmSplitViewRoot: rmSplitRoot
-		    readonly property ~&6503679477&~ rmSplitQsGesture: ~&7082020628281&~.rmSplitActive && !rmSplitPortrait
+		    readonly property ~&6503679477&~ rmSplitQsGesture: ~&7082020628281&~.rmSplitActive && rmSplitPortrait === rmSplitSwap
                     ~&7713433736001692&~: ~&6504254477&~.~&7713433736001692&~
                     ~&14054373467553779636&~: ~&6504254477&~.~&14054373467553779636&~
                     ~&14259564207776773479&~: ~&6504254477&~.~&14259564207776773479&~
@@ -183,6 +196,8 @@ INSERT {
 Rectangle {
     color: "black"
     ~&233748328658231&~: ~&7082020628281&~.rmSplitActive && ~&7082020628281&~.rmSplitSecondActive
+    ~&180993&~: !rmSplitPortrait && rmSplitSwap ? ~&7083038346995&~.~&214646099849&~ - 4 : 0
+    ~&180994&~: rmSplitPortrait && rmSplitSwap ? ~&7083038346995&~.~&7082729686082&~ - 4 : 0
     ~&214646099849&~: rmSplitPortrait ? ~&7083038346995&~.~&214646099849&~ : 4
     ~&7082729686082&~: rmSplitPortrait ? 4 : ~&7083038346995&~.~&7082729686082&~
 }
@@ -196,8 +211,10 @@ INSERT {
 readonly property ~&6503679477&~ rmSplitSecondView: ~&214625660372&~
 // The first pane is really split (not full size): split on, and not the navigator without a split document.
 readonly property ~&6503679477&~ rmSplitFirstSplit: ~&7082020628281&~.rmSplitActive && !(!rmSplitView.~&6503936152&~?.~&6314931342349002257&~ && ~&456860916926733567&~.~&6503241380&~.~&7081907567135&~ === ~&456860916926733567&~.~&8399230650759125120&~)
-~&214646099849&~: rmSplitPortrait || !~&7082020628281&~.rmSplitActive || (!rmSplitView.~&6503936152&~?.~&6314931342349002257&~ && ~&456860916926733567&~.~&6503241380&~.~&7081907567135&~ === ~&456860916926733567&~.~&8399230650759125120&~) ? ~&7083038346995&~.~&214646099849&~ : ~&7083038346995&~.~&214646099849&~*~&7082020628281&~.rmSplitSettings.horizontalSplitQuotient
-~&7082729686082&~: rmSplitPortrait && ~&7082020628281&~.rmSplitActive && !(!rmSplitView.~&6503936152&~?.~&6314931342349002257&~ && ~&456860916926733567&~.~&6503241380&~.~&7081907567135&~ === ~&456860916926733567&~.~&8399230650759125120&~) ? ~&7083038346995&~.~&7082729686082&~*~&7082020628281&~.rmSplitSettings.portraitSplitQuotient : ~&7083038346995&~.~&7082729686082&~
+~&214646099849&~: !rmSplitPortrait && rmSplitFirstSplit ? ~&7083038346995&~.~&214646099849&~*rmSplitFirstShare : ~&7083038346995&~.~&214646099849&~
+~&7082729686082&~: rmSplitPortrait && rmSplitFirstSplit ? ~&7083038346995&~.~&7082729686082&~*rmSplitFirstShare : ~&7083038346995&~.~&7082729686082&~
+~&180993&~: !rmSplitPortrait && rmSplitSwap ? ~&7083038346995&~.~&214646099849&~ - ~&214646099849&~ : 0
+~&180994&~: rmSplitPortrait && rmSplitSwap ? ~&7083038346995&~.~&7082729686082&~ - ~&7082729686082&~ : 0
 }
 LOCATE AFTER ALL
 INSERT {
@@ -217,8 +234,8 @@ INSERT {
 Rectangle {
     color: "black"
     ~&233748328658231&~: ~&7713694313857736&~.rmSplitFirstSplit && !~&7082020628281&~.rmSplitSecondActive
-    ~&180993&~: rmSplitPortrait ? 0 : ~&7083038346995&~.~&214646099849&~ - 4
-    ~&180994&~: rmSplitPortrait ? ~&7083038346995&~.~&7082729686082&~ - 4 : 0
+    ~&180993&~: rmSplitPortrait || rmSplitSwap ? 0 : ~&7083038346995&~.~&214646099849&~ - 4
+    ~&180994&~: !rmSplitPortrait || rmSplitSwap ? 0 : ~&7083038346995&~.~&7082729686082&~ - 4
     ~&214646099849&~: rmSplitPortrait ? ~&7083038346995&~.~&214646099849&~ : 4
     ~&7082729686082&~: rmSplitPortrait ? 4 : ~&7083038346995&~.~&7082729686082&~
 }
@@ -248,7 +265,7 @@ TRAVERSE ?#[[14771436816723967378]]
 LOCATE AFTER ALL
 INSERT {
 readonly property ~&197102514&~ rmSplitViewRoot: ~&7713694313857736&~
-readonly property ~&6503679477&~ rmSplitQsGesture: !~&7082020628281&~.rmSplitActive || rmSplitPortrait
+readonly property ~&6503679477&~ rmSplitQsGesture: !~&7082020628281&~.rmSplitActive || rmSplitPortrait !== rmSplitSwap
 }
 END TRAVERSE
 END AFFECT

@@ -74,8 +74,7 @@ S13), because the hashtab is generated there.
 independently, and you can write in both. Entering and leaving split view goes through the normal UI. Sizes are
 derived from the screen instead of a hard-coded `1620`. The entry file `zz_rmsplit.qmd` starts with the exact line
 `VERSION 3.29.1.0`, and the files it `LOAD`s (`rmsplit/`, which qt-resource-rebuilder does not scan) inherit it. xochitl's
-own QML is never committed, only hashed `.qmd` patches. Interim: a long press on the split toggle swaps the layout in
-both orientations (DESIGN §4). Exit deactivates the second view's Loader (DESIGN §4). The S6 device checklist checks
+own QML is never committed, only hashed `.qmd` patches. Exit deactivates the second view's Loader (DESIGN §4). The S6 device checklist checks
 memory after exit.
 
 **S7–S10 Features.** S7 is a visible active-pane indicator, with the toolbar matching the active pane (DESIGN §4).

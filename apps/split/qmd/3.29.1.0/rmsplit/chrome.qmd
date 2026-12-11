@@ -74,8 +74,9 @@ LOCATE AFTER ALL INSERT {
 END TRAVERSE
 TRAVERSE ?#[[14500576802168220354]]
 LOCATE AFTER ALL INSERT {
-property ~&6503679477&~ rmSplitPortrait: ~&495572996767745525&~.~&14593461789319363686&~ ? ~&7082020628281&~.rmSplitSettings.splitInStandardOrientation : !~&7082020628281&~.rmSplitSettings.splitInStandardOrientation
-~&233748328658231&~: !~&7082020628281&~.rmSplitActive || ( rmSplitSecondNavigator ? !rmSplitPortrait : rmSplitPortrait)
+property ~&6503679477&~ rmSplitPortrait: ~&495572996767745525&~.~&14593461789319363686&~
+// The status bar shows in the top or right pane, which swap exchanges (DESIGN §5).
+~&233748328658231&~: !~&7082020628281&~.rmSplitActive || ( rmSplitSecondNavigator ? rmSplitPortrait === ~&7082020628281&~.rmSplitSwapped : rmSplitPortrait !== ~&7082020628281&~.rmSplitSwapped)
 }
 END TRAVERSE
 END AFFECT
@@ -132,11 +133,11 @@ REPLACE [[14953652214069020552]] WITH {
 	~&7712130752583461&~ {
 		~&5972374&~: rmSplitToolbarPositioner
 		property ~&6503679477&~ ~&14593461789319363686&~ : ~&14259564207776773479&~.~&8399943657237507093&~.~&14593461789319363686&~
-		property ~&197088788&~ ~&7713446884515614&~: (~&14593461789319363686&~ && ~&7082020628281&~.rmSplitSettings.splitInStandardOrientation) || (!~&14593461789319363686&~ && !~&7082020628281&~.rmSplitSettings.splitInStandardOrientation )? ~&7082020628281&~.rmSplitSettings.secondToolbarPortraitPosition : ~&7082020628281&~.rmSplitSettings.secondToolbarHorizontalPosition
+		property ~&197088788&~ ~&7713446884515614&~: ~&14593461789319363686&~ ? ~&7082020628281&~.rmSplitSettings.secondToolbarPortraitPosition : ~&7082020628281&~.rmSplitSettings.secondToolbarHorizontalPosition
 		property ~&197088788&~ ~&8399947275354039176&~: 0
 		onPreferenceChanged: {
 			~&5972376&~(!~&233745975898428&~.~&7712938630327660&~) {
-				~&5972376&~ ((~&14593461789319363686&~ && ~&7082020628281&~.rmSplitSettings.splitInStandardOrientation) || (!~&14593461789319363686&~ && !~&7082020628281&~.rmSplitSettings.splitInStandardOrientation)) {
+				~&5972376&~ (~&14593461789319363686&~) {
 					~&7082020628281&~.rmSplitSettings.secondToolbarPortraitPosition = ~&8399947275354039176&~;
 				} ~&6503784146&~ {
 					~&7082020628281&~.rmSplitSettings.secondToolbarHorizontalPosition = ~&8399947275354039176&~;

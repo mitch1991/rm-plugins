@@ -86,8 +86,8 @@ the second pane gets it. No upstream patch touches that bar, so its names were r
 and hashed with the device hashtab. Split view **always starts off** after xochitl
 starts: the on/off state is not persisted, so a restart or crash never comes back into a half-loaded split.
 
-Until S8 makes the layout per orientation, a long press on the toggle swaps the layout in both orientations (an S6
-interim behaviour that S8 replaces).
+The split follows the device: top/bottom in portrait, left/right in landscape. S8 dropped the S6 interim long press
+that flipped this axis (and its `splitInStandardOrientation` key); a long press on the toggle now swaps the panes (§5).
 
 **Exit.** Toggle off, or close the second pane's document. The second document is closed through the stock close path
 (which saves). The Loader's `active` is set to `false`, and `sourceComponent` stays set: the navigator sets the
@@ -100,13 +100,26 @@ starts stock.
 
 ## 5. Swap and divider presets
 
-**Swap** exchanges the panes' **positions**, not their documents: a `swapped` flag flips the layout. Both documents
-stay open, so page, zoom and unsaved strokes cannot be lost. Reopening the documents in the other view was rejected:
-it means two saves and two opens per swap, plus restoring page and zoom by hand.
+**Swap** exchanges the panes' **positions**, not their documents: `Values.rmSplitSwapped` moves the first pane to the
+bottom or right and the second to the top or left. Both documents stay open, so page, zoom and unsaved strokes cannot
+be lost. Reopening the documents in the other view was rejected. Checked in xochitl 3.29.1.0 (S8): `DocumentView.close()`
+saves only the scroll position in QML, then sets `document = null`, clears `Settings.lastOpen` and emits
+`documentClosed`. The strokes are written by C++ when the document is released, and zoom is not restored on reopen. A
+swap by reopening would mean two closes and two opens, and page and zoom restored by hand.
 
-**Divider presets:** 50/50 and 60/40, and 40/60 through swap. One ratio is stored per orientation (upstream already
-keeps `horizontalSplitQuotient` and `portraitSplitQuotient`). There is no free dragging: on e-ink it means many
-partial refreshes and no clear benefit.
+The swap is not saved, like split on/off. It is cleared when split turns off or the second document closes, and it only
+applies while both panes are split (`rmSplitSwap`). The active-pane bar, the status bar and the quick settings gesture
+follow the panes: the bar stays on the divider edge, and the status bar and gesture stay with the top or right pane.
+
+**Divider presets:** 50/50, 60/40 and 40/60. A preset is the **top or left** pane's share, so the label matches the
+screen whichever document is there; with swap, the first pane gets the rest. One share is stored per orientation in the
+existing keys: `portraitSplitQuotient` (portrait) and `horizontalSplitQuotient` (landscape). `Values.rmSplitShare` and
+`rmSplitSetShare()` pick the key for the current orientation, which MainView keeps in `Values.rmSplitLayoutPortrait`.
+There is no free dragging: on e-ink it means many partial refreshes and no clear benefit.
+
+**UI.** While split is on, quick settings shows a row below the stock toggle grid: Swap, 50/50, 60/40, 40/60 (the
+selected one highlighted). It sits where the VPN tile does; both insert after the grid, so either order works. A long
+press on the Split view toggle also swaps.
 
 ## 6. Storage
 
@@ -264,7 +277,7 @@ apps/split/
 | Tool count | Set by the active pane's toolbar only (issue #15) |
 | Split on/off | Not persisted. Always single view after a restart. |
 | Swap | Swap positions, not documents |
-| Divider | Presets 50/50 and 60/40 (40/60 by swap), one per orientation, no dragging |
+| Divider | Presets 50/50, 60/40 and 40/60 (top or left share), one per orientation, no dragging |
 | Storage | QML Settings in `/home/root/.local/share/rm-plugins/split/split.conf`. Never document metadata. |
 | Gating | `apps/split/qmd/<version>/`; entry file starts with exact `VERSION <version>`, its `LOAD`ed files inherit it; exact match in `install.sh` |
 | Install | Tethered, backup to the PC, manifest-based uninstall |

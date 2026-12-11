@@ -14,6 +14,16 @@ AFFECT [[1658694193319203921]]
             // Each pane's showableToolsCount (issue #15, DESIGN §4). Second is 0 while its toolbar does not exist.
             property ~&197088788&~ rmSplitToolsFirst: 0
             property ~&197088788&~ rmSplitToolsSecond: 0
+            // Swap (DESIGN §5): the first pane goes to the bottom or right. Not a setting, like rmSplitActive.
+            property ~&6503679477&~ rmSplitSwapped: ~&214625660372&~
+            // Divider preset (DESIGN §5): the top or left pane's share, one per orientation. panes.qmd keeps
+            // rmSplitLayoutPortrait in step with the device orientation, so quick settings can read and set it.
+            property ~&6503679477&~ rmSplitLayoutPortrait: ~&6504329801&~
+            readonly property ~&7082585429636&~ rmSplitShare: rmSplitLayoutPortrait ? rmSplitSettings.portraitSplitQuotient : rmSplitSettings.horizontalSplitQuotient
+            function rmSplitSetShare(share) {
+                if (rmSplitLayoutPortrait) rmSplitSettings.portraitSplitQuotient = share;
+                else rmSplitSettings.horizontalSplitQuotient = share;
+            }
             property ~&7712198086779994&~ rmSplitSettings: rmSplitSettings
             ~&7712198086779994&~ {
                 ~&5972374&~: rmSplitSettings
