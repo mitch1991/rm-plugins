@@ -75,9 +75,10 @@ maintainer before implementation.
 
 | Item | State |
 |---|---|
-| Repository | Docs (`README.md`, this file, `docs/vpn/`), a Cargo workspace (`crates/rm-common`) and CI (`.github/workflows/ci.yml`, `tools/ci-cleanup.sh`). No plugin code yet. |
+| Repository | Docs (`README.md`, this file, `docs/vpn/`), a Cargo workspace (`crates/rm-common`) and CI (`.github/workflows/ci.yml`, `tools/ci-cleanup.sh`). `apps/split/` holds the split view patch and scripts; the VPN has no installable code yet. |
 | VPN design | Written: [docs/vpn/DESIGN.md](vpn/DESIGN.md). Direction approved. |
 | Task plan | [docs/vpn/TASKS.md](vpn/TASKS.md): one PR per task, device tasks marked **DEVICE** |
+| Split view | Patch for 3.29.1.0, install/uninstall scripts, [user guide](split/USER.md) and [test plan](split/TESTPLAN.md) written. Device acceptance test (S13) next. Plan: [docs/split/TASKS.md](split/TASKS.md) |
 | CI | GitHub-hosted runners (`ubuntu-latest`) with Docker. Cleanup and runner security rules are in §1.3. |
 | Phase 0 spike | Not started |
 | xovi / AppLoad on the tablet | Not installed |
