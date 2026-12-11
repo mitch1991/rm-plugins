@@ -10,3 +10,8 @@ zz_rmsplit.qmd; the second toolbar's size check uses the screen instead of a fix
 
 Runs on xovi (https://github.com/asivery/xovi, LGPL-3.0) and qt-resource-rebuilder / qmldiff
 (https://github.com/asivery/rm-xovi-extensions) by asivery. They are not redistributed.
+
+The companion notebook (qmd/3.29.1.0/rmsplit/companion.qmd, "[Memo] <name>" in a "Memo" folder) is an idea from
+noel88/rmpp-split-doc (https://github.com/noel88/rmpp-split-doc), MIT License, Copyright (c) 2025 asivery, itself
+based on asivery's rm-hacks-qmd split_doc. Only the idea is reused, no code: rm-plugins creates the notebook through
+xochitl's own LibraryController calls and keeps the link in its own split.conf instead of files next to the documents.

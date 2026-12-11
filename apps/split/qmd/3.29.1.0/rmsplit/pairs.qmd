@@ -8,6 +8,29 @@ AFFECT [[2328484894988065446]]
 TRAVERSE ?#[[6504254477]]
 LOCATE AFTER ALL
 INSERT {
+// Library lookup shared by the pair offer (below) and the companion notebook (companion.qmd); each keeps its own
+// policy for a miss. "live": exists, not in the trash (or a trashed folder); "trash"; "missing": no library entry;
+// "unknown": broken parent chain or lookup error.
+QtObject {
+    ~&5972374&~: rmSplitLibrary
+    function rmSplitState(docId) {
+        try {
+            if (!~&233694067165438&~.~&8399431778896295215&~(docId)) return "missing";
+            let parentId = docId;
+            for (let depth = 0; depth < 64; depth++) {
+                const parent = ~&233694067165438&~.~&5545873225921991060&~(parentId);
+                if (parent === null || parent === undefined) return "unknown";
+                parentId = String(parent);
+                if (parentId === "trash") return "trash";
+                if (parentId === "") return "live";
+            }
+            return "unknown";
+        } catch (e) {
+            console.warn("rmSplit: cannot look up document", docId, e);
+            return "unknown";
+        }
+    }
+}
 Binding {
     target: ~&7082020628281&~
     property: "rmSplitFirstId"
@@ -28,24 +51,12 @@ Rectangle {
     // true: the document exists and is not in the trash (or a trashed folder); false: trashed, or missing on two
     // checks; null: unknown (first miss, broken parent chain, lookup error), so the pair is kept and nothing offered.
     function rmSplitLive(docId, missed) {
-        try {
-            if (!~&233694067165438&~.~&8399431778896295215&~(docId)) {
-                missed[docId] = ~&6504329801&~;
-                return rmSplitMissed[docId] ? ~&214625660372&~ : ~&6504117156&~;
-            }
-            let parentId = docId;
-            for (let depth = 0; depth < 64; depth++) {
-                const parent = ~&233694067165438&~.~&5545873225921991060&~(parentId);
-                if (parent === null || parent === undefined) return ~&6504117156&~;
-                parentId = String(parent);
-                if (parentId === "trash") return ~&214625660372&~;
-                if (parentId === "") return ~&6504329801&~;
-            }
-            return ~&6504117156&~;
-        } catch (e) {
-            console.warn("rmSplit: cannot look up document", docId, e);
-            return ~&6504117156&~;
+        const state = rmSplitLibrary.rmSplitState(docId);
+        if (state === "missing") {
+            missed[docId] = ~&6504329801&~;
+            return rmSplitMissed[docId] ? ~&214625660372&~ : ~&6504117156&~;
         }
+        return state === "live" ? ~&6504329801&~ : state === "trash" ? ~&214625660372&~ : ~&6504117156&~;
     }
     // Runs when a document opens in the first pane. Only the pair of that document is checked: one lookup per ID,
     // and pairs of other documents are never touched.
