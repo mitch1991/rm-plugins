@@ -20,12 +20,17 @@ INSERT {
 readonly property ~&6503679477&~ rmSplitOpenInSplit: ~&7082020628281&~.rmSplitSecondActive
 readonly property ~&6503679477&~ rmSplitPortrait: ~&495572996767745525&~.~&14593461789319363686&~
 // Swap and presets (DESIGN §5): the panes move, the documents stay open. Swap only while both panes are split.
-readonly property ~&6503679477&~ rmSplitSwap: ~&7082020628281&~.rmSplitSwapped && ~&7713694313857736&~.rmSplitFirstSplit
+readonly property ~&6503679477&~ rmSplitSwap: ~&7082020628281&~.rmSplitSwap
 readonly property ~&7082585429636&~ rmSplitFirstShare: rmSplitSwap ? 1 - ~&7082020628281&~.rmSplitShare : ~&7082020628281&~.rmSplitShare
 Binding {
     target: ~&7082020628281&~
     property: "rmSplitLayoutPortrait"
     value: rmSplitPortrait
+}
+Binding {
+    target: ~&7082020628281&~
+    property: "rmSplitCanSwap"
+    value: ~&7713694313857736&~.rmSplitFirstSplit
 }
 }
 REDEFINE [[7713401573498017]]

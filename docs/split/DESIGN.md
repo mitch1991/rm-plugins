@@ -107,18 +107,22 @@ saves only the scroll position in QML, then sets `document = null`, clears `Sett
 `documentClosed`. The strokes are written by C++ when the document is released, and zoom is not restored on reopen. A
 swap by reopening would mean two closes and two opens, and page and zoom restored by hand.
 
-The swap is not saved, like split on/off. It is cleared when split turns off or the second document closes, and it only
-applies while both panes are split (`rmSplitSwap`). The active-pane bar, the status bar and the quick settings gesture
+The swap is not saved, like split on/off. It is cleared when split turns off or the second document closes. It can be
+toggled, and applies, only while both panes are split: MainView publishes that as `Values.rmSplitCanSwap`, and every
+reader (pane geometry, bars, status bar, gesture, quick settings) uses `Values.rmSplitSwap`, the flag gated by it. The active-pane bar, the status bar and the quick settings gesture
 follow the panes: the bar stays on the divider edge, and the status bar and gesture stay with the top or right pane.
 
 **Divider presets:** 50/50, 60/40 and 40/60. A preset is the **top or left** pane's share, so the label matches the
 screen whichever document is there; with swap, the first pane gets the rest. One share is stored per orientation in the
 existing keys: `portraitSplitQuotient` (portrait) and `horizontalSplitQuotient` (landscape). `Values.rmSplitShare` and
-`rmSplitSetShare()` pick the key for the current orientation, which MainView keeps in `Values.rmSplitLayoutPortrait`.
+`rmSplitSetShare()` pick the key for the current orientation, which MainView publishes in `Values.rmSplitLayoutPortrait`
+through a Binding (xochitl rotates in QML, so `Screen` does not show it). Until MainView has run, or if its patch did
+not apply, that value is `null`: nothing is written and the quick settings row stays hidden. The share read back is
+clamped to 0.1–0.9 (§6), with 0.5 for a value that is not a number.
 There is no free dragging: on e-ink it means many partial refreshes and no clear benefit.
 
 **UI.** While split is on, quick settings shows a row below the stock toggle grid: Swap, 50/50, 60/40, 40/60 (the
-selected one highlighted). It sits where the VPN tile does; both insert after the grid, so either order works. A long
+selected one highlighted; Swap is disabled until both panes are split). It sits where the VPN tile does; both insert after the grid, so either order works. A long
 press on the Split view toggle also swaps.
 
 ## 6. Storage
@@ -147,7 +151,11 @@ Qt.labs.settings). If xochitl's Qt allows neither, we store the same keys under 
 default settings file. Stock ignores those keys, and the user guide documents them.
 
 **Input checks.** Each ID read back must match the UUID pattern. Each pair must reference documents that still exist
-and are not trashed. Anything else is dropped quietly: no error and no crash (S9, S10).
+and are not trashed. Anything else is dropped quietly: no error and no crash (S9, S10). The divider share is clamped
+to 0.1–0.9 (S8).
+
+**Dead keys.** S8 removed `splitInStandardOrientation` (the S6 axis flip). Settings cannot delete a key, so it may stay
+in the file of anyone who used S6. Stock and the patch ignore it; `uninstall.sh --purge` (S11) removes the whole `rmSplit` group, this key included.
 
 ## 7. Firmware gating
 
@@ -204,7 +212,7 @@ and are not trashed. Anything else is dropped quietly: no error and no crash (S9
 | `._*` files make qmldiff log invalid UTF-8 | `install.sh` removes them before copying |
 | `ReferenceError: Values is not defined` in `Toolbar.qml` | `common` import in the toolbar patch, S7 (§4) |
 | Second pane's toolbar easy to miss | Active-pane indicator, S7 (§4) |
-| Wrong number of tools (issue #15) | Only the active pane's toolbar sets the count, S7 (§4) |
+| Wrong number of tools (issue #15) | Each toolbar stores its count; the provider gets the smaller one while split, S7 (§4) |
 | VPN coexistence not tested | Risk (§12). Both patch quick settings. Test in S13. |
 
 ## 10. Licence
@@ -274,7 +282,7 @@ apps/split/
 | Panes | Two: a second stock document view plus a navigator |
 | Current document | Rerouted through `currentDocumentView` |
 | Tool state | Per pane, made visible by the active-pane indicator |
-| Tool count | Set by the active pane's toolbar only (issue #15) |
+| Tool count | Smaller of the two panes' counts while split, first pane's in single view (issue #15) |
 | Split on/off | Not persisted. Always single view after a restart. |
 | Swap | Swap positions, not documents |
 | Divider | Presets 50/50, 60/40 and 40/60 (top or left share), one per orientation, no dragging |

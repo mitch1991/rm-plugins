@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: GPL-2.0-only
 ; Based on ingatellent/xovi-qmd-extensions 3.29/splitView.qmd at d8d50987 (GPL-2.0), modified by rm-plugins; see apps/split/NOTICE.
-; Enter/exit (DESIGN §4): one toggle slot for both panels. Long press swaps the panes while split is on (DESIGN §5).
+; Enter/exit (DESIGN §4): one toggle slot for both panels. Long press swaps the panes while both are split (DESIGN §5).
 ; The split always follows the device: top/bottom in portrait, left/right in landscape (S8 dropped the S6 flip).
 SLOT rmSplitQsToggle
 INSERT {
@@ -13,7 +13,7 @@ INSERT {
         ~&7082020628281&~.rmSplitActive = !~&7082020628281&~.rmSplitActive;
     }
     ~&383135108587212173&~: {
-        if (~&7082020628281&~.rmSplitActive) ~&7082020628281&~.rmSplitSwapped = !~&7082020628281&~.rmSplitSwapped;
+        if (~&7082020628281&~.rmSplitCanSwap) ~&7082020628281&~.rmSplitSwapped = !~&7082020628281&~.rmSplitSwapped;
     }
 }
 }
@@ -41,33 +41,38 @@ END AFFECT
 ; Swap and divider presets (DESIGN §5), a row below the stock toggle grid while split is on, at the place
 ; rm-vpn.qmd uses for its tile (both insert after the grid, so either order works). The window imports common
 ; (Values), ArkControls and ArkTokens. A preset is the top or left pane's share in the current orientation.
-AFFECT /qt/qml/xofm/modules/settings/qml/QuickSettingsWindow.qml
-    TRAVERSE BaseView > Item > Background > ColumnLayout#_layout > ColumnLayout#_toggleGrid
+; Hashed names (DESIGN §1): QuickSettingsWindow.qml, BaseView > Item > Background > ColumnLayout#_layout >
+; ColumnLayout#_toggleGrid; inside, RowLayout and ArkControls.Button with ArkTokens.Button.primary/secondary.
+AFFECT [[12542166428983872557]]
+    TRAVERSE [[7711468349764991]] > [[6502786168]] > [[8397788359424131273]] > [[14125623155555875541]]#[[233718721544006]] > [[14125623155555875541]]#[[471169070310690832]]
         LOCATE AFTER ALL
         INSERT {
-            RowLayout {
-                id: _rmSplitLayout
-                Layout.fillWidth: true
-                spacing: ArkTokens.Style.variable.platform.spacing.large
-                visible: Values.rmSplitActive
-                ArkControls.Button {
-                    objectName: "rmSplitSwap"
-                    Layout.fillWidth: true
-                    text: qsTr("Swap")
-                    type: Values.rmSplitSwapped ? ArkTokens.Button.primary : ArkTokens.Button.secondary
-                    onClicked: {
-                        Values.rmSplitSwapped = !Values.rmSplitSwapped;
+            ~&254501558939456351&~ {
+                ~&5972374&~: _rmSplitLayout
+                ~&7081629735527&~.~&254529418434902000&~: ~&6504329801&~
+                ~&233744706647566&~: ~&254477762679831355&~.~&214603824602&~.~&7713684474795983&~.~&7713442318223278&~.~&233744706647566&~.~&214632782036&~
+                // Hidden until MainView has published the orientation (rmSplitLayoutPortrait, settings.qmd).
+                ~&233748328658231&~: ~&7082020628281&~.rmSplitActive && ~&7082020628281&~.rmSplitLayoutPortrait !== null
+                ~&425121728314878811&~.~&7081261925573&~ {
+                    ~&8399878573055752961&~: "rmSplitSwap"
+                    ~&7081629735527&~.~&254529418434902000&~: ~&6504329801&~
+                    ~&6504315758&~: ~&6504222003&~("Swap")
+                    // Only while both panes are split: otherwise nothing would move and the flag would linger.
+                    ~&233726547792244&~: ~&7082020628281&~.rmSplitCanSwap
+                    ~&6504337259&~: ~&7082020628281&~.rmSplitSwap ? ~&254477762679831355&~.~&7081261925573&~.~&233740920352621&~ : ~&254477762679831355&~.~&7081261925573&~.~&254547519794454865&~
+                    ~&254542236275632405&~: {
+                        if (~&7082020628281&~.rmSplitCanSwap) ~&7082020628281&~.rmSplitSwapped = !~&7082020628281&~.rmSplitSwapped;
                     }
                 }
-                Repeater {
-                    model: [0.5, 0.6, 0.4]
-                    delegate: ArkControls.Button {
-                        Layout.fillWidth: true
-                        text: Math.round(modelData * 100) + "/" + Math.round(100 - modelData * 100)
+                ~&7712155293725601&~ {
+                    ~&214634455770&~: [0.5, 0.6, 0.4]
+                    ~&7712922269353028&~: ~&425121728314878811&~.~&7081261925573&~ {
+                        ~&7081629735527&~.~&254529418434902000&~: ~&6504329801&~
+                        ~&6504315758&~: Math.round(~&254539508423767444&~ * 100) + "/" + Math.round(100 - ~&254539508423767444&~ * 100)
                         // Stored as text by Settings, so compare with a tolerance.
-                        type: Math.abs(Values.rmSplitShare - modelData) < 0.01 ? ArkTokens.Button.primary : ArkTokens.Button.secondary
-                        onClicked: {
-                            Values.rmSplitSetShare(modelData);
+                        ~&6504337259&~: Math.abs(~&7082020628281&~.rmSplitShare - ~&254539508423767444&~) < 0.01 ? ~&254477762679831355&~.~&7081261925573&~.~&233740920352621&~ : ~&254477762679831355&~.~&7081261925573&~.~&254547519794454865&~
+                        ~&254542236275632405&~: {
+                            ~&7082020628281&~.rmSplitSetShare(~&254539508423767444&~);
                         }
                     }
                 }

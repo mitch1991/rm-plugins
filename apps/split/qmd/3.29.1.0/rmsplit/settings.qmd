@@ -16,11 +16,16 @@ AFFECT [[1658694193319203921]]
             property ~&197088788&~ rmSplitToolsSecond: 0
             // Swap (DESIGN §5): the first pane goes to the bottom or right. Not a setting, like rmSplitActive.
             property ~&6503679477&~ rmSplitSwapped: ~&214625660372&~
-            // Divider preset (DESIGN §5): the top or left pane's share, one per orientation. panes.qmd keeps
-            // rmSplitLayoutPortrait in step with the device orientation, so quick settings can read and set it.
-            property ~&6503679477&~ rmSplitLayoutPortrait: ~&6504329801&~
-            readonly property ~&7082585429636&~ rmSplitShare: rmSplitLayoutPortrait ? rmSplitSettings.portraitSplitQuotient : rmSplitSettings.horizontalSplitQuotient
+            // Published by MainView (panes.qmd Bindings), the only place that knows the pane layout. Until it has run,
+            // or if its patch did not apply: no orientation (null), no swap, and quick settings hides the row.
+            property ~&197102514&~ rmSplitLayoutPortrait: null
+            property ~&6503679477&~ rmSplitCanSwap: ~&214625660372&~
+            readonly property ~&6503679477&~ rmSplitSwap: rmSplitSwapped && rmSplitCanSwap
+            // Divider preset (DESIGN §5): the top or left pane's share, one key per orientation. Values read back are
+            // clamped (DESIGN §6), so a bad or hand-edited value never gives a negative or NaN pane size.
+            readonly property ~&7082585429636&~ rmSplitShare: Math.min(0.9, Math.max(0.1, Number(rmSplitLayoutPortrait ? rmSplitSettings.portraitSplitQuotient : rmSplitSettings.horizontalSplitQuotient) || 0.5))
             function rmSplitSetShare(share) {
+                if (rmSplitLayoutPortrait === null) return;
                 if (rmSplitLayoutPortrait) rmSplitSettings.portraitSplitQuotient = share;
                 else rmSplitSettings.horizontalSplitQuotient = share;
             }
