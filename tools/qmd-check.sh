@@ -16,10 +16,14 @@ mkdir "$dir/root"
 # Guards the check itself: a parser that accepted everything would turn this job green for broken patches.
 # Parses $1 with a stand-in hashtab. qmldiff parses every block of the file (and what it LOADs) before it applies any,
 # so a pass means the whole file parsed: it exits 0, or fails only because the first target QML file is missing.
+# qmldiff parses the QML inside INSERT/REDEFINE blocks only when it applies them to a target file, which CI does not
+# have, so a handler like `onX: if (c) a = b` passes here and then drops the whole patch on the device. Reject it.
 # qmldiff accepts a TRAVERSE that END AFFECT closes implicitly; that is fragile, so TRAVERSE and END TRAVERSE must pair.
 parse() {
   [ "$(grep -c '^[[:space:]]*TRAVERSE ' "$1")" -eq "$(grep -c '^[[:space:]]*END TRAVERSE' "$1")" ] ||
     { echo "unbalanced TRAVERSE / END TRAVERSE"; return 1; }
+  ! grep -nE ':[[:space:]]*if[[:space:]]*\(' "$1" ||
+    { echo "inline 'if' as a property or handler value: wrap it in a block, e.g. onX: { if (c) a = b }"; return 1; }
   "$qmldiff" check-compatibility "$dir/hashtab" "$1" 2>&1 | sed -n 's/^ *- \([0-9][0-9]*\) required by .*/\1/p' |
     perl -ne 'chomp; my $s = "h$_"; print pack("Q>N", $_, length $s), $s' > "$dir/fake"
   if out=$("$qmldiff" apply-diffs --hashtab "$dir/fake" "$dir/root" "$dir/out" "$1" 2>&1); then return 0; fi
@@ -30,7 +34,8 @@ parse() {
 
 parse tools/qmd-check/ok.qmd >/dev/null
 # broken.qmd: a parse error in its second block. unclosed.qmd: a TRAVERSE closed only by END AFFECT.
-for fixture in broken unclosed; do
+# inline-if.qmd: `onX: if (c) a = b`, which the device rejects.
+for fixture in broken unclosed inline-if; do
   if parse "tools/qmd-check/$fixture.qmd" >/dev/null 2>&1; then
     echo "qmd-check: the $fixture fixture was accepted, the check is not working" >&2
     exit 1
