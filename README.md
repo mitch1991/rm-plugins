@@ -2,7 +2,7 @@
 
 Plugins and system extensions for the **reMarkable Paper Pro**, built and maintained as one monorepo.
 
-> **Status:** `split`: installable for 3.29.1.0, device acceptance test pending. `vpn`: planning, not installable yet. Read the [handover document](docs/HANDOVER.md) first.
+> **Status:** `split`: installable for 3.29.1.0, device acceptance test: 14 of 20 rows passed (see [test plan](docs/split/TESTPLAN.md)). `vpn`: planning, not installable yet. Read the [handover document](docs/HANDOVER.md) first.
 
 > **Unofficial.** This project is not affiliated with or endorsed by reMarkable AS. Modifying your tablet
 > (developer mode, kernel modules, UI extensions) is at your own risk and may need redoing after every
@@ -13,7 +13,7 @@ Plugins and system extensions for the **reMarkable Paper Pro**, built and mainta
 | Plugin | What it does | Status |
 |---|---|---|
 | [`vpn`](docs/vpn/DESIGN.md) | WireGuard client. Routes all tablet traffic through a WireGuard server. Toggle in the swipe-down quick settings, configuration in its own Settings tab. | Design, Phase 0 next |
-| [`split`](docs/split/DESIGN.md) | Split view: two documents side by side, each one readable and annotatable. | Patch, install scripts and user guide done for 3.29.1.0, device acceptance test next ([guide](docs/split/USER.md)) |
+| [`split`](docs/split/DESIGN.md) | Split view: two documents side by side, each one readable and annotatable. | Installable on 3.29.1.0. Acceptance: 14 of 20 rows pass, notes companion fails after deletion, uninstall, 30-minute run and OTA still to test ([guide](docs/split/USER.md)) |
 
 More plugins will be added as separate folders under `apps/`, sharing code from `crates/`.
 

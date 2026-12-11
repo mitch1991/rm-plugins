@@ -111,3 +111,17 @@ go in this file. Each failed row becomes a new fix task.
 | Toolchain versions | xovi and qt-resource-rebuilder pinned to release versions in `SPIKE.md` (rm-xovi-extensions `v19-23052026`, qmldiff commit `25681c3`). CI uses the same qmldiff. | qmd syntax support and hash behaviour depend on these versions |
 | **Spike result** | **Provisional GO** (2026-12-10, Paper Pro 3.29.1.0). Latency, strokes after close, flashing, both orientations and toolbars passed. Sync, the 30-minute run and the reboot test were not run; they move to S13. | No no-go rule was hit. The untested rows could still overturn this, so S13 must run them. Details and findings: `SPIKE.md` §8. |
 | **Licence** | **GPL-2.0** for the split plugin, reusing ingatellent's code. Decided by the maintainer on 2026-12-08: the plugin is free, personal and not sold, so the stricter licence costs nothing. The MIT-only port (about 1–2 extra weeks) is dropped. | ingatellent's repo ships the GPL-2.0 text with no "or later" statement, so treat it as GPL-2.0-only until confirmed. Checked against the MIT parts of the repo and against loading through xovi (LGPL-3.0) in [DESIGN.md](DESIGN.md) §10. |
+
+## Decision log (S13, 2026-12-11)
+
+One bullet per issue met during the work. Format: issue, options, choice, reason. Acceptance results are in [TESTPLAN.md](TESTPLAN.md).
+
+- **Upstream toolbar tool count (ingatellent #15).** Options: copy the upstream handler, or rewrite the count per active pane. Chose the rewrite (S8). The upstream handler was dead code.
+- **`IF VERSION MATCHES` missing in the pinned qmldiff.** Options: bump qmldiff, or gate with an exact `VERSION` line in the entry file. Chose the exact line, because the qt-resource-rebuilder release bundles that commit and a bump would break the pin.
+- **Patch error in `panes.qmd` (`onX: if (c) a = b`) dropped the whole MainView patch.** Options: fix by hand, or also make CI catch the class. Did both (S7b, then the CI stand-in check).
+- **VPN tile hidden by `Accessible.name`, icon not found for `file://`, `puts` in `rm-vpn.so` leaking into a child CLI's stdout.** Options: patch the device only, or fix in the repo. Fixed in the repo (#68), after checking on the device.
+- **xochitl start limit (4 starts in 10 minutes) rebooted the tablet.** Options: raise the limit, or batch changes. Chose batching and `reset-failed`, because stock limits stay untouched.
+- **Document-menu hashes for "Open in split view" had no upstream source.** Options: guess, or read them on the device. Chose a library action bar entry with names read on the device (S7b).
+- **Acceptance run (S13): 14 rows passed (some with caveats), 1 partial, 1 failed, 4 not run.** Options: block the whole task until all rows run, or record what ran and queue the rest. Chose to record and queue, so results stay visible.
+- **Row 15 failed: Notes does not create a new companion after the old one was deleted.** Options: fix in this PR, or add a fix task. Added a fix task, as the task rules require.
+- **No SSH after the reboot.** The first SSH session worked, then the password was refused. Rows 1 (second run), 2, 16 (manual removal) and 20 are untested, row 10 was skipped by the maintainer, and row 12 needs an OTA. They are queued in a task.
