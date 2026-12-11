@@ -40,7 +40,8 @@ END TRAVERSE
 END AFFECT
 ; Swap and divider presets (DESIGN §5), a row below the stock toggle grid while split is on, at the place
 ; rm-vpn.qmd uses for its tile (both insert after the grid, so either order works). The window imports common
-; (Values), ArkControls and ArkTokens. A preset is the top or left pane's share in the current orientation.
+; (Values), ArkControls and ArkTokens. A preset is the top or left pane's share in the current orientation. The last
+; button saves or forgets the pair of open documents (DESIGN §6).
 ; Hashed names (DESIGN §1): QuickSettingsWindow.qml, BaseView > Item > Background > ColumnLayout#_layout >
 ; ColumnLayout#_toggleGrid; inside, RowLayout and ArkControls.Button with ArkTokens.Button.primary/secondary.
 AFFECT [[12542166428983872557]]
@@ -74,6 +75,18 @@ AFFECT [[12542166428983872557]]
                         ~&254542236275632405&~: {
                             ~&7082020628281&~.rmSplitSetShare(~&254539508423767444&~);
                         }
+                    }
+                }
+                // Pair presets (DESIGN §6): save the two open documents as a pair, or forget the saved pair.
+                ~&425121728314878811&~.~&7081261925573&~ {
+                    ~&8399878573055752961&~: "rmSplitPair"
+                    ~&7081629735527&~.~&254529418434902000&~: ~&6504329801&~
+                    ~&6504315758&~: ~&7082020628281&~.rmSplitPairSaved ? ~&6504222003&~("Forget pair") : ~&6504222003&~("Save pair")
+                    ~&233726547792244&~: ~&7082020628281&~.rmSplitPairSaved || (~&7082020628281&~.rmSplitFirstId !== "" && ~&7082020628281&~.rmSplitSecondId !== "" && ~&7082020628281&~.rmSplitFirstId !== ~&7082020628281&~.rmSplitSecondId)
+                    ~&6504337259&~: ~&7082020628281&~.rmSplitPairSaved ? ~&254477762679831355&~.~&7081261925573&~.~&233740920352621&~ : ~&254477762679831355&~.~&7081261925573&~.~&254547519794454865&~
+                    ~&254542236275632405&~: {
+                        if (~&7082020628281&~.rmSplitPairSaved) ~&7082020628281&~.rmSplitForgetPair(~&7082020628281&~.rmSplitFirstId);
+                        else ~&7082020628281&~.rmSplitSavePair(~&7082020628281&~.rmSplitFirstId, ~&7082020628281&~.rmSplitSecondId);
                     }
                 }
             }

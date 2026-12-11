@@ -1,7 +1,8 @@
 ; SPDX-License-Identifier: GPL-2.0-only
 ; Based on ingatellent/xovi-qmd-extensions 3.29/ingatellentSettings.qmd at d8d50987 (GPL-2.0), modified by rm-plugins; see apps/split/NOTICE.
 ; rmSplitActive is not a setting: split view always starts off (DESIGN §4). rmSplitSettings is our own category, keys
-; from the rmSplitConfigProperties slot, in xochitl's default file until S9 checks an own file on the device (§6).
+; from the rmSplitConfigProperties slot, in our own file (§6): QtCore Settings has `location` since Qt 6.5, and
+; xochitl 3.29.1.0 links Qt 6.10.
 AFFECT [[1658694193319203921]]
     IMPORT [[7081846004279]] [[180927.180926]]
     TRAVERSE [[6502786168]]
@@ -29,10 +30,62 @@ AFFECT [[1658694193319203921]]
                 if (rmSplitLayoutPortrait) rmSplitSettings.portraitSplitQuotient = share;
                 else rmSplitSettings.horizontalSplitQuotient = share;
             }
+            // Pair presets (DESIGN §6): document IDs, never names, stored as one JSON string. Every read keeps only
+            // pairs of two different UUIDs, so a damaged or hand-edited value gives fewer pairs, never an error.
+            // MainView publishes the IDs of the documents open in the two panes (pairs.qmd).
+            property ~&7083178290016&~ rmSplitFirstId: ""
+            property ~&7083178290016&~ rmSplitSecondId: ""
+            readonly property ~&6503679477&~ rmSplitPairSaved: rmSplitFirstId !== "" && rmSplitSecondId !== "" && rmSplitPartnerOf(rmSplitFirstId) === rmSplitSecondId
+            function rmSplitUuid(docId) {
+                // Lower case, so every later comparison matches whatever case a hand-edited file uses.
+                const s = docId ? String(docId).toLowerCase() : "";
+                return new RegExp("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").test(s) ? s : "";
+            }
+            function rmSplitPairs() {
+                let pairs;
+                try {
+                    pairs = JSON.parse(rmSplitSettings.pairs);
+                } catch (e) {
+                    console.warn("rmSplit: pair presets are not valid JSON, ignored:", e);
+                    return [];
+                }
+                if (!Array.isArray(pairs)) return [];
+                return pairs.filter(p => Array.isArray(p) && p.length === 2)
+                    .map(p => [rmSplitUuid(p[0]), rmSplitUuid(p[1])])
+                    .filter(p => p[0] !== "" && p[1] !== "" && p[0] !== p[1]);
+            }
+            function rmSplitSetPairs(pairs) {
+                rmSplitSettings.pairs = JSON.stringify(pairs);
+            }
+            function rmSplitPartnerOf(docId) {
+                docId = rmSplitUuid(docId);
+                if (docId === "") return "";
+                for (const p of rmSplitPairs()) {
+                    if (p[0] === docId) return p[1];
+                    if (p[1] === docId) return p[0];
+                }
+                return "";
+            }
+            // One partner per document: saving replaces any pair either document was in. Saving a pair also turns
+            // the offer back on, the only way to undo "Don't ask" without editing the file.
+            function rmSplitSavePair(first, second) {
+                first = rmSplitUuid(first);
+                second = rmSplitUuid(second);
+                if (first === "" || second === "" || first === second) return;
+                const pairs = rmSplitPairs().filter(p => p.indexOf(first) < 0 && p.indexOf(second) < 0);
+                pairs.push([first, second]);
+                rmSplitSetPairs(pairs);
+                rmSplitSettings.offerPartner = ~&6504329801&~;
+            }
+            function rmSplitForgetPair(docId) {
+                docId = rmSplitUuid(docId);
+                rmSplitSetPairs(rmSplitPairs().filter(p => p.indexOf(docId) < 0));
+            }
             property ~&7712198086779994&~ rmSplitSettings: rmSplitSettings
             ~&7712198086779994&~ {
                 ~&5972374&~: rmSplitSettings
                 ~&7712874798136519&~: "rmSplit"
+                ~&7713275775090050&~: "file:///home/root/.local/share/rm-plugins/split/split.conf"
                 ~{rmSplitConfigProperties}~
             }
         }

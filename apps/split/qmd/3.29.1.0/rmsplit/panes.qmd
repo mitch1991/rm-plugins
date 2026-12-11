@@ -11,6 +11,9 @@ INSERT {
 	property ~&197088788&~ secondToolbarPortraitPosition: 3
 	property ~&7082585429636&~ portraitSplitQuotient: 0.5
 	property ~&7082585429636&~ horizontalSplitQuotient: 0.5
+	// Pair presets (DESIGN §6): JSON list of [first, second] document IDs; the "offer partner" setting.
+	property ~&7083178290016&~ pairs: "[]"
+	property ~&6503679477&~ offerPartner: ~&6504329801&~
 }
 END SLOT
 AFFECT [[2328484894988065446]]
