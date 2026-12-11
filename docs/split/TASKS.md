@@ -21,7 +21,7 @@ CI cleanup: every job that creates resources ends with an `if: always()` cleanup
 | S5 | CI: `.qmd` syntax check with a pinned qmldiff | S1 |
 | S6 | Base patch for 3.29.1.0: two panes, both orientations, enter/exit, version-gated | S4, S5 |
 | S7 | Active-pane indicator, correct per-pane toolbar | S6 |
-| S7b | "Open in split view" in the document menu (needs names checked on the device) | S7 |
+| S7b | "Split view" in the library selection action bar (names read on the device) | S7 |
 | S8 | Swap panes and divider presets (50/50, 60/40); replaces the S6 long-press swap | S7 |
 | S9 | Pair presets: remember document pairs and reopen them together | S6 |
 | S10 | "Open notes for this document" (companion notebook) | S9 |
@@ -79,8 +79,8 @@ both orientations (DESIGN §4). Exit deactivates the second view's Loader (DESIG
 memory after exit.
 
 **S7–S10 Features.** S7 is a visible active-pane indicator, with the toolbar matching the active pane (DESIGN §4).
-S7b is the "Open in split view" entry in a document's menu. No upstream patch hooks that menu, so the maintainer first
-checks its names on the device (DESIGN §4). S8 is swap, without losing
+S7b is "Split view" in the library's selection action bar, for one local document (DESIGN §4). No upstream patch hooks
+that bar, so its names were read on the device. S8 is swap, without losing
 page, zoom or strokes, and divider presets per orientation. It replaces the S6 long-press swap with per-orientation state. S9 is pair presets keyed by document ID,
 with deleted documents dropped quietly. S10 is a companion notebook `[Memo] <name>` in a `Memo` folder, created
 through xochitl's own path. Its idea comes from rmpp-split-doc and is credited.
