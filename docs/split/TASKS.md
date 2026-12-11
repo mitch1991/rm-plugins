@@ -22,7 +22,7 @@ CI cleanup: every job that creates resources ends with an `if: always()` cleanup
 | S6 | Base patch for 3.29.1.0: two panes, both orientations, enter/exit, version-gated | S4, S5 |
 | S7 | Active-pane indicator, correct per-pane toolbar | S6 |
 | S7b | "Split view" in the library selection action bar (names read on the device) | S7 |
-| S8 | Swap panes and divider presets (50/50, 60/40); replaces the S6 long-press swap | S7 |
+| S8 | Swap panes and divider presets (50/50, 60/40, 40/60); the toggle's long press swaps panes instead of the S6 axis flip | S7 |
 | S9 | Pair presets: remember document pairs and reopen them together | S6 |
 | S10 | "Open notes for this document" (companion notebook) | S9 |
 | S11 | Install and uninstall scripts with firmware check and data backup | S6 |
@@ -74,18 +74,17 @@ S13), because the hashtab is generated there.
 independently, and you can write in both. Entering and leaving split view goes through the normal UI. Sizes are
 derived from the screen instead of a hard-coded `1620`. The entry file `zz_rmsplit.qmd` starts with the exact line
 `VERSION 3.29.1.0`, and the files it `LOAD`s (`rmsplit/`, which qt-resource-rebuilder does not scan) inherit it. xochitl's
-own QML is never committed, only hashed `.qmd` patches. Interim: a long press on the split toggle swaps the layout in
-both orientations (DESIGN §4). Exit deactivates the second view's Loader (DESIGN §4). The S6 device checklist checks
+own QML is never committed, only hashed `.qmd` patches. Exit deactivates the second view's Loader (DESIGN §4). The S6 device checklist checks
 memory after exit.
 
 **S7–S10 Features.** S7 is a visible active-pane indicator, with the toolbar matching the active pane (DESIGN §4).
 S7b is "Split view" in the library's selection action bar, for one local document (DESIGN §4). No upstream patch hooks
 that bar, so its names were read on the device. S8 is swap, without losing
-page, zoom or strokes, and divider presets per orientation. It replaces the S6 long-press swap with per-orientation state. S9 is pair presets keyed by document ID,
+page, zoom or strokes, and divider presets per orientation. Presets 50/50, 60/40 and 40/60 are the top or left pane's share, one per orientation, in quick settings. The S6 long-press axis flip is dropped: the long press swaps panes (DESIGN §5). S9 is pair presets keyed by document ID,
 with deleted documents dropped quietly. S10 is a companion notebook `[Memo] <name>` in a `Memo` folder, created
 through xochitl's own path. Its idea comes from rmpp-split-doc and is credited.
 
-**S11 Install.** `install.sh` refuses any version without an exact matching `apps/split/qmd/<version>/` folder.
+**S11 Install.** `uninstall.sh --purge` also removes the dead `splitInStandardOrientation` key (DESIGN §6). `install.sh` refuses any version without an exact matching `apps/split/qmd/<version>/` folder.
 It does not copy user data on the tablet, because a copy can fill the user partition. Instead it prints the
 `scp` command to back up `/home/root/.local/share/remarkable/xochitl` to the PC and asks for confirmation on first
 install. It copies the patches and records a manifest, clears the qmlcache and runs `xovi/start`. It **never**
