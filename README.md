@@ -2,7 +2,7 @@
 
 Plugins and system extensions for the **reMarkable Paper Pro**, built and maintained as one monorepo.
 
-> **Status:** planning. Nothing here is installable yet. Read the [handover document](docs/HANDOVER.md) first.
+> **Status:** `split`: installable for 3.29.1.0, device acceptance test pending. `vpn`: planning, not installable yet. Read the [handover document](docs/HANDOVER.md) first.
 
 > **Unofficial.** This project is not affiliated with or endorsed by reMarkable AS. Modifying your tablet
 > (developer mode, kernel modules, UI extensions) is at your own risk and may need redoing after every
