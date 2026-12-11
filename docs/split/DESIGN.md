@@ -79,9 +79,11 @@ Single view uses the first pane's own count. One count per toolbar would need st
 `Values is not defined` (`Toolbar.qml:67` and `:352` in the spike journal): `Toolbar.qml` does not import `common`,
 which defines `Values`. Upstream gets that import only from its sticker patches. S7 adds the import to our toolbar patch.
 
-**Enter.** A "Split view" toggle in the swipe-down quick settings (upstream's). "Open in split view" in a document's
-menu moves to S7b. No upstream patch uses xochitl's document context menu (checked: ingatellent, rmitchellscott,
-rmpp-split-doc), so its names must first be checked on the device (`qmldiff hash-string` on names verified there). Split view **always starts off** after xochitl
+**Enter.** A "Split view" toggle in the swipe-down quick settings (upstream's), or "Split view" in the library's
+selection action bar (S7b, `rmsplit/menu.qmd`): press and hold one local document. It turns split on, marks the second
+pane active, clears the selection through the stock cancel and opens the document through the stock window open, so
+the second pane gets it. No upstream patch touches that bar, so its names were read from xochitl 3.29.1.0 on the device
+and hashed with the device hashtab. Split view **always starts off** after xochitl
 starts: the on/off state is not persisted, so a restart or crash never comes back into a half-loaded split.
 
 Until S8 makes the layout per orientation, a long press on the toggle swaps the layout in both orientations (an S6
