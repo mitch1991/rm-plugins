@@ -69,6 +69,8 @@ Check that no official split view has shipped first: if it has, you do not need 
 
 ## 7. Recovery
 
+> **Warning.** On one test run the tablet refused the root password over SSH after the first reboot with the plugin installed. The cause is not known yet (S16). Before you install, write down the password from the tablet's Settings (Help, About, Copyrights and licenses). If SSH is refused, a reboot still gives the stock UI.
+
 | Problem | Do |
 |---|---|
 | Anything odd, screen or toolbar broken | **Reboot.** The tablet starts stock, because xovi is not started on boot. |
