@@ -37,8 +37,9 @@ AFFECT [[1658694193319203921]]
             property ~&7083178290016&~ rmSplitSecondId: ""
             readonly property ~&6503679477&~ rmSplitPairSaved: rmSplitFirstId !== "" && rmSplitSecondId !== "" && rmSplitPartnerOf(rmSplitFirstId) === rmSplitSecondId
             function rmSplitUuid(docId) {
-                const s = docId ? String(docId) : "";
-                return new RegExp("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i").test(s) ? s : "";
+                // Lower case, so every later comparison matches whatever case a hand-edited file uses.
+                const s = docId ? String(docId).toLowerCase() : "";
+                return new RegExp("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$").test(s) ? s : "";
             }
             function rmSplitPairs() {
                 let pairs;
@@ -49,12 +50,16 @@ AFFECT [[1658694193319203921]]
                     return [];
                 }
                 if (!Array.isArray(pairs)) return [];
-                return pairs.filter(p => Array.isArray(p) && p.length === 2 && rmSplitUuid(p[0]) !== "" && rmSplitUuid(p[1]) !== "" && p[0] !== p[1]);
+                return pairs.filter(p => Array.isArray(p) && p.length === 2)
+                    .map(p => [rmSplitUuid(p[0]), rmSplitUuid(p[1])])
+                    .filter(p => p[0] !== "" && p[1] !== "" && p[0] !== p[1]);
             }
             function rmSplitSetPairs(pairs) {
                 rmSplitSettings.pairs = JSON.stringify(pairs);
             }
             function rmSplitPartnerOf(docId) {
+                docId = rmSplitUuid(docId);
+                if (docId === "") return "";
                 for (const p of rmSplitPairs()) {
                     if (p[0] === docId) return p[1];
                     if (p[1] === docId) return p[0];
@@ -64,13 +69,16 @@ AFFECT [[1658694193319203921]]
             // One partner per document: saving replaces any pair either document was in. Saving a pair also turns
             // the offer back on, the only way to undo "Don't ask" without editing the file.
             function rmSplitSavePair(first, second) {
-                if (rmSplitUuid(first) === "" || rmSplitUuid(second) === "" || first === second) return;
+                first = rmSplitUuid(first);
+                second = rmSplitUuid(second);
+                if (first === "" || second === "" || first === second) return;
                 const pairs = rmSplitPairs().filter(p => p.indexOf(first) < 0 && p.indexOf(second) < 0);
                 pairs.push([first, second]);
                 rmSplitSetPairs(pairs);
                 rmSplitSettings.offerPartner = ~&6504329801&~;
             }
             function rmSplitForgetPair(docId) {
+                docId = rmSplitUuid(docId);
                 rmSplitSetPairs(rmSplitPairs().filter(p => p.indexOf(docId) < 0));
             }
             property ~&7712198086779994&~ rmSplitSettings: rmSplitSettings

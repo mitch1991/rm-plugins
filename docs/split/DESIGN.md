@@ -147,8 +147,9 @@ The file lives in the user-data directory, not the install directory, as in the 
 `uninstall.sh --purge` also removes the data.
 
 **Own file (S9).** The patch sets `location` on its QtCore Settings (Qt 6.5+; xochitl 3.29.1.0 links Qt 6.10), so
-the keys live in `split.conf`. If a device shows otherwise, the fallback is the `rmSplit` category of xochitl's
-default settings file: stock ignores those keys. S6–S8 used that fallback, so a divider share saved before S9 is not
+the keys live in `split.conf`. The type comes from the patch's `IMPORT QtCore 6.5`; QSettings creates the missing
+`rm-plugins/split/` folder on first write. There is no runtime fallback: an unknown property would stop Values from
+loading, so if the device check fails, the patch goes back to the `rmSplit` category of xochitl's default file. S6–S8 used that fallback, so a divider share saved before S9 is not
 carried over (pre-release only).
 
 **Input checks.** Each ID read back must match the UUID pattern. Each pair must reference documents that still exist
@@ -166,10 +167,8 @@ in xochitl's default file for anyone who used S6. Stock and the patch ignore it;
 | Save / forget | Quick settings row (§5), while split is on: **Save pair** when both panes hold a document, **Forget pair** when that pair is saved. One partner per document: saving replaces any pair either document was in. |
 | Offer | When a document opens in the first pane and has a saved partner that is not already open, a card offers **Open**, **Not now**, **Forget pair** and **Don't ask**. Open turns split on and opens the partner in the second pane through the stock open path, as the library's "Split view" action does (§4). |
 | Setting | **Don't ask** sets `offerPartner` off. Saving a pair turns it back on, so the user never needs to edit the file. |
-| Dropped pairs | On each first-pane open, every pair with a document that `Library.entryForId` no longer knows, or whose parent chain reaches the trash, is removed without a message. If the lookup itself throws, the pair is kept, nothing is offered and only the log shows a warning. |
+| Dropped pairs | On each first-pane open, only the pair of that document is checked. It is removed without a message when either document's parent chain reaches the trash, or when `Library.entryForId` misses it on two checks in a row (one miss can be a library still filling in at startup). A first miss, a broken parent chain or a lookup that throws is "unknown": the pair is kept, nothing is offered, only the log may show a warning. IDs are compared in lower case. |
 | Helper | None. Pure QML in Values (`settings.qmd`) and MainView (`pairs.qmd`), so there is no native component to pin. |
-
-The check runs only after a document has opened, so the library is loaded and a missing entry really is gone.
 
 ## 7. Firmware gating
 

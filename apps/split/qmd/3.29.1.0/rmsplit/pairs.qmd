@@ -22,34 +22,48 @@ Rectangle {
     ~&5972374&~: rmSplitPairOffer
     // The saved partner of the first pane's document while the offer shows, else "".
     property ~&7083178290016&~ rmSplitPartner: ""
-    // true: the document exists and is not in the trash (or a trashed folder); false: deleted or trashed;
-    // null: the lookup failed, so the pair is kept and nothing is offered.
-    function rmSplitLive(docId) {
+    // Documents missing at the previous check, this session only. A missing entry can be a library that is still
+    // filling in (xochitl reopens the last document at startup), so a pair is dropped only on a second miss.
+    property ~&197102514&~ rmSplitMissed: ({})
+    // true: the document exists and is not in the trash (or a trashed folder); false: trashed, or missing on two
+    // checks; null: unknown (first miss, broken parent chain, lookup error), so the pair is kept and nothing offered.
+    function rmSplitLive(docId, missed) {
         try {
-            if (!~&233694067165438&~.~&8399431778896295215&~(docId)) return ~&214625660372&~;
+            if (!~&233694067165438&~.~&8399431778896295215&~(docId)) {
+                missed[docId] = ~&6504329801&~;
+                return rmSplitMissed[docId] ? ~&214625660372&~ : ~&6504117156&~;
+            }
             let parentId = docId;
             for (let depth = 0; depth < 64; depth++) {
-                parentId = String(~&233694067165438&~.~&5545873225921991060&~(parentId));
+                const parent = ~&233694067165438&~.~&5545873225921991060&~(parentId);
+                if (parent === null || parent === undefined) return ~&6504117156&~;
+                parentId = String(parent);
                 if (parentId === "trash") return ~&214625660372&~;
                 if (parentId === "") return ~&6504329801&~;
             }
-            return ~&6504329801&~;
+            return ~&6504117156&~;
         } catch (e) {
             console.warn("rmSplit: cannot look up document", docId, e);
             return ~&6504117156&~;
         }
     }
-    // Runs only when a document opens in the first pane, so the library is loaded and a missing entry really is gone.
+    // Runs when a document opens in the first pane. Only the pair of that document is checked: one lookup per ID,
+    // and pairs of other documents are never touched.
     function rmSplitCheck() {
         rmSplitPartner = "";
         const first = ~&7082020628281&~.rmSplitFirstId;
         if (first === "") return;
-        const pairs = ~&7082020628281&~.rmSplitPairs();
-        const kept = pairs.filter(p => rmSplitLive(p[0]) !== ~&214625660372&~ && rmSplitLive(p[1]) !== ~&214625660372&~);
-        if (kept.length !== pairs.length) ~&7082020628281&~.rmSplitSetPairs(kept);
-        if (!~&7082020628281&~.rmSplitSettings.offerPartner) return;
         const partner = ~&7082020628281&~.rmSplitPartnerOf(first);
-        if (partner !== "" && partner !== ~&7082020628281&~.rmSplitSecondId && rmSplitLive(partner) === ~&6504329801&~)
+        if (partner === "") return;
+        const missed = {};
+        const firstLive = rmSplitLive(first, missed);
+        const partnerLive = rmSplitLive(partner, missed);
+        rmSplitMissed = missed;
+        if (firstLive === ~&214625660372&~ || partnerLive === ~&214625660372&~) {
+            ~&7082020628281&~.rmSplitForgetPair(first);
+            return;
+        }
+        if (~&7082020628281&~.rmSplitSettings.offerPartner && partner !== ~&7082020628281&~.rmSplitSecondId && partnerLive === ~&6504329801&~)
             rmSplitPartner = partner;
     }
     // Same as "Split view" in the library (menu.qmd): split on, second pane active, then the stock open path, which
@@ -74,7 +88,7 @@ Rectangle {
     ~&233721384511543&~.~&12826966400293002612&~: ~&7083038346995&~.~&12826966400293002612&~
     ~&233721384511543&~.~&7082507142622&~: ~&7083038346995&~.~&7082507142622&~
     ~&233721384511543&~.~&15692798426932296956&~: 96
-    ~&214646099849&~: Math.min(~&7083038346995&~.~&214646099849&~ - 48, rmSplitOfferColumn.~&12921149980962105220&~ + 64)
+    ~&214646099849&~: Math.min(~&7083038346995&~.~&214646099849&~ - 48, 1000)
     ~&7082729686082&~: rmSplitOfferColumn.~&2122835675838176157&~ + 48
     color: "white"
     border.color: "black"
@@ -89,11 +103,16 @@ Rectangle {
         ~&233721384511543&~.~&7712879746914881&~: ~&7083038346995&~
         spacing: 24
         Text {
+            ~&214646099849&~: rmSplitPairOffer.~&214646099849&~ - 48
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
             ~&233721384511543&~.~&12826966400293002612&~: ~&7083038346995&~.~&12826966400293002612&~
             ~&6504315758&~: ~&6504222003&~("Open the saved pair in split view?")
             font.pixelSize: 32
         }
-        Row {
+        // Wraps when the four buttons do not fit the card (portrait, large text).
+        ~&6502669985&~ {
+            ~&214646099849&~: rmSplitPairOffer.~&214646099849&~ - 48
             spacing: 16
             ~&425121728314878811&~.~&7081261925573&~ {
                 ~&6504315758&~: ~&6504222003&~("Open")
