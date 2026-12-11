@@ -100,8 +100,11 @@ TestCase {
     function test_icon_marks_error_and_failed_command() {
         const tile = makeTile({ state: "off" });
         verify(toggleOf(tile).iconSource.toString().endsWith("/vpn-network.svg"));
+        // xochitl's icon loader needs a plain absolute path, not a file:// URL.
+        verify(toggleOf(tile).iconSource.toString().startsWith("/"));
         tile.vpn.commandFailed("client:unreachable", "", "up");
         verify(toggleOf(tile).iconSource.toString().endsWith("/vpn-network-error.svg"));
+        verify(toggleOf(tile).iconSource.toString().startsWith("/"));
         tile.vpn.changed();
         verify(toggleOf(tile).iconSource.toString().endsWith("/vpn-network.svg"));
         tile.vpn.state = "error";

@@ -8,6 +8,12 @@ unknown version loads no patches.
 CI (`qmd-syntax`, `tools/qmd-check.sh`) parses every `.qmd` here (not under `tests/`) with qmldiff at the commit pinned by
 qt-resource-rebuilder. This is a syntax check only: hash and identifier validity is verified on the device.
 
+## xochitl Qt quirks
+
+- No `Accessible` attached type: using it fails with "Non-existent attached object" and the Loader hides the whole
+  component. Do not use `Accessible.*` in any patch.
+- The C++ icon loader does not accept `file://` URLs for `iconSource`: pass a plain absolute path.
+
 ## 3.29.1.0
 
 - `rm-vpn.qmd`: adds a `Loader` for the VPN tile to `QuickSettingsWindow.qml`, inside `ColumnLayout#_toggleGrid`

@@ -3,6 +3,7 @@
 #include <QSignalSpy>
 #include <QtTest>
 
+#include "Gate.h"
 #include "RmVpn.h"
 
 // RmVpn against a fake daemon on a temporary socket.
@@ -46,6 +47,15 @@ private slots:
     }
 
     void init() { requests.clear(); }
+
+    void gateAttachesOnlyToXochitl()
+    {
+        QVERIFY(rmvpnShouldAttach("xochitl"));
+        QVERIFY(!rmvpnShouldAttach("xochitl-cli"));
+        QVERIFY(!rmvpnShouldAttach("rm-userauth"));
+        QVERIFY(!rmvpnShouldAttach(""));
+        QVERIFY(!rmvpnShouldAttach(nullptr));
+    }
 
     void statusFillsProperties()
     {
