@@ -22,6 +22,7 @@ Download the release zip for your software version and `SHA256SUMS` into one fol
 
 ```sh
 tools/deploy.sh rm-vpn-<tag>-fw3.29.1.0.zip           # host defaults to root@10.11.99.1
+tools/deploy.sh rm-split-<tag>.zip                    # the split view plugin, same script (docs/split/USER.md)
 ```
 
 Then on the **tablet** (over SSH), to load the UI extension and patches:
