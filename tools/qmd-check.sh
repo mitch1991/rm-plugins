@@ -22,8 +22,10 @@ mkdir "$dir/root"
 parse() {
   [ "$(grep -c '^[[:space:]]*TRAVERSE ' "$1")" -eq "$(grep -c '^[[:space:]]*END TRAVERSE' "$1")" ] ||
     { echo "unbalanced TRAVERSE / END TRAVERSE"; return 1; }
-  ! grep -nE ':[[:space:]]*if[[:space:]]*\(' "$1" ||
-    { echo "inline 'if' as a property or handler value: wrap it in a block, e.g. onX: { if (c) a = b }"; return 1; }
+  lint=0
+  hits=$(perl tools/qmd-check/lint.pl "$1") || lint=$?
+  [ "$lint" -ne 3 ] || { echo "$hits"; echo "statement as a property or handler value: wrap it in a block, e.g. onX: { if (c) a = b }"; return 1; }
+  [ "$lint" -eq 0 ] || { echo "qmd-check: lint failed to run on $1"; return 1; }
   "$qmldiff" check-compatibility "$dir/hashtab" "$1" 2>&1 | sed -n 's/^ *- \([0-9][0-9]*\) required by .*/\1/p' |
     perl -ne 'chomp; my $s = "h$_"; print pack("Q>N", $_, length $s), $s' > "$dir/fake"
   if out=$("$qmldiff" apply-diffs --hashtab "$dir/fake" "$dir/root" "$dir/out" "$1" 2>&1); then return 0; fi
@@ -33,14 +35,20 @@ parse() {
 }
 
 parse tools/qmd-check/ok.qmd >/dev/null
+# block-if.qmd is the valid twin of inline-if.qmd (block forms, case labels, comments), so the lint is not over-eager.
+parse tools/qmd-check/block-if.qmd >/dev/null
 # broken.qmd: a parse error in its second block. unclosed.qmd: a TRAVERSE closed only by END AFFECT.
-# inline-if.qmd: `onX: if (c) a = b`, which the device rejects.
-for fixture in broken unclosed inline-if; do
+for fixture in broken unclosed; do
   if parse "tools/qmd-check/$fixture.qmd" >/dev/null 2>&1; then
     echo "qmd-check: the $fixture fixture was accepted, the check is not working" >&2
     exit 1
   fi
 done
+
+# inline-if.qmd: statements as handler values, which the device rejects. It must fail because of the lint rule.
+out=$(parse tools/qmd-check/inline-if.qmd 2>&1) && { echo "qmd-check: the inline-if fixture was accepted" >&2; exit 1; }
+[ "$(echo "$out" | grep -c '^line ')" -eq 3 ] ||
+  { echo "qmd-check: the inline-if fixture was not rejected by the lint rule: $out" >&2; exit 1; }
 
 # A file list instead of `for f in $(find ...)`, so paths with spaces or glob characters stay intact; the loop reads
 # it without a pipe, so `failed` and `count` survive it. Test fixtures under qmd/tests/ are not patches and are skipped.
