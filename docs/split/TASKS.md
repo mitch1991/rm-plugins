@@ -28,6 +28,9 @@ CI cleanup: every job that creates resources ends with an `if: always()` cleanup
 | S11 | Install and uninstall scripts with firmware check and data backup | S6 |
 | S12 | User guide, recovery steps and acceptance test plan | S11 |
 | S13 | **DEVICE**: acceptance test and final report | S12 |
+| S14 | Notes recreates a companion that was deleted (TESTPLAN row 15) | S13 |
+| S15 | **DEVICE**: run the rows left open in S13: 1 (second run), 2, 8 (second client), 9 (frame counts), 10, 11 (real other build), 12, 16 (manual removal), 19 (restart), 20 | S13 |
+| S16 | **DEVICE**: find why SSH refused the root password after the first reboot; record the cause and the recovery path | S13 |
 
 ## Task details
 
@@ -99,6 +102,18 @@ per acceptance criterion of the brief.
 **S13 DEVICE: acceptance.** The maintainer runs `TESTPLAN.md` from a fresh install. Results and a decision log
 go in this file. Each failed row becomes a new fix task.
 
+**S14.** On the Paper Pro, a companion was created, then deleted in the Memo folder. Tapping Notes on the same document
+did not create a new one. The stored link probably still points at the deleted id and the trashed check misses a fully
+deleted document. Fix in `rmsplit/companion.qmd`, never crash. Done when the PR checklist covers: create, delete from
+Memo, tap Notes again, and trash instead of delete.
+
+**S15.** One PR that fills in the open TESTPLAN rows. Needs SSH, a second client, an OTA update and slow-motion video.
+
+**S16.** After the first reboot SSH asked for the root password again and refused the one used before. Open question:
+cause. Candidates: the plugin or `install.sh` (not ruled out), a regenerated password, developer-mode state, or the
+PC's client settings. Until it is known, USER.md §7 carries a warning. Record the cause and fix the recovery path if
+the plugin is involved.
+
 ## Decisions
 
 | Topic | Decision | Why |
@@ -109,7 +124,7 @@ go in this file. Each failed row becomes a new fix task.
 | Official feature | Before each firmware port, check the release and beta notes. Stop if split view has shipped. | Avoids work the official feature makes pointless |
 | Firmware support | One patch folder per exact build (for example `3.29.1.0`), gated by an entry file that starts with the exact `VERSION 3.29.1.0` line, and whose `LOAD`ed files inherit it (the pinned qmldiff `25681c3` has no `IF VERSION MATCHES`). `install.sh` uses the same exact match. | qmd hashes can change between point releases. An untested build must load nothing rather than fail and roll back other patches. |
 | Toolchain versions | xovi and qt-resource-rebuilder pinned to release versions in `SPIKE.md` (rm-xovi-extensions `v19-23052026`, qmldiff commit `25681c3`). CI uses the same qmldiff. | qmd syntax support and hash behaviour depend on these versions |
-| **Spike result** | **Provisional GO** (2026-12-10, Paper Pro 3.29.1.0). Latency, strokes after close, flashing, both orientations and toolbars passed. Sync, the 30-minute run and the reboot test were not run; they move to S13. | No no-go rule was hit. The untested rows could still overturn this, so S13 must run them. Details and findings: `SPIKE.md` §8. |
+| **Spike result** | **Provisional GO** (2026-12-10, Paper Pro 3.29.1.0). Latency, strokes after close, flashing, both orientations and toolbars passed. Sync, the 30-minute run and the reboot test were not run; they move to S13. | **Still provisional after S13**: row 10 (30-minute run, which covers the crash and memory no-go rules) was not run. No no-go rule was hit so far. The untested rows could still overturn this, so S13 must run them. Details and findings: `SPIKE.md` §8. |
 | **Licence** | **GPL-2.0** for the split plugin, reusing ingatellent's code. Decided by the maintainer on 2026-12-08: the plugin is free, personal and not sold, so the stricter licence costs nothing. The MIT-only port (about 1–2 extra weeks) is dropped. | ingatellent's repo ships the GPL-2.0 text with no "or later" statement, so treat it as GPL-2.0-only until confirmed. Checked against the MIT parts of the repo and against loading through xovi (LGPL-3.0) in [DESIGN.md](DESIGN.md) §10. |
 
 ## Decision log (S13, 2026-12-11)
@@ -119,9 +134,10 @@ One bullet per issue met during the work. Format: issue, options, choice, reason
 - **Upstream toolbar tool count (ingatellent #15).** Options: copy the upstream handler, or rewrite the count per active pane. Chose the rewrite (S8). The upstream handler was dead code.
 - **`IF VERSION MATCHES` missing in the pinned qmldiff.** Options: bump qmldiff, or gate with an exact `VERSION` line in the entry file. Chose the exact line, because the qt-resource-rebuilder release bundles that commit and a bump would break the pin.
 - **Patch error in `panes.qmd` (`onX: if (c) a = b`) dropped the whole MainView patch.** Options: fix by hand, or also make CI catch the class. Did both (S7b, then the CI stand-in check).
-- **VPN tile hidden by `Accessible.name`, icon not found for `file://`, `puts` in `rm-vpn.so` leaking into a child CLI's stdout.** Options: patch the device only, or fix in the repo. Fixed in the repo (#68), after checking on the device.
+- **VPN (cross-reference, found during split testing; PR #68 has the full record; it is kept here only as a pointer): tile hidden by `Accessible.name`, icon not found for `file://`, `puts` in `rm-vpn.so` leaking into a child CLI's stdout.** Options: patch the device only, or fix in the repo. Fixed in the repo (#68), after checking on the device. It came up here because both patch sets load together.
 - **xochitl start limit (4 starts in 10 minutes) rebooted the tablet.** Options: raise the limit, or batch changes. Chose batching and `reset-failed`, because stock limits stay untouched.
 - **Document-menu hashes for "Open in split view" had no upstream source.** Options: guess, or read them on the device. Chose a library action bar entry with names read on the device (S7b).
-- **Acceptance run (S13): 14 rows passed (some with caveats), 1 partial, 1 failed, 4 not run.** Options: block the whole task until all rows run, or record what ran and queue the rest. Chose to record and queue, so results stay visible.
-- **Row 15 failed: Notes does not create a new companion after the old one was deleted.** Options: fix in this PR, or add a fix task. Added a fix task, as the task rules require.
-- **No SSH after the reboot.** The first SSH session worked, then the password was refused. Rows 1 (second run), 2, 16 (manual removal) and 20 are untested, row 10 was skipped by the maintainer, and row 12 needs an OTA. They are queued in a task.
+- **Acceptance run (S13): 9 rows passed, 6 partial (1, 8, 9, 11, 16, 19), 1 failed (15), 4 not run (2, 10, 12, 20).** Options: block the whole task until all rows run, or record what ran and queue the rest. Chose to record and queue, so results stay visible.
+- **Row 15 failed: Notes does not create a new companion after the old one was deleted.** Options: fix in this PR, or add a fix task. Added S14, as the task rules require.
+- **The GO stays provisional.** Row 10 (30-minute run) and the second-client sync were not run. Options: call the GO confirmed, or keep it provisional. Kept it provisional until S15 runs row 10.
+- **No SSH after the reboot (open issue, S16).** The first session worked, then the password was refused. Options: assume a regenerated password, or treat the plugin as a possible cause. Treated it as open, because a lost recovery path would trap users. Rows 1 (second run), 2, 16 (manual removal) and 20 are queued in S15, and USER.md §7 has a warning.
