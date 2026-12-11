@@ -4,7 +4,8 @@
 ; and creates it first, in a top-level `Memo` folder, when there is none. Folder and notebook are made by the same
 ; LibraryController.createCollection / createDocument calls as xochitl's own create windows, so sync sees normal items;
 ; no document file is written here. The links live in split.conf (settings.qmd). A trashed companion is never reopened:
-; the tap offers a new one through the stock notification queue. Names read from xochitl 3.29.1.0 on the device:
+; the tap makes a new one (the old stays in the Trash and its ID is logged). One that is missing, which may only be a
+; passing library state, is not replaced on its own: the tap offers a new one through the stock notification queue. Names read from xochitl 3.29.1.0 on the device:
 ; MainView root and notificationQueue, LibraryController, SystemMonitor.enoughFreeSpaceForCreating, entry.visibleName.
 AFFECT [[2328484894988065446]]
 TRAVERSE ?#[[6504254477]]
@@ -39,8 +40,8 @@ Connections {
     }
     // Like the pair offer's rule (pairs.qmd), a missing entry is only "gone" once the library has loaded: before
     // that it may still be filling in. true: live; false: trashed or gone; null: unknown.
-    function rmSplitLive(docId) {
-        const state = rmSplitLibrary.rmSplitState(docId);
+    function rmSplitLive(docId, known) {
+        const state = known || rmSplitLibrary.rmSplitState(docId);
         if (state === "missing") return ~&233694067165438&~.~&233731891648090&~ ? ~&214625660372&~ : ~&6504117156&~;
         return state === "live" ? ~&6504329801&~ : state === "trash" ? ~&214625660372&~ : ~&6504117156&~;
     }
@@ -56,12 +57,13 @@ Connections {
             return;
         }
         let notebook = ~&7082020628281&~.rmSplitCompanionOf(docId);
-        const live = notebook !== "" ? rmSplitLive(notebook) : ~&214625660372&~;
+        // One lookup: live and trashed are both derived from it.
+        const state = notebook !== "" ? rmSplitLibrary.rmSplitState(notebook) : "";
+        const live = notebook !== "" ? rmSplitLive(notebook, state) : ~&214625660372&~;
         if (live === ~&6504117156&~) throw new Error("companion state unknown");
-        // Deleted for good (not in the trash): there is nothing to restore, so a new one is made without asking. A
-        // trashed one can be restored, so that case still asks first.
-        const gone = notebook !== "" && rmSplitLibrary.rmSplitState(notebook) === "missing";
-        if (live === ~&214625660372&~ && notebook !== "" && !create && !gone) {
+        // Deleting a notebook from a folder moves it to the Trash, so that is the usual case: a new companion is made
+        // at once and the old one stays restorable. A missing one is only offered, as a single miss can be transient.
+        if (live === ~&214625660372&~ && notebook !== "" && !create && state !== "trash") {
             let offered = ~&6504329801&~;
             rmSplitNotify(~&6504222003&~("The notes for this document were deleted"), ~&6504222003&~("<b>Create new</b>"), () => {
                 if (!offered) return;
@@ -75,6 +77,7 @@ Connections {
                 rmSplitNotify(~&6504222003&~("Not enough free space to create document"));
                 return;
             }
+            if (notebook !== "") console.log("rmSplit: replacing the companion", notebook, "of", docId);
             const entry = ~&233694067165438&~.~&8399431778896295215&~(docId);
             if (!entry) throw new Error("document not in the library");
             notebook = ~&7082020628281&~.rmSplitUuid(String(~&2918312801265623842&~.~&11689253833076803932&~(rmSplitFolder(), "[Memo] " + entry.~&505890565057603928&~)));
