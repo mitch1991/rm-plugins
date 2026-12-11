@@ -32,6 +32,7 @@ Design: [DESIGN.md](DESIGN.md). Test plan: [TESTPLAN.md](TESTPLAN.md).
 1. Back up your documents to the PC (the script prints this command and asks you to confirm):
    `scp -O -r root@10.11.99.1:/home/root/.local/share/remarkable/xochitl ./xochitl-backup`
 2. Copy `apps/split/` to `/home/root/rm-plugins/split-src` on the tablet (`scp -O -r apps/split root@10.11.99.1:/home/root/rm-plugins/split-src`), then over SSH run `cd /home/root/rm-plugins/split-src && sh install.sh`.
+   From a release, one command does steps 2 and 3 from your PC, with the same script as the VPN plugin: `tools/deploy.sh rm-split-<tag>.zip` (download `SHA256SUMS` next to the zip; add `--backup-done` once your backup is on the PC, or it asks).
 3. The script checks the firmware, checks xovi, copies the patches, writes a manifest, clears the QML cache and runs
    `xovi/start`. xochitl restarts with the plugin.
 

@@ -43,12 +43,24 @@ expect 1 "missing:" $pkg 9.9.9 v0.1.0 "$t/bin" "$t/kmods" "$t/rm-vpn.so" "$t/o"
 mv "$t/bin/rm-vpn" "$t/rm-vpn.moved"
 expect 1 "missing: $t/bin/rm-vpn" $pkg 3.29.1.0 v0.1.0 "$t/bin" "$t/kmods" "$t/rm-vpn.so" "$t/o"
 
+# package-split.sh: one zip, deterministic, with the scripts executable and no stray files.
+szip=$(sh "$repo/tools/package-split.sh" v0.1.0 "$t/sout")
+[ "$(basename "$szip")" = "rm-split-v0.1.0.zip" ] || fail "split zip name: $szip"
+mkdir "$t/sx" && unzip -q "$szip" -d "$t/sx"
+for p in install.sh uninstall.sh lib.sh LICENSE NOTICE qmd/3.29.1.0/zz_rmsplit.qmd; do
+  [ -f "$t/sx/rm-split/$p" ] || fail "missing in split zip: $p"
+done
+[ -x "$t/sx/rm-split/install.sh" ] || fail "split install.sh is not executable"
+[ "$(sh "$repo/tools/package-split.sh" v0.1.0 "$t/sout2")" != "" ] && cmp -s "$szip" "$t/sout2/rm-split-v0.1.0.zip" || fail "split zip is not reproducible"
+expect 2 "bad tag" sh "$repo/tools/package-split.sh" ../v1 "$t/o"
+
 # deploy.sh with an ssh stub that records its calls: the version query prints os-release, the install reads the tar.
 cat > "$t/stub/ssh" <<'STUB'
 #!/bin/sh
 echo "$*" >> "$STUB_LOG"
 case "$*" in
   *os-release*) printf 'IMG_VERSION="%s"\n' "$STUB_FW" ;;
+  -t*) ;;
   *) cat > /dev/null ;;
 esac
 STUB
@@ -69,4 +81,16 @@ grep -q "installed for 3.29.1.0" "$t/out.txt" || fail "no success message"
 echo tampered >> "$z"
 expect 1 "does not match SHA256SUMS" $dep "$z"
 STUB_FW=3.30.0.0 expect 1 "tablet runs '3.30.0.0'" $dep --no-verify "$zip"
+# deploy.sh with the split zip: the folder for the tablet's version must be in the zip, then install.sh runs (-t).
+: > "$STUB_LOG"
+mkdir "$t/srel" && cp "$szip" "$t/srel/" && sz="$t/srel/$(basename "$szip")"
+(cd "$t/srel" && sha256sum -- *.zip > SHA256SUMS)
+$dep "$sz" > "$t/sout.txt" 2>&1 || fail "split deploy failed: $(cat "$t/sout.txt")"
+grep -q "split view installed for 3.29.1.0" "$t/sout.txt" || fail "no split success message"
+grep -q "^-t .*sh install.sh$" "$STUB_LOG" || fail "install.sh was not run with a terminal: $(cat "$STUB_LOG")"
+$dep --backup-done "$sz" > /dev/null 2>&1 || fail "split deploy with --backup-done failed"
+grep -q "sh install.sh --yes$" "$STUB_LOG" || fail "--backup-done did not reach install.sh"
+: > "$STUB_LOG"
+STUB_FW=3.29.1.1 expect 1 "no patches for" $dep "$sz"
+[ "$(grep -c "install.sh" "$STUB_LOG")" = 0 ] || fail "install.sh ran for an unsupported version"
 echo "ok"

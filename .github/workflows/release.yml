@@ -101,6 +101,8 @@ jobs:
             n=$((n + 1))
           done
           [ "$n" -ge 1 ]
+          # The split plugin is firmware-independent as a package: install.sh matches the folder to the tablet.
+          sh tools/package-split.sh "$TAG" release
           (cd release && sha256sum -- *.zip > SHA256SUMS && cat SHA256SUMS)
       - name: publish release
         run: |
